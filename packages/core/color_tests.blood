@@ -1,0 +1,160 @@
+namespace gaffer.core.color
+
+priv fn kelvin_step_at(kelvin: u16) -> u32 {
+    let m: u32 = kelvin_to_mired(kelvin).to_u32()
+    let prev: u32 = if m > 1 { m - 1 } else { 1 }
+    let hi: u32 = 1_000_000 / prev
+    let lo: u32 = 1_000_000 / (m + 1)
+    hi - lo
+}
+
+priv fn hue_distance(a: u16, b: u16) -> u16 {
+    let d: i32 = a.to_i32() - b.to_i32()
+    let abs: i32 = if d < 0 { -d } else { d }
+    let wrapped: i32 = if abs > 180 { 360 - abs } else { abs }
+    wrapped.to_u16()
+}
+
+test "endpoints map to the documented mireds" {
+    assert kelvin_to_mired(MIN_KELVIN) == MAX_MIRED
+    assert kelvin_to_mired(MAX_KELVIN) == MIN_MIRED
+    assert mired_to_kelvin(MAX_MIRED) == 2907
+    assert mired_to_kelvin(MIN_MIRED) == 6993
+}
+
+test "known values match the reference implementations" {
+    assert kelvin_to_mired(4200) == 238
+    assert kelvin_to_mired(4000) == 250
+    assert kelvin_to_mired(5000) == 200
+    assert mired_to_kelvin(238) == 4202
+    assert mired_to_kelvin(250) == 4000
+    assert mired_to_kelvin(200) == 5000
+}
+
+test "kelvin values within one mired step are the same setting" {
+    assert same_mired(4200, 4202)
+    assert same_mired(4200, 4200)
+    assert !same_mired(4200, 4400)
+    assert !same_mired(MIN_KELVIN, MAX_KELVIN)
+}
+
+test "out of range input is clamped not wrapped" {
+    assert kelvin_to_mired(0) == MAX_MIRED
+    assert kelvin_to_mired(u16.MAX) == MIN_MIRED
+    assert mired_to_kelvin(0) == MAX_KELVIN
+    assert mired_to_kelvin(u16.MAX) == MIN_KELVIN
+}
+
+test "kelvin round trip stays within one mired step" {
+    for kelvin in MIN_KELVIN..=MAX_KELVIN {
+        let back: u16 = mired_to_kelvin(kelvin_to_mired(kelvin))
+        let step: u32 = kelvin_step_at(kelvin)
+        let diff: i32 = back.to_i32() - kelvin.to_i32()
+        let drift: u32 = (if diff < 0 { -diff } else { diff }).to_u32()
+        assert drift <= step
+    }
+}
+
+test "mired round trip is exact" {
+    for mired in MIN_MIRED..=MAX_MIRED {
+        let kelvin: u16 = mired_to_kelvin(mired)
+        assert kelvin_to_mired(kelvin) == mired
+    }
+}
+
+test "hue wraps and clamps" {
+    assert normalize_hue(0) == 0
+    assert normalize_hue(359) == 359
+    assert normalize_hue(360) == 0
+    assert normalize_hue(361) == 1
+    assert normalize_hue(-1) == 359
+    assert normalize_hue(-360) == 0
+    assert normalize_hue(-361) == 359
+    assert normalize_hue(720) == 0
+    assert clamp_hue(0) == 0
+    assert clamp_hue(180) == 180
+    assert clamp_hue(360) == 360
+    assert clamp_hue(400) == 360
+    assert clamp_saturation(0) == 0
+    assert clamp_saturation(50) == 50
+    assert clamp_saturation(100) == 100
+    assert clamp_saturation(200) == 100
+}
+
+test "hsv primaries convert to rgb" {
+    assert hsv_to_rgb(0, 100, 100) == Rgb { r: 255, g: 0, b: 0 }
+    assert hsv_to_rgb(360, 100, 100) == Rgb { r: 255, g: 0, b: 0 }
+    assert hsv_to_rgb(120, 100, 100) == Rgb { r: 0, g: 255, b: 0 }
+    assert hsv_to_rgb(240, 100, 100) == Rgb { r: 0, g: 0, b: 255 }
+    assert hsv_to_rgb(60, 100, 100) == Rgb { r: 255, g: 255, b: 0 }
+    assert hsv_to_rgb(180, 100, 100) == Rgb { r: 0, g: 255, b: 255 }
+    assert hsv_to_rgb(300, 100, 100) == Rgb { r: 255, g: 0, b: 255 }
+    assert hsv_to_rgb(0, 0, 100) == Rgb { r: 255, g: 255, b: 255 }
+    assert hsv_to_rgb(0, 0, 0) == Rgb { r: 0, g: 0, b: 0 }
+    assert hsv_to_rgb(123, 0, 50) == Rgb { r: 128, g: 128, b: 128 }
+    assert hsv_to_rgb(0, 100, 50) == Rgb { r: 128, g: 0, b: 0 }
+}
+
+test "rgb primaries convert to hsv" {
+    assert rgb_to_hsv(Rgb { r: 255, g: 0, b: 0 }) == Hsv { hue: 0, saturation: 100, brightness: 100 }
+    assert rgb_to_hsv(Rgb { r: 0, g: 255, b: 0 }) == Hsv { hue: 120, saturation: 100, brightness: 100 }
+    assert rgb_to_hsv(Rgb { r: 0, g: 0, b: 255 }) == Hsv { hue: 240, saturation: 100, brightness: 100 }
+    assert rgb_to_hsv(Rgb { r: 255, g: 255, b: 255 }) == Hsv { hue: 0, saturation: 0, brightness: 100 }
+    assert rgb_to_hsv(Rgb { r: 0, g: 0, b: 0 }) == Hsv { hue: 0, saturation: 0, brightness: 0 }
+    assert rgb_to_hsv(Rgb { r: 128, g: 128, b: 128 }) == Hsv { hue: 0, saturation: 0, brightness: 50 }
+}
+
+test "hsv and rgb round trip within rounding tolerance" {
+    for hue in 0..=11 {
+        let h: u16 = (hue * 30).to_u16()
+        for s in [100u8, 75, 50, 25] {
+            for v in [100u8, 80, 50, 20] {
+                let rgb: Rgb = hsv_to_rgb(h, s, v)
+                let back: Hsv = rgb_to_hsv(rgb)
+                assert hue_distance(back.hue, h) <= 4
+                let sat_diff: i32 = back.saturation.to_i32() - s.to_i32()
+                let sat_abs: i32 = if sat_diff < 0 { -sat_diff } else { sat_diff }
+                assert sat_abs <= 1
+                let val_diff: i32 = back.brightness.to_i32() - v.to_i32()
+                let val_abs: i32 = if val_diff < 0 { -val_diff } else { val_diff }
+                assert val_abs <= 1
+            }
+        }
+    }
+}
+
+test "hex colours parse and format" {
+    assert parse_hex_rgb("#ff8800") == .Some(Rgb { r: 255, g: 136, b: 0 })
+    assert parse_hex_rgb("00FF00") == .Some(Rgb { r: 0, g: 255, b: 0 })
+    assert parse_hex_rgb("  #AbCdEf  ") == .Some(Rgb { r: 171, g: 205, b: 239 })
+    assert parse_hex_rgb("#fff").is_none()
+    assert parse_hex_rgb("1234567").is_none()
+    assert parse_hex_rgb("#GGGGGG").is_none()
+    assert parse_hex_rgb("#12345z").is_none()
+    assert parse_hex_rgb("").is_none()
+    assert parse_hex_rgb("#").is_none()
+
+    assert format_hex_rgb(Rgb { r: 255, g: 136, b: 0 }) == "#ff8800"
+    assert format_hex_rgb(Rgb { r: 0, g: 0, b: 0 }) == "#000000"
+    assert format_hex_rgb(Rgb { r: 171, g: 205, b: 239 }) == "#abcdef"
+
+    let rgb = Rgb { r: 18, g: 52, b: 86 }
+    let .Some(back) = parse_hex_rgb(format_hex_rgb(rgb)) else {
+        assert false
+        return
+    }
+    assert back == rgb
+}
+
+test "kelvin to rgb is a warm to crisp preview" {
+    let warm: Rgb = kelvin_to_rgb(2900)
+    let mid: Rgb = kelvin_to_rgb(4200)
+    let cool: Rgb = kelvin_to_rgb(7000)
+
+    assert warm.r > warm.g && warm.g > warm.b
+    assert cool.b > cool.r
+    assert warm.b < mid.b && mid.b < cool.b
+    assert warm.r >= mid.r && mid.r >= cool.r
+    assert kelvin_to_rgb(0) == warm
+    assert kelvin_to_rgb(10000) == cool
+}

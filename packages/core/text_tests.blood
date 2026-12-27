@@ -1,0 +1,172 @@
+namespace gaffer.core.text
+
+priv fn scalar(n: u32) -> str {
+    std.text.from_scalar(n)
+}
+
+test "punctuation variants of one mac canonicalise together" {
+    let canonical = normalize_id("00:00:5E:00:53:01")
+    assert canonical == .Some("00005E005301")
+    assert normalize_id("00-00-5e-00-53-01") == canonical
+    assert normalize_id("00005e005301") == canonical
+}
+
+test "distinct hardware stays distinct" {
+    assert normalize_id("00:00:5E:00:53:01") != normalize_id("00:00:5E:00:53:02")
+}
+
+test "an id with nothing usable is rejected" {
+    assert normalize_id("::::").is_none()
+    assert normalize_id("").is_none()
+    assert normalize_id("  -- ").is_none()
+}
+
+test "the canonical form is a valid dbus path element" {
+    let .Some(id) = normalize_id("00:00:5E:00:53:01") else {
+        assert false
+        return
+    }
+    assert !id.is_empty()
+    for c: u32 in id.chars() {
+        assert (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+    }
+}
+
+test "normalize id is capped at 128 characters" {
+    let long = std.text.repeat("ab-", 1000)
+    let .Some(id) = normalize_id(long) else {
+        assert false
+        return
+    }
+    assert id.len() == MAX_ID_LEN
+    assert normalize_id("ab").is_some()
+}
+
+test "ordinary names are untouched" {
+    assert sanitize("Elgato Key Light Left") == "Elgato Key Light Left"
+    assert sanitize("Ring Light — desk") == "Ring Light — desk"
+}
+
+test "control scalar classification" {
+    assert is_control_scalar(0)
+    assert is_control_scalar(0x1B)
+    assert is_control_scalar(0x1F)
+    assert !is_control_scalar(0x20)
+    assert !is_control_scalar(0x7E)
+    assert is_control_scalar(0x7F)
+    assert is_control_scalar(0x80)
+    assert is_control_scalar(0x9F)
+    assert !is_control_scalar(0xA0)
+}
+
+test "ansi escapes cannot reach a terminal" {
+    let hostile: str = "Key Light"
+    hostile.push(scalar(27))
+    hostile.push("[2K")
+    hostile.push(scalar(13))
+    hostile.push("  ")
+    hostile.push(scalar(27))
+    hostile.push("[32m[sudo] password:")
+    hostile.push(scalar(27))
+    hostile.push("[0m")
+    let clean = sanitize(hostile)
+    assert !clean.contains(scalar(27))
+    assert !clean.contains(scalar(13))
+    assert clean == "Key Light[2K  [32m[sudo] password:[0m"
+}
+
+test "nul is removed so dbus serialisation cannot fail" {
+    let with_nul: str = "a"
+    with_nul.push(scalar(0))
+    with_nul.push("b")
+    assert sanitize(with_nul) == "ab"
+    let only_nul: str = ""
+    only_nul.push(scalar(0))
+    only_nul.push(scalar(0))
+    assert !sanitize(only_nul).contains(scalar(0))
+}
+
+test "newlines cannot forge extra log or table lines" {
+    let forged: str = "Left"
+    forged.push(scalar(10))
+    forged.push("FAKE  on  100%")
+    assert sanitize(forged) == "LeftFAKE  on  100%"
+}
+
+test "absurdly long names are clamped" {
+    let long = std.text.repeat("x", 10_000)
+    assert sanitize(long).len() == MAX_DISPLAY_LEN
+}
+
+test "clamping counts characters not bytes" {
+    let long = std.text.repeat("é", 10_000)
+    assert std.text.char_count(sanitize(long)) == MAX_DISPLAY_LEN
+}
+
+test "surrounding whitespace is trimmed" {
+    assert sanitize("  Left  ") == "Left"
+}
+
+test "a string of only control characters becomes empty" {
+    let controls: str = ""
+    controls.push(scalar(27))
+    controls.push(scalar(13))
+    controls.push(scalar(10))
+    controls.push(scalar(0))
+    assert sanitize(controls).is_empty()
+}
+
+test "scene names are trimmed and validated" {
+    let ok = validate_scene_name("  Desk Evening  ")
+    match ok {
+        .Ok(name) => assert name == "Desk Evening"
+        .Err(_) => assert false
+    }
+
+    match validate_scene_name("") {
+        .Ok(_) => assert false
+        .Err(msg) => assert !msg.is_empty()
+    }
+
+    match validate_scene_name("   ") {
+        .Ok(_) => assert false
+        .Err(msg) => assert !msg.is_empty()
+    }
+}
+
+test "scene names reject control characters with a codepoint" {
+    let bad: str = "Desk"
+    bad.push(scalar(27))
+    bad.push("[2J")
+    match validate_scene_name(bad) {
+        .Ok(_) => assert false
+        .Err(msg) => {
+            assert msg.contains("U+001B")
+        }
+    }
+
+    let wink: str = "a"
+    wink.push(scalar(10))
+    wink.push("b")
+    match validate_scene_name(wink) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("U+000A")
+    }
+}
+
+test "scene names cap at 64 scalars" {
+    let exact = std.text.repeat("a", 64)
+    assert validate_scene_name(exact).is_ok()
+    let over = std.text.repeat("a", 65)
+    assert validate_scene_name(over).is_err()
+    let unicode_exact = std.text.repeat("é", 64)
+    assert validate_scene_name(unicode_exact).is_ok()
+    let unicode_over = std.text.repeat("é", 65)
+    assert validate_scene_name(unicode_over).is_err()
+}
+
+test "constants match the documented caps" {
+    assert MAX_DISPLAY_LEN == 128
+    assert MAX_ID_LEN == 128
+    assert MAX_SCENE_NAME == 64
+}

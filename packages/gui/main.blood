@@ -1,0 +1,761 @@
+namespace gaffer.gui
+
+// Entry point, CLI flags and the IPC pump around `ui.app.Runner`.
+
+pub const HELP: str = "Gaffer — native studio lighting
+
+usage: gaffer-gui [options]
+
+  --socket PATH   connect to gafferd at PATH
+  --demo          run with a five-accessory demo studio desk
+  --light         start in the light theme
+  --accent HEX    override the OS accent colour (RRGGBB)
+  --help          show this help
+  --version       show version
+"
+
+struct Config {
+    socket: str = ""
+    demo: bool = false
+    light: bool = false
+    accent: Option<u32> = .None
+    snapshot_dir: str = ""
+    help: bool = false
+    version: bool = false
+    error: str = ""
+}
+
+priv fn parse_accent(raw: str) -> Option<u32> {
+    let clean: str = if raw.starts_with("#") { raw[1u64..].clone() } else { raw.clone() }
+    match gaffer.core.color.parse_hex_rgb(clean) {
+        .Some(rgb) => .Some((rgb.r.to_u32() << 16) | (rgb.g.to_u32() << 8) | rgb.b.to_u32()),
+        .None => .None,
+    }
+}
+
+fn parse_args(args: Vec<str>) -> Config {
+    let cfg = Config {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--demo" {
+            cfg.demo = true
+            i += 1u64
+        } else if a == "--light" {
+            cfg.light = true
+            i += 1u64
+        } else if a == "--help" || a == "-h" {
+            cfg.help = true
+            i += 1u64
+        } else if a == "--version" || a == "-V" {
+            cfg.version = true
+            i += 1u64
+        } else if a == "--accent" {
+            if i + 1u64 < args.len() {
+                let raw: str = args[i + 1u64].clone()
+                match parse_accent(raw) {
+                    .Some(rgb) => cfg.accent = .Some(rgb),
+                    .None => cfg.error = "--accent needs RRGGBB"
+                }
+                i += 2u64
+            } else {
+                cfg.error = "--accent needs RRGGBB"
+                i += 1u64
+            }
+        } else if a.starts_with("--accent=") {
+            let rest: str = a[9u64..].clone()
+            match parse_accent(rest) {
+                .Some(rgb) => cfg.accent = .Some(rgb),
+                .None => cfg.error = "--accent needs RRGGBB"
+            }
+            i += 1u64
+        } else if a == "--socket" {
+            if i + 1u64 < args.len() {
+                cfg.socket = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                cfg.error = "--socket needs a path"
+                i += 1u64
+            }
+        } else if a == "--snapshot-dir" {
+            if i + 1u64 < args.len() {
+                cfg.snapshot_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                cfg.error = "--snapshot-dir needs a path"
+                i += 1u64
+            }
+        } else if a.starts_with("--socket=") {
+            let rest: str = a[9u64..].clone()
+            if rest.is_empty() {
+                cfg.error = "--socket needs a path"
+            } else {
+                cfg.socket = rest
+            }
+            i += 1u64
+        } else if a.starts_with("-psn_") {
+            // macOS LaunchServices passes -psn_0_... to some app bundle launches.
+            i += 1u64
+        } else {
+            cfg.error = "unknown option: $a"
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+/// Linear bundle of the two IPC connections and the descriptor the UI watches.
+pub struct Session {
+    client: Option<gaffer.ipc.Client>
+    sub: Option<gaffer.ipc.Subscription>
+    sub_fd: Option<i32>
+}
+
+struct ConnectBox {
+    client: gaffer.ipc.Client
+    sub: gaffer.ipc.Subscription
+    desk: gaffer.ipc.DeskSnapshot
+    sub_fd: i32
+}
+
+fn new_session() -> Session {
+    Session { client: .None, sub: .None, sub_fd: .None }
+}
+
+fn close_session(move s: Session) needs { std.sys.Net } {
+    let Session { client, sub, .. } = move s
+    match move sub {
+        .Some(x) => gaffer.ipc.Subscription.close(move x),
+        .None => {}
+    }
+    match move client {
+        .Some(c) => gaffer.ipc.Client.close(move c),
+        .None => {}
+    }
+}
+
+fn close_sub_field(mut session: Session) needs { std.sys.Net } {
+    let old: Option<gaffer.ipc.Subscription> = std.mem.replace(
+        mut session.sub,
+        Option<gaffer.ipc.Subscription>.None,
+    )
+    match move old {
+        .Some(s) => gaffer.ipc.Subscription.close(move s),
+        .None => {}
+    }
+    session.sub_fd = .None
+}
+
+fn close_client_field(mut session: Session) needs { std.sys.Net } {
+    let old: Option<gaffer.ipc.Client> = std.mem.replace(
+        mut session.client,
+        Option<gaffer.ipc.Client>.None,
+    )
+    match move old {
+        .Some(c) => gaffer.ipc.Client.close(move c),
+        .None => {}
+    }
+}
+
+fn try_connect(sock: str) -> Option<ConnectBox> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let c_res: Result<gaffer.ipc.Client, gaffer.ipc.IpcError> = try {
+        gaffer.ipc.Client.connect_or_start(sock)?
+    }
+    match move c_res {
+        .Ok(client) => {
+            let s_res: Result<(gaffer.ipc.Subscription, gaffer.ipc.DeskSnapshot), gaffer.ipc.IpcError> = try {
+                gaffer.ipc.Subscription.connect(sock)?
+            }
+            match move s_res {
+                .Ok(pair) => {
+                    let (sub, desk) = pair
+                    let nb: Result<(), gaffer.ipc.IpcError> = try {
+                        gaffer.ipc.Subscription.set_nonblocking(mut sub, true)?
+                    }
+                    match move nb {
+                        .Ok(_) => {
+                            let fd: i32 = gaffer.ipc.Subscription.raw_fd(sub)
+                            .Some(ConnectBox { client, sub, desk, sub_fd: fd })
+                        }
+                        .Err(_) => {
+                            gaffer.ipc.Subscription.close(move sub)
+                            gaffer.ipc.Client.close(move client)
+                            .None
+                        }
+                    }
+                }
+                .Err(err) => {
+                    let _ = err
+                    gaffer.ipc.Client.close(move client)
+                    .None
+                }
+            }
+        }
+        .Err(err) => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+fn handle_payload(mut state: AppState, move payload: gaffer.ipc.ResponsePayload) {
+    if state.mode is .Demo {
+        return
+    }
+    match payload {
+        .Desk { desk } => state.desk = desk,
+        .Matched { desk, .. } => state.desk = desk,
+        .BackResult { desk, .. } => state.desk = desk,
+        .Subscribed { desk } => state.desk = desk,
+        .Settings { id, settings } => {
+            match find_light_index(state.desk, id) {
+                .Some(ix) => state.desk.lights[ix].settings = .Some(settings),
+                .None => {}
+            }
+        }
+        .Light { .. } => {}
+        .Version { .. } => {}
+        .Pong => {}
+        .Unit => {}
+        .LinkLevel { .. } => {}
+    }
+}
+
+fn apply_event(mut state: AppState, move ev: gaffer.ipc.Event) {
+    if state.mode is .Demo {
+        return
+    }
+    match ev {
+        .Snapshot { desk } => {
+            state.desk = desk
+            if state.mode is .Offline {
+                state.mode = .Live
+            }
+        }
+        .Error { message } => set_toast(mut state, "Daemon: ${message}", .Danger),
+        .Shutdown => {
+            state.mode = .Offline
+            state.sub_fd = .None
+            state.want_connect = false
+            state.auto_reconnect = false
+            set_toast(mut state, "Daemon shut down", .Warn)
+        }
+    }
+}
+
+fn disconnect(mut session: Session, mut state: AppState, reason: str) needs { std.sys.Net } {
+    close_sub_field(mut session)
+    close_client_field(mut session)
+    if state.mode is .Live {
+        state.mode = .Offline
+    }
+    state.sub_fd = .None
+    state.want_connect = false
+    state.auto_reconnect = true
+    state.offline_ticks = 0u64
+    if !reason.is_empty() {
+        set_toast(mut state, reason, .Danger)
+    }
+}
+
+fn execute_command(mut session: Session, mut state: AppState, move cmd: UiCommand) needs { std.sys.Net } {
+    let req: gaffer.ipc.Request = match cmd {
+        .Patch { selector, patch } => gaffer.ipc.Request.ApplyPatch { selector, patch }
+        .BrightnessAlone { id, brightness } => gaffer.ipc.Request.SetBrightnessAlone { id, brightness }
+        .Identify { selector } => gaffer.ipc.Request.Identify { selector }
+        .Rescan => gaffer.ipc.Request.Rescan
+        .Back => gaffer.ipc.Request.Back
+        .Link { selectors, mirror } => gaffer.ipc.Request.Link { selectors, mirror }
+        .Unlink { selector } => gaffer.ipc.Request.Unlink { selector }
+        .SetLinkMode { selector, mode } => gaffer.ipc.Request.SetLinkMode { selector, mode }
+        .SetLinkLevel { selector, level } => gaffer.ipc.Request.SetLinkLevel { selector, level }
+        .SaveScene { name } => gaffer.ipc.Request.SaveScene { name }
+        .ApplyScene { name } => gaffer.ipc.Request.ApplyScene { name }
+        .DeleteScene { name } => gaffer.ipc.Request.DeleteScene { name }
+        .SetOption { name, on } => gaffer.ipc.Request.SetOption { name, on }
+        .UpdateSettings { selector, patch } => gaffer.ipc.Request.UpdateSettings { selector, patch }
+        .AddDevice { address, port, name } => gaffer.ipc.Request.AddDevice { address, port, name }
+        .RenameDevice { selector, name } => gaffer.ipc.Request.RenameDevice { selector, name }
+        .SetHidden { selector, hidden } => gaffer.ipc.Request.SetHidden { selector, hidden }
+    }
+    let old_client: Option<gaffer.ipc.Client> = std.mem.replace(
+        mut session.client,
+        Option<gaffer.ipc.Client>.None,
+    )
+    match move old_client {
+        .None => {}
+        .Some(client) => {
+            let res: Result<gaffer.ipc.ResponsePayload, gaffer.ipc.IpcError> = try {
+                gaffer.ipc.Client.call(mut client, move req)?
+            }
+            match move res {
+                .Ok(payload) => {
+                    let stale = std.mem.replace(mut session.client, Option<gaffer.ipc.Client>.Some(move client))
+                    match move stale {
+                        .Some(old_c) => gaffer.ipc.Client.close(move old_c),
+                        .None => {}
+                    }
+                    handle_payload(mut state, move payload)
+                }
+                .Err(err) => {
+                    gaffer.ipc.Client.close(move client)
+                    let detail: str = err.message()
+                    disconnect(mut session, mut state, "Daemon error: ${detail}")
+                }
+            }
+        }
+    }
+}
+
+fn drain_subscription(mut session: Session, mut state: AppState) -> bool needs { std.sys.Net } {
+    let dirty: bool = false
+    if !(session.sub is .Some(_)) {
+        return dirty
+    }
+    let old_sub: Option<gaffer.ipc.Subscription> = std.mem.replace(
+        mut session.sub,
+        Option<gaffer.ipc.Subscription>.None,
+    )
+    match move old_sub {
+        .None => {}
+        .Some(sub) => {
+            let alive: bool = true
+            let drained: bool = false
+            let had_error: bool = false
+            let count: u64 = 0u64
+            while alive && !drained && count < 64u64 {
+                count += 1u64
+                let res: Result<Option<gaffer.ipc.Event>, gaffer.ipc.IpcError> = try {
+                    gaffer.ipc.Subscription.try_next_event(mut sub)?
+                }
+                match move res {
+                    .Ok(ev_opt) => match move ev_opt {
+                        .Some(ev) => {
+                            let shutdown: bool = ev is .Shutdown
+                            apply_event(mut state, move ev)
+                            dirty = true
+                            if shutdown {
+                                alive = false
+                            }
+                        }
+                        .None => drained = true
+                    }
+                    .Err(_) => {
+                        had_error = true
+                        alive = false
+                    }
+                }
+            }
+            if alive {
+                let fd: i32 = gaffer.ipc.Subscription.raw_fd(sub)
+                let stale = std.mem.replace(mut session.sub, Option<gaffer.ipc.Subscription>.Some(move sub))
+                match move stale {
+                    .Some(old_s) => gaffer.ipc.Subscription.close(move old_s),
+                    .None => {}
+                }
+                session.sub_fd = .Some(fd)
+                state.sub_fd = .Some(fd)
+            } else {
+                gaffer.ipc.Subscription.close(move sub)
+                close_client_field(mut session)
+                session.sub_fd = .None
+                state.sub_fd = .None
+                if state.mode is .Live {
+                    state.mode = .Offline
+                }
+                state.want_connect = false
+                dirty = true
+                if had_error {
+                    state.auto_reconnect = true
+                    state.offline_ticks = 0u64
+                    set_toast(mut state, "Lost connection to gafferd", .Danger)
+                }
+            }
+        }
+    }
+    dirty
+}
+
+fn pump_external(mut session: Session, mut state: AppState, sock: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let dirty: bool = false
+
+    // Demo Studio is completely local and never talks to gafferd or lets daemon
+    // snapshots overwrite the simulated five-accessory desk.
+    if state.mode is .Demo {
+        let had_live: bool = session.sub is .Some(_) || session.client is .Some(_) || state.sub_fd is .Some(_)
+        close_sub_field(mut session)
+        close_client_field(mut session)
+        state.sub_fd = .None
+        state.want_connect = false
+        state.auto_reconnect = false
+        state.pending_cmds.clear()
+        return had_live
+    }
+
+    if state.want_connect && state.mode is .Offline && !(session.sub is .Some(_)) {
+        let conn: Option<ConnectBox> = try_connect(sock)
+        match move conn {
+            .Some(box) => {
+                let ConnectBox { client, sub, desk, sub_fd } = box
+                let stale_c = std.mem.replace(mut session.client, Option<gaffer.ipc.Client>.Some(move client))
+                match move stale_c {
+                    .Some(old_c) => gaffer.ipc.Client.close(move old_c),
+                    .None => {}
+                }
+                let stale_s = std.mem.replace(mut session.sub, Option<gaffer.ipc.Subscription>.Some(move sub))
+                match move stale_s {
+                    .Some(old_s) => gaffer.ipc.Subscription.close(move old_s),
+                    .None => {}
+                }
+                session.sub_fd = .Some(sub_fd)
+                state.desk = desk
+                state.mode = .Live
+                state.sub_fd = .Some(sub_fd)
+                state.want_connect = false
+                state.offline_ticks = 0u64
+                state.auto_reconnect = true
+                set_toast(mut state, "Connected to gafferd", .Ok)
+                dirty = true
+            }
+            .None => {
+                state.want_connect = false
+                state.offline_ticks = 0u64
+                dirty = true
+            }
+        }
+    }
+
+    if !state.pending_cmds.is_empty() {
+        let cmds: Vec<UiCommand> = std.mem.replace(mut state.pending_cmds, Vec.new<UiCommand>())
+        for cmd in move cmds {
+            execute_command(mut session, mut state, move cmd)
+        }
+        dirty = true
+    }
+
+    if drain_subscription(mut session, mut state) {
+        dirty = true
+    }
+    if !(state.sub_fd == session.sub_fd) {
+        state.sub_fd = session.sub_fd
+        dirty = true
+    }
+    dirty
+}
+
+fn apply_system(mut s: AppState, accent_override: Option<u32>) needs { SystemSys } {
+    s.system_dark = system_is_dark()
+    s.reduce_motion = system_reduce_motion()
+    s.accent_rgb = match accent_override {
+        .Some(a) => .Some(a),
+        .None => system_accent_rgb(),
+    }
+    sync_theme(mut s)
+}
+
+fn run_gui(cfg: Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    ui.WindowHost,
+    SystemSys,
+} {
+    let state: AppState = if cfg.demo {
+        AppState.for_demo(cfg.light)
+    } else {
+        AppState.offline(cfg.light)
+    }
+    apply_system(mut state, cfg.accent)
+    let session: Session = new_session()
+    defer close_session(move session)
+
+    if !cfg.demo {
+        let conn: Option<ConnectBox> = try_connect(cfg.socket)
+        match move conn {
+            .Some(box) => {
+                let ConnectBox { client, sub, desk, sub_fd } = box
+                let stale_c = std.mem.replace(mut session.client, Option<gaffer.ipc.Client>.Some(move client))
+                match move stale_c {
+                    .Some(old_c) => gaffer.ipc.Client.close(move old_c),
+                    .None => {}
+                }
+                let stale_s = std.mem.replace(mut session.sub, Option<gaffer.ipc.Subscription>.Some(move sub))
+                match move stale_s {
+                    .Some(old_s) => gaffer.ipc.Subscription.close(move old_s),
+                    .None => {}
+                }
+                session.sub_fd = .Some(sub_fd)
+                state.mode = .Live
+                state.desk = desk
+                state.sub_fd = .Some(sub_fd)
+            }
+            .None => {
+                state.mode = .Offline
+                state.sub_fd = .None
+                set_toast(mut state, "Daemon offline — Rescan to reconnect", .Warn)
+            }
+        }
+    }
+
+    let r = ui.app.Runner.open<DeskWin, Msg>()
+    defer r.close()
+    defer system_menu_teardown()
+    let rc: u8 = 0u8
+    let checked_open = false
+    let menus_inited = false
+    let last_menu_status: str = ""
+    let last_menu_cues: str = ""
+    let last_menu_active: i32 = -2i32
+    let last_menu_flags: i32 = -1i32
+    let last_sync: i64 = 0i64
+    while r.next(mut state, shell, draw_win, update) {
+        if !checked_open {
+            checked_open = true
+            if r.open_count() == 0u64 && r.has_open_error(DeskWin.Main) {
+                rc = 2u8
+                break
+            }
+        }
+        if !menus_inited && r.open_count() > 0u64 {
+            system_menu_install()
+            menus_inited = true
+        }
+        let acted: bool = false
+        let act: i32 = system_poll_menu_action()
+        while act != 0i32 {
+            if apply_menu_action(mut state, act) {
+                acted = true
+            }
+            act = system_poll_menu_action()
+        }
+        if state.want_quit {
+            r.request_quit()
+            break
+        }
+        if state.pending_mini_delta is .Some((dx, dy)) {
+            state.pending_mini_delta = .None
+            let mh: u64 = r.window_handle(DeskWin.Mini)
+            if mh != 0u64 {
+                let xy: [f32; 2] = [0.0, 0.0]
+                if ui.WindowHost.panel_origin(mh, mut xy) != 0u64 {
+                    let _ = ui.WindowHost.set_panel_origin(mh, xy[0] + dx, xy[1] - dy)
+                }
+            }
+        }
+        let now_ns: i64 = std.sys.Clock.wall().ns
+        if now_ns - last_sync >= 1_000_000_000i64 {
+            let prev_dark: bool = state.theme_dark
+            let prev_sys: bool = state.system_dark
+            let prev_rm: bool = state.reduce_motion
+            let prev_accent: Option<u32> = state.accent_rgb
+            apply_system(mut state, cfg.accent)
+            if state.theme_dark != prev_dark || state.system_dark != prev_sys || state.reduce_motion != prev_rm || !(state.accent_rgb == prev_accent) {
+                acted = true
+            }
+            last_sync = now_ns
+        }
+        if state.pending_haptic {
+            state.pending_haptic = false
+            let h_main: u64 = r.window_handle(DeskWin.Main)
+            let h: u64 = if h_main != 0u64 { h_main } else { r.window_handle(DeskWin.Mini) }
+            if h != 0u64 {
+                let _ = ui.WindowHost.haptic(h, ui.HAPTIC_ALIGNMENT.to_u64())
+            }
+        }
+        let dirty: bool = pump_external(mut session, mut state, cfg.socket)
+        if acted || dirty {
+            r.invalidate_all()
+        }
+        if menus_inited {
+            let ms: str = menu_status_summary(state)
+            let mc: str = menu_cues_lines(state)
+            let ma: i32 = active_cue_index(state)
+            let mf: i32 = menu_sync_flags(state)
+            if ms != last_menu_status || mc != last_menu_cues || ma != last_menu_active || mf != last_menu_flags {
+                system_menu_sync(ms.clone(), mc.clone(), ma, mf)
+                last_menu_status = ms
+                last_menu_cues = mc
+                last_menu_active = ma
+                last_menu_flags = mf
+            }
+        }
+    }
+    rc
+}
+
+fn draw_snapshot_view(s: AppState, mut v: ui.View<Msg>) {
+    draw_win(DeskWin.Main, s, mut v)
+}
+
+fn draw_mini_snapshot_view(s: AppState, mut v: ui.View<Msg>) {
+    draw_win(DeskWin.Mini, s, mut v)
+}
+
+fn capture_with(
+    state: AppState,
+    w_pt: f32,
+    h_pt: f32,
+    out_path: str,
+    draw_fn: |AppState, mut ui.View<Msg>| -> (),
+) -> bool needs { ui.WindowHost } {
+    let theme: ui.tokens.Theme = if state.theme_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(w_pt, h_pt, "Gaffer", theme, ui.SurfaceMode.Headless {})
+    if !sh.is_open() {
+        return false
+    }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(4096u64, w_pt, h_pt)
+    scene.prefer(.Instant)
+    // Real CoreText host measurement, matching the live window's layout pass.
+    let kind = scene.step_host_with(state, mut sh, draw_fn)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    sh.screenshot(out_path)
+}
+
+fn capture_one(state: AppState, w_pt: f32, h_pt: f32, out_path: str) -> bool needs { ui.WindowHost } {
+    capture_with(state, w_pt, h_pt, out_path, draw_snapshot_view)
+}
+
+fn capture_mini(state: AppState, out_path: str) -> bool needs { ui.WindowHost } {
+    capture_with(state, 340.0, mini_window_height(state), out_path, draw_mini_snapshot_view)
+}
+
+fn snapshot_state(dark: bool, cfg: Config) -> AppState needs { SystemSys } {
+    let s = AppState.for_demo(!dark)
+    s.theme_pref = if dark { .Dark } else { .Light }
+    s.theme_dark = dark
+    s.system_dark = system_is_dark()
+    s.accent_rgb = match cfg.accent {
+        .Some(a) => .Some(a),
+        .None => system_accent_rgb(),
+    }
+    s
+}
+
+fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
+    let ok = true
+    let dir: str = cfg.snapshot_dir.clone()
+
+    let s_dark = snapshot_state(true, cfg)
+    s_dark.selected_row = 1u64
+    if !capture_one(s_dark, 920.0, 580.0, "${dir}/gui_v3_dark_os_accent.png") { ok = false }
+
+    let s_light = snapshot_state(false, cfg)
+    s_light.selected_row = 1u64
+    if !capture_one(s_light, 920.0, 580.0, "${dir}/gui_v3_light_os_accent.png") { ok = false }
+
+    let s_pro = snapshot_state(true, cfg)
+    s_pro.pro_mode = true
+    s_pro.selected_row = 1u64
+    if !capture_one(s_pro, 920.0, 580.0, "${dir}/gui_v3_pro_mode.png") { ok = false }
+
+    let s_insp = snapshot_state(true, cfg)
+    if s_insp.desk.lights.len() > 2u64 {
+        let mini_id: str = s_insp.desk.lights[2u64].id.clone()
+        let mini_name: str = s_insp.desk.lights[2u64].name.clone()
+        s_insp.selected_row = 2u64
+        s_insp.inspector_open = true
+        ensure_rename_slot(mut s_insp, mini_id.clone(), mini_name)
+        s_insp.inspector_id = mini_id
+    }
+    if !capture_one(s_insp, 920.0, 580.0, "${dir}/gui_v3_inspector.png") { ok = false }
+
+    let s_strip = snapshot_state(true, cfg)
+    s_strip.selected_row = 3u64
+    if !capture_one(s_strip, 920.0, 580.0, "${dir}/gui_v3_strip_selected.png") { ok = false }
+
+    let s_hand = snapshot_state(true, cfg)
+    s_hand.selected_row = 1u64
+    s_hand.desk.options.tungsten = true
+    s_hand.desk.options.fade = true
+    s_hand.desk.options.soft_switch = true
+    s_hand.desk.options.in_turn = true
+    s_hand.desk.options.nod = true
+    s_hand.open_panel = .HandCurves
+    if !capture_one(s_hand, 920.0, 580.0, "${dir}/gui_v3_hand_curves.png") { ok = false }
+
+    let s_min = snapshot_state(true, cfg)
+    s_min.selected_row = 1u64
+    if !capture_one(s_min, 820.0, 520.0, "${dir}/gui_v3_min_width.png") { ok = false }
+
+    let s_min_insp = snapshot_state(true, cfg)
+    if s_min_insp.desk.lights.len() > 2u64 {
+        let mini_id: str = s_min_insp.desk.lights[2u64].id.clone()
+        let mini_name: str = s_min_insp.desk.lights[2u64].name.clone()
+        s_min_insp.selected_row = 2u64
+        s_min_insp.inspector_open = true
+        ensure_rename_slot(mut s_min_insp, mini_id.clone(), mini_name)
+        s_min_insp.inspector_id = mini_id
+    }
+    if !capture_one(s_min_insp, 820.0, 520.0, "${dir}/gui_v3_min_inspector.png") { ok = false }
+
+    // Pass 3 renders: Pop-Out Mini Desk (Dark & Light) and Desired-vs-Confirmed Fade Marker.
+    let s_mini_dark = snapshot_state(true, cfg)
+    s_mini_dark.show_mini = true
+    if !capture_mini(s_mini_dark, "${dir}/gui_v5_mini_dark.png") { ok = false }
+
+    let s_mini_light = snapshot_state(false, cfg)
+    s_mini_light.show_mini = true
+    if !capture_mini(s_mini_light, "${dir}/gui_v5_mini_light.png") { ok = false }
+
+    let s_fade = snapshot_state(true, cfg)
+    s_fade.selected_row = 1u64
+    s_fade.desk.group.reported = .Some(gaffer.core.state.LightState.cct(true, 42u8, 4300u16))
+    if s_fade.desk.lights.len() >= 5u64 {
+        s_fade.desk.lights[0u64].reported = .Some(gaffer.core.state.LightState.cct(true, 48u8, 4300u16))
+        s_fade.desk.lights[3u64].reported = .Some(gaffer.core.state.LightState.hsv(true, 32u8, 24u16, 100u8))
+        s_fade.desk.lights[4u64].reported = .Some(gaffer.core.state.LightState.cct(true, 82u8, 5200u16))
+    }
+    if !capture_one(s_fade, 920.0, 580.0, "${dir}/gui_v5_fade_marker.png") { ok = false }
+
+    let s_prefs = snapshot_state(true, cfg)
+    s_prefs.open_panel = .Prefs
+    if !capture_one(s_prefs, 920.0, 580.0, "${dir}/gui_v5_prefs_popover.png") { ok = false }
+
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, SystemSys } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        let cfg: Config = parse_args(args)
+        if !cfg.error.is_empty() {
+            std.sys.Stdio.eprintln("gaffer-gui: ${cfg.error}")
+            std.sys.Stdio.write_out(HELP) ?? ()
+            return 2u8
+        }
+        if cfg.help {
+            std.sys.Stdio.write_out(HELP) ?? ()
+            return 0u8
+        }
+        if cfg.version {
+            std.sys.Stdio.write_out("gaffer-gui ${gaffer.core.VERSION}\n") ?? ()
+            return 0u8
+        }
+        if !cfg.snapshot_dir.is_empty() {
+            return run_snapshots(cfg)
+        }
+        if cfg.socket.is_empty() {
+            cfg.socket = gaffer.ipc.default_socket_path()
+        }
+        run_gui(cfg)
+    }
+}

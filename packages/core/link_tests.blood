@@ -1,0 +1,332 @@
+namespace gaffer.core.link
+
+priv fn state(brightness: u8, kelvin: u16) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState.cct(true, brightness, kelvin)
+}
+
+priv fn states(pairs: [(str, u8)]) -> Map<str, gaffer.core.state.LightState> {
+    let m: Map<str, gaffer.core.state.LightState> = Map.new()
+    for i in 0..pairs.len() {
+        m.insert(pairs[i].0.clone(), state(pairs[i].1, 4200))
+    }
+    m
+}
+
+priv fn ordered(pairs: [(str, u8)]) -> Vec<(str, gaffer.core.state.LightState)> {
+    let out: Vec<(str, gaffer.core.state.LightState)> = []
+    for i in 0..pairs.len() {
+        out.push((pairs[i].0.clone(), state(pairs[i].1, 4200)))
+    }
+    out
+}
+
+priv fn keys() -> Link {
+    Link.learn(ordered([("left", 42), ("right", 35)]))
+}
+
+priv fn brightness_of(m: Map<str, gaffer.core.state.LightState>, id: str) -> u8 {
+    match m.get_cloned_str(id) {
+        .Some(s) => s.brightness
+        .None => 255
+    }
+}
+
+test "learning captures the difference the sketch shows" {
+    let link = keys()
+    assert link.mode == .Offset
+    assert link.offset_of("left") == .Some(0)
+    assert link.offset_of("right") == .Some(-7)
+    assert link.reference() == "left"
+}
+
+test "moving either lamp moves both and keeps the difference" {
+    let link = keys()
+    let from_left = link.resolve("left", state(60, 4200))
+    assert brightness_of(from_left, "left") == 60
+    assert brightness_of(from_left, "right") == 53
+
+    let from_right = link.resolve("right", state(53, 4200))
+    assert brightness_of(from_right, "left") == 60
+    assert brightness_of(from_right, "right") == 53
+}
+
+test "temperature and power mirror rather than offsetting" {
+    let link = keys()
+    let resolved = link.resolve("left", gaffer.core.state.LightState.cct(false, 50, 5600))
+    for member in ["left", "right"] {
+        let s = resolved.get_str(member)?
+        assert s.kelvin == 5600
+        assert !s.on
+    }
+    assert brightness_of(resolved, "left") - brightness_of(resolved, "right") == 7
+}
+
+test "a mirror link moves every member to the same value" {
+    let link = Link.mirror(["left", "right", "mini"])
+    let resolved = link.resolve("mini", state(70, 4200))
+    for member in ["left", "right", "mini"] {
+        assert brightness_of(resolved, member) == 70
+    }
+}
+
+test "the gang compresses at the ceiling instead of losing the offset" {
+    let link = keys()
+    let at_top = link.resolve("left", state(100, 4200))
+    assert brightness_of(at_top, "left") == 100
+    assert brightness_of(at_top, "right") == 93
+
+    let over = link.resolve("right", state(100, 4200))
+    assert brightness_of(over, "left") == 100
+    assert brightness_of(over, "right") == 100
+    assert link.offset_of("right") == .Some(-7)
+
+    let back = link.resolve("right", state(80, 4200))
+    assert brightness_of(back, "left") == 87
+    assert brightness_of(back, "right") == 80
+}
+
+test "the gang compresses at the floor too" {
+    let link = keys()
+    let at_bottom = link.resolve("left", state(3, 4200))
+    assert brightness_of(at_bottom, "left") == 3
+    assert brightness_of(at_bottom, "right") == 0
+}
+
+test "resolving is idempotent so a link cannot oscillate" {
+    let link = keys()
+    let once = link.resolve("left", state(60, 4200))
+    let left_once = once.get_str("left")?
+    let twice = link.resolve("left", left_once)
+    assert brightness_of(once, "left") == brightness_of(twice, "left")
+    assert brightness_of(once, "right") == brightness_of(twice, "right")
+
+    let right_once = once.get_str("right")?
+    let from_other = link.resolve("right", right_once)
+    assert brightness_of(from_other, "left") == brightness_of(once, "left")
+    assert brightness_of(from_other, "right") == brightness_of(once, "right")
+}
+
+test "a light outside the link moves nothing" {
+    assert keys().resolve("mini", state(50, 4200)).is_empty()
+}
+
+test "alt drag teaches the link a new difference" {
+    let link = keys()
+    assert link.relearn("right", 30, states([("left", 42)]))
+    assert link.offset_of("right") == .Some(-12)
+    let resolved = link.resolve("left", state(50, 4200))
+    assert brightness_of(resolved, "right") == 38
+}
+
+test "re learning turns a mirror into an offset link" {
+    let link = Link.mirror(["left", "right"])
+    assert link.relearn("right", 30, states([("left", 42)]))
+    assert link.mode == .Offset
+    assert link.offset_of("right") == .Some(-12)
+}
+
+test "re learning needs an unmoved member to fix the level" {
+    let link = keys()
+    let empty: Map<str, gaffer.core.state.LightState> = Map.new()
+    assert !link.relearn("right", 30, empty)
+    assert link.offset_of("right") == .Some(-7)
+}
+
+test "re learning a light outside the link is refused" {
+    let link = keys()
+    assert !link.relearn("mini", 30, states([("left", 42)]))
+}
+
+test "removing a member leaves the rest intact" {
+    let link = Link.learn(ordered([("left", 42), ("right", 35), ("mini", 20)]))
+    link.remove("right")
+    assert link.len() == 2
+    assert !link.contains("right")
+    assert link.offset_of("mini") == .Some(-22)
+}
+
+test "a three lamp gang keeps every spacing" {
+    let link = Link.learn(ordered([("left", 42), ("mini", 20), ("right", 35)]))
+    let resolved = link.resolve("left", state(52, 4200))
+    assert brightness_of(resolved, "left") == 52
+    assert brightness_of(resolved, "right") == 45
+    assert brightness_of(resolved, "mini") == 30
+}
+
+test "the first lamp named is the reference" {
+    let forward = Link.learn(ordered([("right", 35), ("left", 42)]))
+    assert forward.reference() == "right"
+    assert forward.offset_of("right") == .Some(0)
+    assert forward.offset_of("left") == .Some(7)
+
+    let reversed = Link.learn(ordered([("left", 42), ("right", 35)]))
+    assert reversed.reference() == "left"
+}
+
+test "mirroring snaps every lamp onto the reference" {
+    let link = keys()
+    let moved = link.set_mode(.Mirror, states([("left", 42), ("right", 35)]))
+    let .Some(resolved) = moved else {
+        assert false
+        return
+    }
+    assert link.mode == .Mirror
+    assert brightness_of(resolved, "left") == 42
+    assert brightness_of(resolved, "right") == 42
+    assert link.offset_of("right") == .Some(0)
+}
+
+test "switching back to offset learns what is there now" {
+    let link = Link.mirror(["left", "right"])
+    let moved = link.set_mode(.Offset, states([("left", 50), ("right", 38)]))
+    assert moved.is_none()
+    assert link.mode == .Offset
+    assert link.offset_of("right") == .Some(-12)
+}
+
+test "switching to offset moves nothing" {
+    let link = Link.mirror(["left", "right"])
+    let moved = link.set_mode(.Offset, states([("left", 50), ("right", 38)]))
+    assert moved.is_none()
+}
+
+test "dropping the reference promotes another member" {
+    let link = Link.learn(ordered([("left", 42), ("right", 35), ("mini", 20)]))
+    assert link.reference() == "left"
+    link.remove("left")
+    assert link.reference() != "left"
+    assert link.contains(link.reference())
+    assert link.reference() == "mini"
+}
+
+test "a restored link with an unknown reference falls back" {
+    let offsets = [
+        LinkOffset { id: "a", offset: 0 },
+        LinkOffset { id: "b", offset: -7 }
+    ]
+    let link = Link.from_parts(.Offset, .Some("gone"), offsets)
+    assert link.contains(link.reference())
+
+    let no_reference = Link.from_parts(.Offset, .None, offsets)
+    assert no_reference.contains(no_reference.reference())
+}
+
+test "a gang can be driven by its level with no member at zero" {
+    let link = keys()
+    assert link.relearn("left", 50, states([("right", 35)]))
+    assert link.relearn("right", 28, states([("left", 50)]))
+    for item in link.offsets() {
+        assert item.offset != 0
+    }
+
+    let resolved = link.resolve_from_level(40, state(0, 4200))
+    let left_off = link.offset_of("left") ?? 0
+    let right_off = link.offset_of("right") ?? 0
+    let level_of_left: i32 = brightness_of(resolved, "left").to_i32() - left_off
+    let level_of_right: i32 = brightness_of(resolved, "right").to_i32() - right_off
+    assert level_of_left == 40
+    assert level_of_right == 40
+}
+
+test "driving by level agrees with driving by a member" {
+    let link = keys()
+    let by_member = link.resolve("right", state(53, 4200))
+    let by_level = link.resolve_from_level(60, state(0, 4200))
+    assert brightness_of(by_member, "left") == brightness_of(by_level, "left")
+    assert brightness_of(by_member, "right") == brightness_of(by_level, "right")
+}
+
+test "the level reads back the same from any member" {
+    let link = keys()
+    let now = states([("left", 60), ("right", 53)])
+    assert link.level(now) == .Some(60)
+    assert link.level(states([("right", 53)])) == .Some(60)
+    let empty: Map<str, gaffer.core.state.LightState> = Map.new()
+    assert link.level(empty) == .None
+}
+
+test "a level read back and rewritten is a no op" {
+    let link = keys()
+    let now = states([("left", 60), ("right", 53)])
+    let level = link.level(now) ?? 0
+    let resolved = link.resolve_from_level(level, state(0, 4200))
+    assert brightness_of(resolved, "left") == 60
+    assert brightness_of(resolved, "right") == 53
+}
+
+test "dropping a member needs no re basing" {
+    let link = Link.learn(ordered([("a", 42), ("c", 35), ("d", 20)]))
+    let before = link.resolve_from_level(42, state(0, 4200))
+    link.remove("a")
+    let after = link.resolve_from_level(42, state(0, 4200))
+    for member in ["c", "d"] {
+        assert brightness_of(before, member) == brightness_of(after, member)
+    }
+}
+
+test "link mode names round trip" {
+    assert LinkMode.as_str(.Mirror) == "mirror"
+    assert LinkMode.as_str(.Offset) == "offset"
+    assert LinkMode.parse("mirror") == .Some(.Mirror)
+    assert LinkMode.parse("offset") == .Some(.Offset)
+    assert LinkMode.parse("  MIRROR  ") == .Some(.Mirror)
+    assert LinkMode.parse("OFFSET") == .Some(.Offset)
+    assert LinkMode.parse("solid").is_none()
+    assert LinkMode.parse("").is_none()
+}
+
+test "mirror preserves the first named member as reference" {
+    let m = Link.mirror(["right", "left", "mini"])
+    assert m.mode == .Mirror
+    assert m.reference() == "right"
+    assert m.offset_of("right") == .Some(0)
+    assert m.ordered_members().len() == 3
+    let ord = m.ordered_members()
+    assert ord[0] == "right"
+    assert ord[1] == "left"
+    assert ord[2] == "mini"
+
+    let sorted = m.members()
+    assert sorted.len() == 3
+    assert sorted[0] == "left"
+    assert sorted[1] == "mini"
+    assert sorted[2] == "right"
+}
+
+test "mirror reference is not chosen by lexicographic order" {
+    let m = Link.mirror(["z", "a", "m"])
+    assert m.reference() == "z"
+    let ord = m.ordered_members()
+    assert ord[0] == "z"
+    assert ord[1] == "a"
+    assert ord[2] == "m"
+
+    let empty: [str] = []
+    let none = Link.mirror(empty)
+    assert none.len() == 0
+    assert none.is_empty()
+    assert none.reference() == ""
+    assert none.ordered_members().is_empty()
+}
+
+test "offsets are stored and returned in sorted id order" {
+    let link = Link.learn(ordered([("z", 50), ("a", 40), ("m", 30)]))
+    assert link.reference() == "z"
+    let offs = link.offsets()
+    assert offs.len() == 3
+    assert offs[0].id == "a"
+    assert offs[1].id == "m"
+    assert offs[2].id == "z"
+
+    let ord = link.ordered_members()
+    assert ord[0] == "z"
+    assert ord[1] == "a"
+    assert ord[2] == "m"
+}
+
+test "link json round trips" {
+    let link = keys()
+    let encoded: str = std.json.encode(link)
+    let decoded: Link = std.json.decode(encoded)?
+    assert decoded == link
+}

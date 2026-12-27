@@ -1,0 +1,507 @@
+namespace gaffer.core.hand
+
+const NONE: Options = Options {
+    tungsten: false,
+    fade: false,
+    soft_switch: false,
+    in_turn: false,
+    nod: false
+}
+const FADE: Options = Options {
+    tungsten: false,
+    fade: true,
+    soft_switch: false,
+    in_turn: false,
+    nod: false
+}
+const SOFT: Options = Options {
+    tungsten: false,
+    fade: false,
+    soft_switch: true,
+    in_turn: false,
+    nod: false
+}
+const ALL: Options = Options {
+    tungsten: true,
+    fade: true,
+    soft_switch: true,
+    in_turn: true,
+    nod: true
+}
+
+priv fn lit(brightness: u8, kelvin: u16) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState.cct(true, brightness, kelvin)
+}
+
+priv fn dark(brightness: u8, kelvin: u16) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState.cct(false, brightness, kelvin)
+}
+
+priv fn final_state(steps: [Step]) -> gaffer.core.state.LightState {
+    steps[steps.len() - 1].state
+}
+
+priv fn final_ms(steps: [Step]) -> u32 {
+    steps[steps.len() - 1].at_ms
+}
+
+priv fn test_seen(brightness: u8) -> f64 {
+    std.f64.sqrt(brightness.to_f64() / 100.0)
+}
+
+test "every option is off until someone turns it on" {
+    assert Options.default() == NONE
+    for pair in Options.default().iter() {
+        assert !pair.1
+    }
+}
+
+test "every named option can be switched and read back" {
+    let names = Options.names()
+    assert names.len() == 5
+    assert names[0] == "tungsten"
+    assert names[1] == "fade"
+    assert names[2] == "soft-switch"
+    assert names[3] == "in-turn"
+    assert names[4] == "nod"
+    for name in names {
+        let options = Options.default()
+        assert options.set(name, true)
+        assert options.get(name) == .Some(true)
+        let count: u64 = 0
+        for pair in options.iter() {
+            if pair.1 {
+                count += 1
+            }
+        }
+        assert count == 1
+        assert Options.describe(name).is_some()
+    }
+}
+
+test "an unknown option is refused rather than ignored" {
+    let options = Options.default()
+    assert !options.set("strobe", true)
+    assert options.get("strobe") == .None
+    assert options == NONE
+    assert Options.describe("strobe").is_none()
+}
+
+test "at full brightness tungsten is exactly my temperature" {
+    for top in [2900u16, 3400, 4200, 5600, 7000] {
+        assert tungsten(top, 100) == top
+    }
+}
+
+test "dimming only ever warms and never leaves the lamps range" {
+    let top: u16 = 2900
+    while top <= 7000 {
+        let before = tungsten(top, 100)
+        let b: i32 = 99
+        while b >= 0 {
+            let bri: u8 = b.to_u8()
+            let now = tungsten(top, bri)
+            assert now <= before
+            assert now >= gaffer.core.color.MIN_KELVIN && now <= top
+            before = now
+            b -= 1
+        }
+        top += 50
+    }
+}
+
+test "the filament table is the law it claims to be" {
+    for brightness in 0..=100 {
+        let factor: u16 = FILAMENT[brightness]
+        let law: f64 = 10000.0 * std.f64.pow(brightness.to_f64() / 100.0, 0.42 / 3.4)
+        let diff: f64 = law - factor.to_f64()
+        let abs_diff: f64 = if diff < 0.0 { -diff } else { diff }
+        assert abs_diff <= 1.0
+    }
+}
+
+test "from 4400k the light is an ember at the floor" {
+    assert tungsten(4400, FLOOR) == gaffer.core.color.MIN_KELVIN
+    assert tungsten(4400, 46) == 3997
+}
+
+test "with everything off every move is the single write of today" {
+    let states: [gaffer.core.state.LightState] = [
+        lit(46, 4400),
+        lit(3, 2900),
+        dark(46, 4400),
+        dark(10, 7000),
+        lit(100, 7000)
+    ]
+    for i in 0..states.len() {
+        for j in 0..states.len() {
+            let steps = travel(states[i], states[j], NONE, false)
+            assert steps.len() == 1
+            assert steps[0] == Step { at_ms: 0, state: states[j] }
+        }
+    }
+}
+
+test "a fade starts at once and ends exactly where it was asked" {
+    for lo in 0..=100 {
+        for hi in 0..=100 {
+            let start = lit(lo.to_u8(), 4200)
+            let goal = lit(hi.to_u8(), 4200)
+            let steps = travel(start, goal, FADE, false)
+            assert steps[0].at_ms == 0
+            assert final_state(steps) == goal
+        }
+    }
+}
+
+test "a fade never turns back and never repeats a setting" {
+    for lo in 0..=100 {
+        for hi in 0..=100 {
+            let start = lit(lo.to_u8(), 4200)
+            let goal = lit(hi.to_u8(), 4200)
+            let steps = travel(start, goal, FADE, false)
+            let last = start
+            for step in steps {
+                if lo != hi {
+                    assert !same_setting(step.state, last)
+                }
+                let a: u8 = last.brightness
+                let b: u8 = step.state.brightness
+                if hi >= lo {
+                    assert b >= a
+                } else {
+                    assert b <= a
+                }
+                last = step.state
+            }
+            if steps.len() > 1 {
+                for k in 0..(steps.len() - 1) {
+                    assert steps[k].at_ms < steps[k + 1].at_ms
+                }
+            }
+        }
+    }
+}
+
+test "a fade spends no more than seven writes a second" {
+    for lo in 0..=100 {
+        for hi in 0..=100 {
+            let steps = travel(lit(lo.to_u8(), 4200), lit(hi.to_u8(), 4200), FADE, false)
+            assert steps.len() <= 10
+            if steps.len() > 1 {
+                for k in 0..(steps.len() - 1) {
+                    let gap: i32 = steps[k + 1].at_ms.to_i32() - steps[k].at_ms.to_i32()
+                    assert gap >= 100
+                }
+            }
+        }
+    }
+}
+
+test "a longer way takes longer" {
+    let short = final_ms(travel(lit(46, 4200), lit(56, 4200), FADE, false))
+    let medium = final_ms(travel(lit(46, 4200), lit(80, 4200), FADE, false))
+    let long = final_ms(travel(lit(3, 4200), lit(100, 4200), FADE, false))
+    assert short < medium
+    assert medium < long
+    assert long <= 1500
+}
+
+test "a key press is a nudge of two writes" {
+    let steps = travel(lit(46, 4200), lit(56, 4200), FADE, false)
+    assert steps.len() == 2
+    assert steps[1].at_ms < 250
+}
+
+test "a fade leaves fast and settles slowly" {
+    let steps = travel(lit(3, 4200), lit(100, 4200), FADE, false)
+    let first: f64 = test_seen(steps[0].state.brightness) - test_seen(3)
+    let n: u64 = steps.len()
+    let last: f64 = test_seen(steps[n - 1].state.brightness)
+        - test_seen(steps[n - 2].state.brightness)
+    assert first > 3.0 * last
+}
+
+test "taking over mid fade goes on from where the light is" {
+    let first = travel(lit(10, 4200), lit(90, 4200), FADE, false)
+    let middle = first[first.len() / 2].state
+    let back = travel(middle, lit(10, 4200), FADE, false)
+    assert back[0].state.brightness < middle.brightness
+    for step in back {
+        assert step.state.brightness <= middle.brightness
+    }
+}
+
+test "a change of colour alone is a move too" {
+    let steps = travel(lit(40, 7000), lit(40, 2900), FADE, false)
+    assert steps.len() > 2 && steps.len() <= 8
+    for step in steps {
+        assert step.state.brightness == 40
+    }
+    for k in 0..(steps.len() - 1) {
+        assert steps[k + 1].state.kelvin < steps[k].state.kelvin
+    }
+}
+
+test "with tungsten every step is as warm as its own brightness" {
+    let options = Options {
+        tungsten: true,
+        fade: true,
+        soft_switch: false,
+        in_turn: false,
+        nod: false
+    }
+    let steps = travel(shown(lit(80, 4400), true), lit(5, 4400), options, false)
+    for step in steps {
+        assert step.state.kelvin == tungsten(4400, step.state.brightness)
+    }
+    assert final_state(steps) == lit(5, tungsten(4400, 5))
+}
+
+test "a move that changes nothing is one write and no more" {
+    let steps = travel(lit(40, 4200), lit(40, 4200), ALL, false)
+    assert steps.len() == 1
+    assert steps[0] == Step { at_ms: 0, state: shown(lit(40, 4200), true) }
+}
+
+test "switching on softly catches at the floor and comes up" {
+    let steps = travel(dark(60, 4200), lit(60, 4200), SOFT, false)
+    assert steps[0] == Step { at_ms: 0, state: lit(FLOOR, 4200) }
+    assert final_state(steps) == lit(60, 4200)
+    assert steps.len() >= 4
+    for k in 0..(steps.len() - 1) {
+        assert steps[k + 1].state.brightness > steps[k].state.brightness
+    }
+}
+
+test "a lamp asked for no more than the floor just comes on" {
+    assert travel(dark(3, 4200), lit(3, 4200), SOFT, false).len() == 1
+}
+
+test "switching off softly drops holds one ember and goes" {
+    let off = dark(60, 4200)
+    let steps = travel(lit(60, 4200), off, SOFT, false)
+    assert steps.len() == 3
+    assert steps[0] == Step { at_ms: 0, state: lit(10, 4200) }
+    assert steps[1].state == lit(FLOOR, gaffer.core.color.MIN_KELVIN)
+    assert steps[2] == Step { at_ms: OUT_AT_MS, state: off }
+}
+
+test "off leaves the lamp the brightness to come back to" {
+    for options in [NONE, SOFT, ALL] {
+        let steps = travel(lit(60, 4200), dark(60, 4200), options, false)
+        let last = final_state(steps)
+        assert !last.on
+        assert last.brightness == 60
+    }
+}
+
+test "a low lamp going out is not sent its ember twice" {
+    let options = Options {
+        tungsten: true,
+        fade: false,
+        soft_switch: true,
+        in_turn: false,
+        nod: false
+    }
+    let steps = travel(shown(lit(14, 3400), true), dark(14, 3400), options, false)
+    assert steps.len() == 2
+    assert steps[0].state.brightness == FLOOR
+    assert !steps[1].state.on
+
+    for opts in [SOFT, ALL] {
+        for bri in 0..=100 {
+            let brightness = bri.to_u8()
+            let last = shown(lit(brightness, 4200), opts.tungsten)
+            let out = travel(last, dark(brightness, 4200), opts, false)
+            for step in out {
+                assert !same_setting(step.state, last)
+                last = step.state
+            }
+        }
+    }
+}
+
+test "a lamp already an ember goes out without ceremony" {
+    let ember = lit(FLOOR, gaffer.core.color.MIN_KELVIN)
+    let off = dark(FLOOR, gaffer.core.color.MIN_KELVIN)
+    let steps = travel(ember, off, SOFT, false)
+    assert steps.len() == 1
+    assert steps[0] == Step { at_ms: 0, state: off }
+}
+
+test "standing still a lamp goes straight there" {
+    assert travel(lit(10, 4200), lit(90, 4200), FADE, true).len() == 1
+    assert travel(lit(60, 4200), dark(60, 4200), SOFT, true).len() == 1
+}
+
+test "standing still a lamp still never goes from dark to glaring" {
+    let steps = travel(dark(100, 4200), lit(100, 4200), ALL, true)
+    assert steps.len() == 2
+    assert steps[0].state.brightness == FLOOR
+    assert steps[1].at_ms >= 300
+}
+
+test "a gang keeps its spacing at every step of the way" {
+    let pairs: [(i32, i32, i32)] = [(46, 28, 30), (60, 53, -40), (20, 12, 55), (90, 70, -60)]
+    for pair in pairs {
+        let key: i32 = pair.0
+        let fill: i32 = pair.1
+        let by: i32 = pair.2
+        let moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)] = [
+            (lit(key.to_u8(), 4200), lit((key + by).to_u8(), 4200)),
+            (lit(fill.to_u8(), 4200), lit((fill + by).to_u8(), 4200))
+        ]
+        let plans = together(moves, FADE, false)
+        assert plans[0].len() == plans[1].len()
+        for k in 0..plans[0].len() {
+            let a = plans[0][k]
+            let b = plans[1][k]
+            assert a.at_ms == b.at_ms
+            let diff: i32 = a.state.brightness.to_i32() - b.state.brightness.to_i32()
+            assert diff == key - fill
+        }
+    }
+}
+
+test "fading each gang member alone would lose the spacing" {
+    let key = travel(lit(46, 4200), lit(16, 4200), FADE, false)
+    let fill = travel(lit(28, 4200), lit(3, 4200), FADE, false)
+    let apart: bool = key.len() != fill.len()
+    if !apart {
+        for k in 0..key.len() {
+            let diff: i32 =
+                key[k].state.brightness.to_i32() - fill[k].state.brightness.to_i32()
+            let abs: i32 = if diff < 0 { -diff } else { diff }
+            if abs != 18 && k != key.len() - 1 {
+                apart = true
+            }
+        }
+    }
+    assert apart
+}
+
+test "a gang member ends exactly where it was asked even when compressed" {
+    let moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)] = [
+        (lit(30, 4200), lit(5, 4200)),
+        (lit(10, 4200), lit(3, 4200))
+    ]
+    let plans = together(moves, FADE, false)
+    assert final_state(plans[0]) == lit(5, 4200)
+    assert final_state(plans[1]) == lit(3, 4200)
+    for k in 0..(plans[1].len() - 1) {
+        assert plans[1][k + 1].state.brightness < plans[1][k].state.brightness
+    }
+}
+
+test "a gang without fade is one write each" {
+    let moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)] = [
+        (lit(46, 4200), lit(60, 4200)),
+        (lit(28, 4200), lit(42, 4200))
+    ]
+    let plans = together(moves, NONE, false)
+    for plan in plans {
+        assert plan.len() == 1
+    }
+}
+
+test "the lamp going up leads the one coming down" {
+    let moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)] = [
+        (lit(46, 4200), lit(14, 4200)),
+        (lit(10, 4200), lit(24, 4200))
+    ]
+    let waits = in_turn(moves)
+    assert waits.len() == 2
+    assert waits[0] == IN_TURN_MS
+    assert waits[1] == 0
+}
+
+test "the brighter lamp leads when both go the same way" {
+    let up_moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)] = [
+        (lit(4, 4200), lit(28, 4200)),
+        (lit(7, 4200), lit(46, 4200))
+    ]
+    let up = in_turn(up_moves)
+    assert up.len() == 2
+    assert up[0] == IN_TURN_MS
+    assert up[1] == 0
+
+    let on_moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)] = [
+        (dark(46, 4200), lit(46, 4200)),
+        (dark(28, 4200), lit(28, 4200))
+    ]
+    let on = in_turn(on_moves)
+    assert on.len() == 2
+    assert on[0] == 0
+    assert on[1] == IN_TURN_MS
+}
+
+test "a nod dips once and ends exactly where it began" {
+    for bri in 5..=100 {
+        let brightness = bri.to_u8()
+        let at = lit(brightness, 3987)
+        let steps = nod(at)
+        assert steps.len() >= 2 && steps.len() <= 3
+        assert final_state(steps) == at
+        for step in steps {
+            assert step.state.brightness <= brightness && step.state.on
+            assert step.state.kelvin == at.kelvin
+        }
+        assert steps[0].state.brightness < brightness
+    }
+}
+
+test "a lamp that is off or at the floor cannot nod" {
+    assert nod(dark(60, 4200)).is_empty()
+    assert nod(lit(FLOOR, 4200)).is_empty()
+}
+
+test "hand constants match the documented measurement" {
+    assert FLOOR == 3
+    assert IN_TURN_MS == 180
+    assert EMBER_AT_MS == 150
+    assert OUT_AT_MS == 750
+    assert CATCH_MS == 140
+    assert STILL_ON_MS == 400
+    assert FILAMENT.len() == 101
+    assert FILAMENT[0] == 0
+    assert FILAMENT[1] == 5662
+    assert FILAMENT[100] == 10000
+}
+
+test "same setting compares colour mode relevant fields" {
+    let a = lit(50, 4200)
+    assert same_setting(a, lit(50, 4202))
+    assert !same_setting(a, lit(51, 4200))
+    assert !same_setting(a, lit(50, 4400))
+    assert !same_setting(a, dark(50, 4200))
+
+    let h = gaffer.core.state.LightState.hsv(true, 50, 200, 70)
+    let h_other_kelvin = gaffer.core.state.LightState.hsv(true, 50, 200, 70)
+    assert same_setting(h, h_other_kelvin)
+    assert !same_setting(h, gaffer.core.state.LightState.hsv(true, 50, 201, 70))
+    assert !same_setting(h, gaffer.core.state.LightState.hsv(true, 50, 200, 71))
+    let c_same_shape = gaffer.core.state.LightState.cct(true, 50, 4200)
+    assert !same_setting(h, c_same_shape)
+}
+
+test "shown warms only cct states" {
+    let c = lit(46, 4400)
+    assert shown(c, true) == lit(46, tungsten(4400, 46))
+    assert shown(c, false) == c
+
+    let h = gaffer.core.state.LightState.hsv(true, 46, 120, 80)
+    assert shown(h, true) == h
+}
+
+test "an hsv fade preserves colour fields and ends exactly" {
+    let start = gaffer.core.state.LightState.hsv(true, 20, 210, 60)
+    let goal = gaffer.core.state.LightState.hsv(true, 80, 210, 60)
+    let steps = travel(start, goal, FADE, false)
+    assert final_state(steps) == goal
+    for step in steps {
+        assert step.state.color_mode == .Hsv
+        assert step.state.hue == 210
+        assert step.state.saturation == 60
+    }
+}

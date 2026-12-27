@@ -1,0 +1,566 @@
+namespace gaffer.mcp
+
+// Tool dispatch, resource reads, and prompt construction. Every handler takes an
+// already-connected IPC client so the stdio loop can reconnect per call and tests
+// can drive handlers over a Unix socket pair.
+
+priv fn ok_result() -> mcp.Tool.Result {
+    mcp.Tool.Result.text("{\"ok\":true}")
+}
+
+priv fn json_text(text: str) -> mcp.Tool.Result {
+    mcp.Tool.Result.text(text.clone())
+}
+
+priv fn desk_result(desk: gaffer.ipc.DeskSnapshot) -> mcp.Tool.Result {
+    mcp.Tool.Result.text(std.json.encode<gaffer.ipc.DeskSnapshot>(desk))
+}
+
+priv fn signed_token(prefix: str, delta: i32, suffix: str) -> str {
+    let out: str = prefix.clone()
+    if delta >= 0 {
+        out.push("+")
+    }
+    std.text.push_i64(mut out, delta.to_i64())
+    out.push(suffix)
+    out
+}
+
+priv fn absolute_token(prefix: str, value: i32, suffix: str) -> str {
+    let out: str = prefix.clone()
+    std.text.push_i64(mut out, value.to_i64())
+    out.push(suffix)
+    out
+}
+
+/// Turn structured `set_light` arguments into CLI-style value tokens.
+pub fn set_light_tokens(args: SetLightArgs) -> Result<Vec<str>, str> {
+    let tokens: Vec<str> = args.tokens.clone()
+    let has_structured = args.power.is_some()
+        || args.brightness.is_some()
+        || args.brightness_delta.is_some()
+        || args.kelvin.is_some()
+        || args.kelvin_delta.is_some()
+        || args.hue.is_some()
+        || args.hue_delta.is_some()
+        || args.saturation.is_some()
+        || args.saturation_delta.is_some()
+        || args.hex.is_some()
+        || args.color_mode.is_some()
+    if !tokens.is_empty() {
+        if has_structured {
+            return .Err("tokens cannot be combined with structured value fields")
+        }
+        return .Ok(tokens)
+    }
+    if !has_structured {
+        return .Err("set_light needs at least one change (or raw tokens)")
+    }
+    if args.brightness.is_some() && args.brightness_delta.is_some() {
+        return .Err("give brightness or brightness_delta, not both")
+    }
+    if args.kelvin.is_some() && args.kelvin_delta.is_some() {
+        return .Err("give kelvin or kelvin_delta, not both")
+    }
+    if args.hue.is_some() && args.hue_delta.is_some() {
+        return .Err("give hue or hue_delta, not both")
+    }
+    if args.saturation.is_some() && args.saturation_delta.is_some() {
+        return .Err("give saturation or saturation_delta, not both")
+    }
+
+    let out: Vec<str> = []
+    match args.power.clone() {
+        .Some(p) => {
+            let lower: str = std.text.lower(p)
+            if lower != "on" && lower != "off" && lower != "toggle" {
+                return .Err("power must be one of: on, off, toggle")
+            }
+            out.push(lower)
+        }
+        .None => ()
+    }
+    match args.brightness {
+        .Some(v) => {
+            if v < 0 || v > 100 {
+                return .Err("brightness must be between 0 and 100")
+            }
+            out.push(absolute_token("", v, "%"))
+        }
+        .None => ()
+    }
+    match args.brightness_delta {
+        .Some(d) => out.push(signed_token("", d, "%")),
+        .None => ()
+    }
+    match args.kelvin {
+        .Some(v) => {
+            if v < 2900 || v > 7000 {
+                return .Err("kelvin must be between 2900 and 7000")
+            }
+            out.push(absolute_token("", v, "k"))
+        }
+        .None => ()
+    }
+    match args.kelvin_delta {
+        .Some(d) => out.push(signed_token("", d, "k")),
+        .None => ()
+    }
+    match args.hue {
+        .Some(v) => {
+            if v < 0 || v > 360 {
+                return .Err("hue must be between 0 and 360")
+            }
+            out.push(absolute_token("hue:", v, ""))
+        }
+        .None => ()
+    }
+    match args.hue_delta {
+        .Some(d) => out.push(signed_token("hue:", d, "")),
+        .None => ()
+    }
+    match args.saturation {
+        .Some(v) => {
+            if v < 0 || v > 100 {
+                return .Err("saturation must be between 0 and 100")
+            }
+            out.push(absolute_token("sat:", v, "%"))
+        }
+        .None => ()
+    }
+    match args.saturation_delta {
+        .Some(d) => out.push(signed_token("sat:", d, "%")),
+        .None => ()
+    }
+    match args.hex.clone() {
+        .Some(raw) => {
+            if gaffer.core.color.parse_hex_rgb(raw).is_none() {
+                return .Err("hex must be a #RRGGBB colour")
+            }
+            let trimmed: str = raw.trim()
+            if trimmed.starts_with("#") {
+                out.push(trimmed.clone())
+            } else {
+                out.push("#${trimmed}")
+            }
+        }
+        .None => ()
+    }
+    match args.color_mode.clone() {
+        .Some(raw) => {
+            let lower: str = std.text.lower(raw.trim())
+            if lower != "cct" && lower != "hsv" {
+                return .Err("color_mode must be 'cct' or 'hsv'")
+            }
+            out.push(lower)
+        }
+        .None => ()
+    }
+    .Ok(out)
+}
+
+/// Execute one `tools/call` against a connected IPC client.
+pub fn dispatch(
+    mut c: gaffer.ipc.Client,
+    name: str,
+    arguments_raw: str,
+) -> mcp.Tool.Result needs { std.sys.Net } {
+    match name {
+        "list_lights" => {
+            let _args = match try std.json.decode<EmptyArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let desk = match try gaffer.ipc.Client.get_desk(mut c, true) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "get_light_info" => {
+            let args = match try std.json.decode<GetLightArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let light = match try gaffer.ipc.Client.get_light(mut c, args.selector) {
+                .Ok(l) => l,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            json_text(std.json.encode<gaffer.ipc.LightView>(light))
+        }
+        "set_light" => {
+            let args = match try std.json.decode<SetLightArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let selector: str = args.selector.clone()
+            let tokens = match set_light_tokens(args) {
+                .Ok(t) => t,
+                .Err(msg) => return mcp.Tool.Result.error(msg),
+            }
+            let desk = match try gaffer.ipc.Client.set_state(mut c, selector, move tokens) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "set_brightness_alone" => {
+            let args = match try std.json.decode<SetBrightnessAloneArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            if args.brightness > 100 {
+                return mcp.Tool.Result.error("brightness must be between 0 and 100")
+            }
+            let desk = match try gaffer.ipc.Client.set_brightness_alone(
+                mut c,
+                args.id,
+                args.brightness,
+            ) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "identify_light" => {
+            let args = match try std.json.decode<IdentifyArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let ids = match try gaffer.ipc.Client.identify(mut c, args.selector) {
+                .Ok(v) => v,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            json_text(std.json.encode<IdsOut>(IdsOut { ids: ids }))
+        }
+        "link_lights" => {
+            let args = match try std.json.decode<LinkLightsArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let mirror: bool = args.mirror
+            let desk = match try gaffer.ipc.Client.link(mut c, args.selectors, mirror) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "unlink_lights" => {
+            let args = match try std.json.decode<UnlinkArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let desk = match try gaffer.ipc.Client.unlink(mut c, args.selector) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "set_link_mode" => {
+            let args = match try std.json.decode<SetLinkModeArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let .Some(parsed_mode) = gaffer.core.link.LinkMode.parse(args.mode) else {
+                return mcp.Tool.Result.error("mode must be 'mirror' or 'offset'")
+            }
+            let desk = match try gaffer.ipc.Client.set_link_mode(
+                mut c,
+                args.selector,
+                parsed_mode.as_str(),
+            ) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "set_link_level" => {
+            let args = match try std.json.decode<SetLinkLevelArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let desk = match try gaffer.ipc.Client.set_link_level(
+                mut c,
+                args.selector,
+                args.level,
+            ) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "list_scenes" => {
+            let _args = match try std.json.decode<EmptyArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let desk = match try gaffer.ipc.Client.get_desk(mut c, true) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            json_text(std.json.encode<ScenesOut>(ScenesOut { scenes: desk.scenes.clone() }))
+        }
+        "save_scene" => {
+            let args = match try std.json.decode<SceneNameArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let validated = match gaffer.core.text.validate_scene_name(args.name) {
+                .Ok(n) => n,
+                .Err(msg) => return mcp.Tool.Result.error(msg),
+            }
+            match try gaffer.ipc.Client.save_scene(mut c, validated) {
+                .Ok(_) => ok_result(),
+                .Err(e) => mcp.Tool.Result.error(e.message()),
+            }
+        }
+        "apply_scene" => {
+            let args = match try std.json.decode<SceneNameArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let validated = match gaffer.core.text.validate_scene_name(args.name) {
+                .Ok(n) => n,
+                .Err(msg) => return mcp.Tool.Result.error(msg),
+            }
+            let desk = match try gaffer.ipc.Client.apply_scene(mut c, validated) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "delete_scene" => {
+            let args = match try std.json.decode<SceneNameArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let validated = match gaffer.core.text.validate_scene_name(args.name) {
+                .Ok(n) => n,
+                .Err(msg) => return mcp.Tool.Result.error(msg),
+            }
+            match try gaffer.ipc.Client.delete_scene(mut c, validated) {
+                .Ok(_) => ok_result(),
+                .Err(e) => mcp.Tool.Result.error(e.message()),
+            }
+        }
+        "undo" => {
+            let _args = match try std.json.decode<EmptyArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let outcome = match try gaffer.ipc.Client.back(mut c) {
+                .Ok(o) => o,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            json_text(std.json.encode<gaffer.ipc.BackOutcome>(outcome))
+        }
+        "get_options" => {
+            let _args = match try std.json.decode<EmptyArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let desk = match try gaffer.ipc.Client.get_desk(mut c, true) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            json_text(std.json.encode<gaffer.core.hand.Options>(desk.options))
+        }
+        "set_option" => {
+            let args = match try std.json.decode<SetOptionArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            if !gaffer.core.hand.Options.names().contains(args.name) {
+                return mcp.Tool.Result.error(
+                    "unknown option: ${args.name} (expected tungsten, fade, soft-switch, in-turn, or nod)",
+                )
+            }
+            match try gaffer.ipc.Client.set_option(mut c, args.name, args.on) {
+                .Ok(_) => ok_result(),
+                .Err(e) => mcp.Tool.Result.error(e.message()),
+            }
+        }
+        "get_settings" => {
+            let args = match try std.json.decode<GetSettingsArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let settings = match try gaffer.ipc.Client.get_settings(mut c, args.selector) {
+                .Ok(s) => s,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            json_text(std.json.encode<gaffer.core.settings.LightSettings>(settings))
+        }
+        "update_settings" => {
+            let args = match try std.json.decode<UpdateSettingsArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let patch: gaffer.core.settings.SettingsPatch = gaffer.core.settings.SettingsPatch {
+                power_on_behavior: args.power_on_behavior,
+                power_on_brightness: args.power_on_brightness,
+                power_on_kelvin: args.power_on_kelvin,
+                power_on_hue: args.power_on_hue,
+                power_on_saturation: args.power_on_saturation,
+                switch_on_duration_ms: args.switch_on_duration_ms,
+                switch_off_duration_ms: args.switch_off_duration_ms,
+                color_change_duration_ms: args.color_change_duration_ms,
+                bypass_battery: args.bypass_battery,
+                energy_saving: args.energy_saving,
+                wifi_led: args.wifi_led.clone(),
+                fav1_led: args.fav1_led.clone(),
+                fav2_led: args.fav2_led.clone(),
+            }
+            if gaffer.core.settings.SettingsPatch.is_empty(patch) {
+                return mcp.Tool.Result.error("update_settings needs at least one field to change")
+            }
+            let settings = match try gaffer.ipc.Client.update_settings(
+                mut c,
+                args.selector,
+                move patch,
+            ) {
+                .Ok(s) => s,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            json_text(std.json.encode<gaffer.core.settings.LightSettings>(settings))
+        }
+        "rescan" => {
+            let _args = match try std.json.decode<EmptyArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try gaffer.ipc.Client.rescan(mut c) {
+                .Ok(_) => ok_result(),
+                .Err(e) => mcp.Tool.Result.error(e.message()),
+            }
+        }
+        "add_device" => {
+            let args = match try std.json.decode<AddDeviceArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            let desk = match try gaffer.ipc.Client.add_device(
+                mut c,
+                args.address,
+                args.port,
+                args.name.clone(),
+            ) {
+                .Ok(d) => d,
+                .Err(e) => return mcp.Tool.Result.error(e.message()),
+            }
+            desk_result(desk)
+        }
+        "rename_device" => {
+            let args = match try std.json.decode<RenameDeviceArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try gaffer.ipc.Client.rename_device(mut c, args.selector, args.name) {
+                .Ok(_) => ok_result(),
+                .Err(e) => mcp.Tool.Result.error(e.message()),
+            }
+        }
+        "set_hidden" => {
+            let args = match try std.json.decode<SetHiddenArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try gaffer.ipc.Client.set_hidden(mut c, args.selector, args.hidden) {
+                .Ok(_) => ok_result(),
+                .Err(e) => mcp.Tool.Result.error(e.message()),
+            }
+        }
+        _ => mcp.Tool.Result.error("unknown tool: $name"),
+    }
+}
+
+/// Read one of the three JSON resources from the daemon.
+pub fn read_resource(
+    mut c: gaffer.ipc.Client,
+    uri: str,
+) -> Result<Vec<mcp.Resource.Contents>, jsonrpc.RpcError> needs { std.sys.Net } {
+    if uri != "gaffer://desk" && uri != "gaffer://scenes" && uri != "gaffer://options" {
+        return .Err(mcp.resource_not_found(uri))
+    }
+    let desk = match try gaffer.ipc.Client.get_desk(mut c, true) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(jsonrpc.RpcError.internal_error(e.message())),
+    }
+    if uri == "gaffer://desk" {
+        let text: str = std.json.encode<gaffer.ipc.DeskSnapshot>(desk)
+        return .Ok([mcp.Resource.Contents.Text {
+            uri: uri.clone(),
+            mime_type: .Some("application/json"),
+            text: text,
+        }])
+    }
+    if uri == "gaffer://scenes" {
+        let text: str = std.json.encode<ScenesOut>(ScenesOut { scenes: desk.scenes.clone() })
+        return .Ok([mcp.Resource.Contents.Text {
+            uri: uri.clone(),
+            mime_type: .Some("application/json"),
+            text: text,
+        }])
+    }
+    let text: str = std.json.encode<gaffer.core.hand.Options>(desk.options)
+    .Ok([mcp.Resource.Contents.Text {
+        uri: uri.clone(),
+        mime_type: .Some("application/json"),
+        text: text,
+    }])
+}
+
+/// Build the studio-lighting-setup prompt for a validated preset.
+pub fn prompt_for(
+    name: str,
+    arguments: Vec<(str, str)>,
+) -> Result<mcp.Prompt.Result, jsonrpc.RpcError> {
+    if name != "studio-lighting-setup" {
+        return .Err(jsonrpc.RpcError.invalid_params("unknown prompt: ${name}"))
+    }
+    let preset: str = "general"
+    let seen: bool = false
+    for pair in arguments {
+        if pair.0 == "preset" {
+            if seen {
+                return .Err(jsonrpc.RpcError.invalid_params("preset was given more than once"))
+            }
+            seen = true
+            preset = std.text.lower(pair.1)
+        } else {
+            return .Err(jsonrpc.RpcError.invalid_params(
+                "unknown prompt argument: ${pair.0}",
+            ))
+        }
+    }
+    let text: str = ""
+    let desc: str = ""
+    if seen && preset == "camera" {
+        desc = "Camera-ready studio lighting preset"
+        text = "Set up the desk for camera: use list_lights to see the desk, then set the key light to on, 5600K and 75% brightness, a fill light to 4200K and 35%, and a background light to 3000K and 25%. Keep links intact and use save_scene when the look is right."
+    } else if seen && preset == "reading" {
+        desc = "Warm reading lighting preset"
+        text = "Set up the desk for reading: use list_lights, then set every light to on, 4000K and 60% brightness (about 5200K for a cooler page if needed). Avoid harsh shadows and save the result as the reading scene."
+    } else if seen && preset == "focus" {
+        desc = "High-contrast focus lighting preset"
+        text = "Set up the desk for focus: use list_lights, then set the working light to on, 5000K and 85% brightness while leaving ambient fill low (3200K at 25%). This keeps contrast crisp for detail work."
+    } else if seen && preset == "ambient" {
+        desc = "Soft ambient lighting preset"
+        text = "Set up the desk as ambient light: use list_lights, then set lights to on, 3200K and 30% brightness with even coverage. Adjust the group with set_light on selector all and save a scene once it feels right."
+    } else if seen {
+        return .Err(jsonrpc.RpcError.invalid_params(
+            "preset must be one of: camera, reading, focus, ambient",
+        ))
+    } else {
+        desc = "Studio lighting setup guide"
+        text = "Set up the desk with gaffer: call list_lights to inspect every light and its state, choose a warm/cool temperature with set_light (for example 5600K at 75%), link paired lamps with link_lights, and save the look with save_scene. Pass preset=camera, reading, focus, or ambient for a specific recipe."
+    }
+    let result: mcp.Prompt.Result = mcp.Prompt.Result {
+        description: .Some(desc),
+        messages: [mcp.Prompt.Message {
+            role: .User,
+            content: .Text { text: text },
+        }],
+    }
+    .Ok(result)
+}

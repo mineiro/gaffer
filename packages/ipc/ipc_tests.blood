@@ -1,0 +1,563 @@
+namespace gaffer.ipc
+
+priv fn sample_light() -> LightView {
+    LightView {
+        id: "AA:BB:CC:DD:EE:FF",
+        name: "Desk Left",
+        device_name: "Elgato Key Light",
+        model: "Key Light MK.2",
+        firmware: "1.0.4",
+        firmware_build: 199,
+        serial_number: "SN-123",
+        address: "192.168.1.20:9123",
+        board_type: 205,
+        kind: .KeyLightMk2,
+        capabilities: gaffer.core.accessory.capabilities_for_board(205),
+        online: true,
+        online_count: 1,
+        state: gaffer.core.state.LightState.cct(true, 55, 4200),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 1,
+        gang: .Some(GangView {
+            mode: "offset",
+            reference: "AA:BB:CC:DD:EE:FF",
+            members: [
+                gaffer.core.link.LinkOffset { id: "AA:BB:CC:DD:EE:FF", offset: 0 },
+                gaffer.core.link.LinkOffset { id: "11:22:33:44:55:66", offset: -10 }
+            ]
+        }),
+        wifi: .Some(gaffer.core.settings.WifiInfo {
+            ssid: "Desk",
+            frequency_mhz: 5180,
+            rssi: -48
+        }),
+        battery: .None,
+        power_info: .None,
+        remote_info: .Some(gaffer.core.settings.RemoteInfo {
+            paired: true,
+            pairing_status: 2,
+            broadcast_mode: 1
+        }),
+        settings: .Some(gaffer.core.settings.LightSettings.default())
+    }
+}
+
+priv fn sample_desk() -> DeskSnapshot {
+    DeskSnapshot {
+        version: "0.1.0",
+        build_id: "gitabcdef",
+        protocol_version: PROTOCOL_VERSION,
+        pid: 4321,
+        platform: "macos",
+        lights: [sample_light()],
+        group: LightView.empty_group(),
+        links: [GangView {
+            mode: "offset",
+            reference: "AA:BB:CC:DD:EE:FF",
+            members: [
+                gaffer.core.link.LinkOffset { id: "AA:BB:CC:DD:EE:FF", offset: 0 },
+                gaffer.core.link.LinkOffset { id: "11:22:33:44:55:66", offset: -10 }
+            ]
+        }],
+        scenes: ["evening", "reading"],
+        options: gaffer.core.hand.Options {
+            tungsten: true,
+            fade: false,
+            soft_switch: true,
+            in_turn: false,
+            nod: true
+        },
+        light_count: 1,
+        online_count: 1,
+        revision: 7
+    }
+}
+
+priv fn decode_request_line(line: str) -> RequestEnvelope fails { IpcError } {
+    let decoded: Option<RequestEnvelope> = try {
+        .Some(std.json.decode<RequestEnvelope>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(req) = decoded else {
+        fail IpcError.Protocol { msg: "request line is not valid JSON" }
+    }
+    req
+}
+
+priv fn check_ping(mut c: Client, server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    send_json(server_fd, ResponseEnvelope.ok(1, .Pong))?
+    let payload: ResponsePayload = Client.call(mut c, .Ping)?
+    let rx = LineBuffer.new()
+    let line: str = recv_line_blocking(server_fd, mut rx)?
+    let req: RequestEnvelope = decode_request_line(line)?
+    payload == .Pong && req == RequestEnvelope { id: 1, req: .Ping }
+}
+
+priv fn round_trip_ping(move client_fd: std.os.Fd, move server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let c = Client.from_fd(move client_fd)
+    let ok: bool = try {
+        check_ping(mut c, server_fd)?
+    } catch {
+        e => {
+            Client.close(move c)
+            std.sys.Net.close_quiet(move server_fd)
+            fail e
+        }
+    }
+    Client.close(move c)
+    std.sys.Net.close_quiet(move server_fd)
+    ok
+}
+
+priv fn check_get_desk(mut c: Client, server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let expected: DeskSnapshot = sample_desk()
+    send_json(server_fd, ResponseEnvelope.ok(1, .Desk { desk: expected.clone() }))?
+    let desk: DeskSnapshot = Client.get_desk(mut c, true)?
+    let rx = LineBuffer.new()
+    let line: str = recv_line_blocking(server_fd, mut rx)?
+    let req: RequestEnvelope = decode_request_line(line)?
+    desk == expected && req == RequestEnvelope {
+        id: 1,
+        req: .GetDesk { include_hidden: true }
+    }
+}
+
+priv fn round_trip_get_desk(move client_fd: std.os.Fd, move server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let c = Client.from_fd(move client_fd)
+    let ok: bool = try {
+        check_get_desk(mut c, server_fd)?
+    } catch {
+        e => {
+            Client.close(move c)
+            std.sys.Net.close_quiet(move server_fd)
+            fail e
+        }
+    }
+    Client.close(move c)
+    std.sys.Net.close_quiet(move server_fd)
+    ok
+}
+
+priv fn check_set_state(mut c: Client, server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let expected: DeskSnapshot = sample_desk()
+    let tokens: Vec<str> = ["on", "42%"]
+    send_json(server_fd, ResponseEnvelope.ok(1, .Matched {
+        ids: ["AA:BB:CC:DD:EE:FF"],
+        desk: expected.clone()
+    }))?
+    let desk: DeskSnapshot = Client.set_state(mut c, "all", tokens)?
+    let rx = LineBuffer.new()
+    let line: str = recv_line_blocking(server_fd, mut rx)?
+    let req: RequestEnvelope = decode_request_line(line)?
+    desk == expected && req == RequestEnvelope {
+        id: 1,
+        req: .SetState {
+            selector: "all",
+            tokens: ["on", "42%"]
+        }
+    }
+}
+
+priv fn round_trip_set_state(move client_fd: std.os.Fd, move server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let c = Client.from_fd(move client_fd)
+    let ok: bool = try {
+        check_set_state(mut c, server_fd)?
+    } catch {
+        e => {
+            Client.close(move c)
+            std.sys.Net.close_quiet(move server_fd)
+            fail e
+        }
+    }
+    Client.close(move c)
+    std.sys.Net.close_quiet(move server_fd)
+    ok
+}
+
+priv fn check_remote_error(mut c: Client, server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    send_json(server_fd, ResponseEnvelope.err(1, "no such light"))?
+    let matched: bool = try {
+        let _ = Client.call(mut c, .GetLight { selector: "nope" })?
+        false
+    } catch {
+        IpcError.Remote { msg } => msg == "no such light",
+        IpcError.NotRunning { .. } | IpcError.ConnectFailed { .. } | IpcError.Io { .. }
+            | IpcError.Protocol { .. } | IpcError.Closed => false
+    }
+    matched
+}
+
+priv fn round_trip_remote_error(move client_fd: std.os.Fd, move server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let c = Client.from_fd(move client_fd)
+    let ok: bool = try {
+        check_remote_error(mut c, server_fd)?
+    } catch {
+        e => {
+            Client.close(move c)
+            std.sys.Net.close_quiet(move server_fd)
+            fail e
+        }
+    }
+    Client.close(move c)
+    std.sys.Net.close_quiet(move server_fd)
+    ok
+}
+
+priv fn check_subscription(mut sub: Subscription, server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let desk: DeskSnapshot = sample_desk()
+    let next = DeskSnapshot {
+        revision: 8,
+        ..desk.clone()
+    }
+    send_json(server_fd, ResponseEnvelope.ok(1, .Subscribed { desk: desk.clone() }))?
+    let subscribed: DeskSnapshot = Subscription.handshake(mut sub)?
+    let rx_server = LineBuffer.new()
+    let req_line: str = recv_line_blocking(server_fd, mut rx_server)?
+    let req: RequestEnvelope = decode_request_line(req_line)?
+    if subscribed != desk || req != (RequestEnvelope { id: 1, req: .Subscribe }) {
+        return false
+    }
+
+    send_json(server_fd, Event.Snapshot { desk: next.clone() })?
+    let event: Event = Subscription.next_event(mut sub)?
+    if event != (Event.Snapshot { desk: next.clone() }) {
+        return false
+    }
+
+    Subscription.set_nonblocking(mut sub, true)?
+    send_json(server_fd, Event.Error { message: "lamp offline" })?
+    let first: Option<Event> = Subscription.try_next_event(mut sub)?
+    if first != .Some(Event.Error { message: "lamp offline" }) {
+        return false
+    }
+    let drained: Option<Event> = Subscription.try_next_event(mut sub)?
+    drained.is_none()
+}
+
+priv fn round_trip_subscription(move client_fd: std.os.Fd, move server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let sub = Subscription.from_fd(move client_fd)
+    let ok: bool = try {
+        check_subscription(mut sub, server_fd)?
+    } catch {
+        e => {
+            Subscription.close(move sub)
+            std.sys.Net.close_quiet(move server_fd)
+            fail e
+        }
+    }
+    Subscription.close(move sub)
+    std.sys.Net.close_quiet(move server_fd)
+    ok
+}
+
+priv fn check_shutdown_event(mut sub: Subscription, server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    send_json(server_fd, ResponseEnvelope.ok(1, .Subscribed { desk: sample_desk() }))?
+    let _ = Subscription.handshake(mut sub)?
+    send_json(server_fd, Event.Shutdown)?
+    let event: Event = Subscription.next_event(mut sub)?
+    event == .Shutdown
+}
+
+priv fn round_trip_shutdown_event(move client_fd: std.os.Fd, move server_fd: std.os.Fd) -> bool needs { std.sys.Net } fails { IpcError } {
+    let sub = Subscription.from_fd(move client_fd)
+    let ok: bool = try {
+        check_shutdown_event(mut sub, server_fd)?
+    } catch {
+        e => {
+            Subscription.close(move sub)
+            std.sys.Net.close_quiet(move server_fd)
+            fail e
+        }
+    }
+    Subscription.close(move sub)
+    std.sys.Net.close_quiet(move server_fd)
+    ok
+}
+
+test "request envelope survives a json round trip" {
+    let envelope = RequestEnvelope {
+        id: 7,
+        req: .SetState {
+            selector: "all",
+            tokens: ["on", "42%"]
+        }
+    }
+    let text: str = std.json.encode(envelope)
+    let decoded: RequestEnvelope = std.json.decode<RequestEnvelope>(text)?
+    assert decoded == envelope
+}
+
+test "request envelope round trips optional and nested payloads" {
+    let add = RequestEnvelope {
+        id: 11,
+        req: .AddDevice {
+            address: "192.168.1.30",
+            port: 9123,
+            name: .Some("Right")
+        }
+    }
+    let add_text: str = std.json.encode(add)
+    let add_back: RequestEnvelope = std.json.decode<RequestEnvelope>(add_text)?
+    assert add_back == add
+
+    let patch = RequestEnvelope {
+        id: 12,
+        req: .ApplyPatch {
+            selector: "left",
+            patch: gaffer.core.state.StatePatch {
+                power: .Some(.Toggle),
+                brightness: .Some(.By { delta: -10 })
+            }
+        }
+    }
+    let patch_text: str = std.json.encode(patch)
+    let patch_back: RequestEnvelope = std.json.decode<RequestEnvelope>(patch_text)?
+    assert patch_back == patch
+}
+
+test "response envelopes round trip success and error payloads" {
+    let ok = ResponseEnvelope.ok(9, .Desk { desk: sample_desk() })
+    let ok_text: str = std.json.encode(ok)
+    let ok_back: ResponseEnvelope = std.json.decode<ResponseEnvelope>(ok_text)?
+    assert ok_back == ok
+
+    let err = ResponseEnvelope.err(10, "no such light")
+    let err_text: str = std.json.encode(err)
+    let err_back: ResponseEnvelope = std.json.decode<ResponseEnvelope>(err_text)?
+    assert err_back == err
+    assert !err_back.ok
+    assert err_back.error == .Some("no such light")
+}
+
+test "desk snapshot and light view survive a json round trip" {
+    let desk = sample_desk()
+    let desk_text: str = std.json.encode(desk)
+    let desk_back: DeskSnapshot = std.json.decode<DeskSnapshot>(desk_text)?
+    assert desk_back == desk
+    assert desk_back.lights.len() == 1
+    assert desk_back.lights[0].state_word() == "on"
+    if desk_back.lights[0].gang is .Some(g) {
+        assert g.offset_of("11:22:33:44:55:66") == -10
+    } else {
+        assert false
+    }
+
+    let light = sample_light()
+    let light_text: str = std.json.encode(light)
+    let light_back: LightView = std.json.decode<LightView>(light_text)?
+    assert light_back == light
+}
+
+test "scene previews and swatches survive a json round trip" {
+    let preview = ScenePreview {
+        name: "evening",
+        swatches: [
+            SceneSwatch {
+                id: "a",
+                on: true,
+                brightness: 40u8,
+                kelvin: 4000u16,
+                color_mode: .Cct,
+                hue: 0u16,
+                saturation: 0u8,
+                gang_group: 0i32
+            },
+            SceneSwatch {
+                id: "b",
+                on: true,
+                brightness: 60u8,
+                kelvin: 5000u16,
+                color_mode: .Hsv,
+                hue: 120u16,
+                saturation: 80u8,
+                gang_group: 0i32
+            },
+            SceneSwatch {
+                id: "c",
+                on: false,
+                brightness: 20u8,
+                kelvin: 3000u16,
+                color_mode: .Cct,
+                hue: 0u16,
+                saturation: 0u8,
+                gang_group: -1i32
+            }
+        ],
+        active: true,
+        drifted: true
+    }
+    let text: str = std.json.encode(preview)
+    let back: ScenePreview = std.json.decode<ScenePreview>(text)?
+    assert back == preview
+    assert back.swatches.len() == 3u64
+    assert back.swatches[0u64].gang_group == 0i32
+    assert back.swatches[2u64].gang_group == -1i32
+    assert back.active
+    assert back.drifted
+
+    let empty_desk = DeskSnapshot.empty()
+    assert empty_desk.scene_previews.len() == 0u64
+    let empty_text: str = std.json.encode(empty_desk)
+    let empty_back: DeskSnapshot = std.json.decode<DeskSnapshot>(empty_text)?
+    assert empty_back == empty_desk
+
+    let desk = sample_desk()
+    desk.scene_previews.push(preview.clone())
+    let desk_text: str = std.json.encode(desk)
+    let desk_back: DeskSnapshot = std.json.decode<DeskSnapshot>(desk_text)?
+    assert desk_back == desk
+    assert desk_back.scene_previews.len() == 1u64
+    assert desk_back.scenes == ["evening", "reading"]
+}
+
+test "events survive a json round trip" {
+    let snap = Event.Snapshot { desk: sample_desk() }
+    let snap_back: Event = std.json.decode<Event>(std.json.encode(snap))?
+    assert snap_back == snap
+
+    let err = Event.Error { message: "daemon stopping" }
+    let err_back: Event = std.json.decode<Event>(std.json.encode(err))?
+    assert err_back == err
+
+    let shutdown = Event.Shutdown
+    let shutdown_back: Event = std.json.decode<Event>(std.json.encode(shutdown))?
+    assert shutdown_back == shutdown
+}
+
+test "empty group and state words are consistent" {
+    let group = LightView.empty_group()
+    assert group.is_group
+    assert group.id.is_empty()
+    assert group.name == "All Lights"
+    assert group.state_word() == "offline"
+    let lit = LightView { online: true, is_group: false, ..group }
+    assert lit.state_word() == "off"
+    let on = LightView { state: gaffer.core.state.LightState.cct(true, 50, 4000), ..lit }
+    assert on.state_word() == "on"
+}
+
+test "line buffer handles partial delivery and multiple lines" {
+    let lb = LineBuffer.new()
+    LineBuffer.push_bytes(mut lb, b"{\"a\":")?
+    assert LineBuffer.pop_line(mut lb)? is .None
+    LineBuffer.push_bytes(mut lb, b"1}\nsecond\r\n")?
+    assert LineBuffer.pop_line(mut lb)? == .Some("{\"a\":1}")
+    assert LineBuffer.pop_line(mut lb)? == .Some("second")
+    assert LineBuffer.pop_line(mut lb)? is .None
+}
+
+test "line buffer strips only one trailing carriage return" {
+    let lb = LineBuffer.new()
+    LineBuffer.push_bytes(mut lb, b"hello\r\r\n\n")?
+    assert LineBuffer.pop_line(mut lb)? == .Some("hello\r")
+    assert LineBuffer.pop_line(mut lb)? == .Some("")
+    assert LineBuffer.pop_line(mut lb)? is .None
+}
+
+test "line buffer rejects oversized and invalid utf8 lines" {
+    let lb = LineBuffer.new(4)
+    LineBuffer.push_bytes(mut lb, b"1234")?
+    let too_long: bool = try {
+        LineBuffer.push_bytes(mut lb, b"5")?
+        false
+    } catch {
+        IpcError.Protocol { .. } => true,
+        IpcError.NotRunning { .. } | IpcError.ConnectFailed { .. } | IpcError.Io { .. }
+            | IpcError.Remote { .. } | IpcError.Closed => false
+    }
+    assert too_long
+
+    let exact = LineBuffer.new(4)
+    LineBuffer.push_bytes(mut exact, b"1234\n")?
+    assert LineBuffer.pop_line(mut exact)? == .Some("1234")
+
+    let bad = LineBuffer.new()
+    LineBuffer.push_bytes(mut bad, b"\xff\n")?
+    let invalid: bool = try {
+        let _ = LineBuffer.pop_line(mut bad)?
+        false
+    } catch {
+        IpcError.Protocol { .. } => true,
+        IpcError.NotRunning { .. } | IpcError.ConnectFailed { .. } | IpcError.Io { .. }
+            | IpcError.Remote { .. } | IpcError.Closed => false
+    }
+    assert invalid
+}
+
+test "encode line emits compact json with a trailing newline" {
+    let encoded = encode_line(RequestEnvelope { id: 1, req: .Ping })
+    let text: str = encoded.to_str()?
+    assert text.ends_with("\n")
+    assert text.contains("\"id\":1")
+    assert std.bytes.rfind_byte(encoded.view_of(), 10) == .Some(encoded.len() - 1)
+}
+
+test "paths and platform helpers follow the environment rules" {
+    assert platform_name() == "macos" || platform_name() == "linux"
+        || platform_name() == "windows" || platform_name() == "other"
+    provide { std.sys.Env.Test } {
+        let uid: u32 = std.os.current_euid() ?? 0
+        assert default_socket_path() == "/tmp/gaffer-${uid}/gafferd.sock"
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/${uid}")
+        assert default_socket_path() == "/run/user/${uid}/gaffer/gafferd.sock"
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "relative")
+        std.sys.Env.Test.set("GAFFER_SOCKET", "/tmp/custom.sock")
+        assert default_socket_path() == "/tmp/custom.sock"
+        std.sys.Env.Test.unset("GAFFER_SOCKET")
+
+        assert default_config_path() is .None
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert default_config_path() == .Some("/home/tester/.config/gaffer/config.toml")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative")
+        assert default_config_path() == .Some("/home/tester/.config/gaffer/config.toml")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/tester/.config")
+        assert default_config_path() == .Some("/home/tester/.config/gaffer/config.toml")
+        std.sys.Env.Test.set("GAFFER_CONFIG", "/etc/gaffer.toml")
+        assert default_config_path() == .Some("/etc/gaffer.toml")
+    }
+}
+
+test "client ping round trips over a unix socket pair" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        assert round_trip_ping(move client_fd, move server_fd)?
+    }
+}
+
+test "client get desk round trips over a unix socket pair" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        assert round_trip_get_desk(move client_fd, move server_fd)?
+    }
+}
+
+test "client set state round trips over a unix socket pair" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        assert round_trip_set_state(move client_fd, move server_fd)?
+    }
+}
+
+test "client surfaces a remote error message" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        assert round_trip_remote_error(move client_fd, move server_fd)?
+    }
+}
+
+test "subscription streams snapshot and error events including nonblocking" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        assert round_trip_subscription(move client_fd, move server_fd)?
+    }
+}
+
+test "subscription delivers a shutdown event" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        assert round_trip_shutdown_event(move client_fd, move server_fd)?
+    }
+}

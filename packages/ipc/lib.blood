@@ -1,0 +1,2 @@
+/// Cross-platform IPC protocol, DTOs, NDJSON framing, client and live events.
+namespace gaffer.ipc

@@ -1,0 +1,56 @@
+namespace gaffer.core.selector
+
+/// Which lights a command addresses.
+@derive(Eq, Show, std.Json)
+pub enum Selector {
+    All,
+    Pattern { text: str }
+}
+
+priv fn squash(value: str) -> str {
+    let out: str = ""
+    for c: u32 in value.chars() {
+        if c < 128 {
+            let b: u8 = c.to_u8()
+            if std.text.is_ascii_alnum(b) {
+                std.text.push_scalar(mut out, std.text.ascii_lower(b).to_u32())
+            }
+        }
+    }
+    out
+}
+
+/// Interpret a user-supplied selector string.
+pub fn Selector.parse(raw: str) -> Selector {
+    let token: str = raw.trim()
+    if std.text.eq_ignore_ascii_case(token, "all") || token == "*" {
+        .All
+    } else {
+        .Pattern { text: token }
+    }
+}
+
+/// Does this selector address the light with the given id and name?
+pub fn Selector.matches(s: Selector, id: str, name: str) -> bool {
+    match s {
+        .All => true
+        .Pattern { text } => {
+            if !text.is_empty() && squash(id) == squash(text) {
+                return true
+            }
+            let lower_pattern: str = std.text.lower(text)
+            if lower_pattern.is_empty() {
+                return false
+            }
+            std.text.lower(name).contains(lower_pattern)
+        }
+    }
+}
+
+/// How a selector is written back out.
+pub fn Selector.display(s: Selector) -> str {
+    match s {
+        .All => "all"
+        .Pattern { text } => text.clone()
+    }
+}

@@ -1,0 +1,250 @@
+namespace gaffer.core.scene
+
+priv fn state(brightness: u8) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState.cct(true, brightness, 4200)
+}
+
+priv fn states(pairs: [(str, u8)]) -> Map<str, gaffer.core.state.LightState> {
+    let m: Map<str, gaffer.core.state.LightState> = Map.new()
+    for i in 0..pairs.len() {
+        m.insert(pairs[i].0.clone(), state(pairs[i].1))
+    }
+    m
+}
+
+priv fn present(ids: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for i in 0..ids.len() {
+        let _ = s.insert(ids[i].clone())
+    }
+    s
+}
+
+priv fn keys_link() -> gaffer.core.link.Link {
+    gaffer.core.link.Link.learn([("left", state(42)), ("right", state(35))])
+}
+
+priv fn offset_in(items: [gaffer.core.link.LinkOffset], id: str) -> Option<i32> {
+    for item in items {
+        if item.id == id {
+            return .Some(item.offset)
+        }
+    }
+    .None
+}
+
+test "a gang is captured as topology not as two brightnesses" {
+    let scene = Scene.capture(states([("left", 42), ("right", 35)]), [keys_link()])
+    assert scene.gangs.len() == 1
+    assert scene.lamps.is_empty()
+
+    let gang = scene.gangs[0]
+    assert gang.members.len() == 2
+    assert gang.members[0] == "left"
+    assert gang.members[1] == "right"
+    assert gang.level == 42
+    assert offset_in(gang.offsets, "right") == .Some(-7)
+    assert gang.mode == .Offset
+}
+
+test "the reference leads so a mirror stays reproducible" {
+    let link = gaffer.core.link.Link.learn([("right", state(35)), ("left", state(42))])
+    let scene = Scene.capture(states([("left", 42), ("right", 35)]), [link])
+    assert scene.gangs[0].members[0] == "right"
+    assert scene.gangs[0].to_link().reference() == "right"
+}
+
+test "an unganged lamp is captured with absolute values" {
+    let no_links: [gaffer.core.link.Link] = []
+    let scene = Scene.capture(states([("mini", 64)]), no_links)
+    assert scene.gangs.is_empty()
+    assert scene.lamps.len() == 1
+    let lamp = scene.lamps[0]
+    assert lamp.id == "mini"
+    assert lamp.brightness == 64
+    assert lamp.kelvin == 4200
+    assert lamp.on
+}
+
+test "applying restores the level and offsets exactly" {
+    let scene = Scene.capture(states([("left", 42), ("right", 35)]), [keys_link()])
+    let plan = scene.plan(present(["left", "right"]))
+    assert plan.form.len() == 1
+    let gang = plan.form[0]
+    let resolved = gang.to_link().resolve_from_level(gang.level, gang.template())
+    assert resolved.get_str("left")?.brightness == 42
+    assert resolved.get_str("right")?.brightness == 35
+}
+
+test "a level beyond the ceiling survives a round trip" {
+    let link = keys_link()
+    assert link.relearn("right", 100, states([("left", 42)]))
+    let captured = Scene.capture(states([("left", 42), ("right", 100)]), [link])
+    let gang = captured.gangs[0]
+    let resolved = gang.to_link().resolve_from_level(gang.level, gang.template())
+    assert resolved.get_str("left")?.brightness == 42
+    assert resolved.get_str("right")?.brightness == 100
+}
+
+test "every named lamp is detached before anything is formed" {
+    let scene = Scene.capture(
+        states([("left", 42), ("right", 35), ("mini", 64)]),
+        [keys_link()]
+    )
+    let plan = scene.plan(present(["left", "right", "mini"]))
+    assert plan.detach.len() == 3
+    assert plan.detach[0] == "left"
+    assert plan.detach[1] == "mini"
+    assert plan.detach[2] == "right"
+    assert scene.names().len() == 3
+}
+
+test "a lamp the scene never mentions is absent from the plan" {
+    let scene = Scene.capture(states([("left", 42), ("right", 35)]), [keys_link()])
+    let plan = scene.plan(present(["left", "right", "stranger"]))
+    assert !plan.detach.contains("stranger")
+    assert !plan.lamps.contains_str("stranger")
+    for gang in plan.form {
+        for member in gang.members {
+            assert member != "stranger"
+        }
+    }
+}
+
+test "a missing member leaves the gang unformed but still lights the survivor" {
+    let scene = Scene.capture(states([("left", 42), ("right", 35)]), [keys_link()])
+    let plan = scene.plan(present(["left"]))
+    assert plan.form.is_empty()
+    assert plan.lamps.get_str("left")?.brightness == 42
+    assert offset_in(scene.gangs[0].offsets, "right") == .Some(-7)
+}
+
+test "capturing a whole desk and applying it moves nothing" {
+    let before = states([("left", 42), ("right", 35), ("mini", 64)])
+    let scene = Scene.capture(before, [keys_link()])
+    let plan = scene.plan(present(["left", "right", "mini"]))
+
+    let after: Map<str, gaffer.core.state.LightState> = plan.lamps.clone()
+    for gang in plan.form {
+        let resolved = gang.to_link().resolve_from_level(gang.level, gang.template())
+        let ids: Vec<str> = resolved.keys()
+        for id in ids {
+            let s = resolved.get_str(id)?
+            after.insert(id.clone(), s)
+        }
+    }
+    assert after.len() == before.len()
+    for id in before.keys() {
+        assert after.get_str(id)? == before.get_str(id)?
+    }
+}
+
+test "a half covered gang is not captured as a gang" {
+    let scene = Scene.capture(states([("left", 42)]), [keys_link()])
+    assert scene.gangs.is_empty()
+    assert scene.lamps.len() == 1
+    assert scene.lamps[0].brightness == 42
+}
+
+test "temperature and power are stored once per gang" {
+    let dark: Map<str, gaffer.core.state.LightState> = Map.new()
+    dark.insert("left", gaffer.core.state.LightState.cct(false, 42, 2900))
+    dark.insert("right", gaffer.core.state.LightState.cct(false, 35, 2900))
+    let scene = Scene.capture(dark, [keys_link()])
+    assert scene.gangs[0].kelvin == 2900
+    assert !scene.gangs[0].on
+
+    let gang = scene.gangs[0]
+    let resolved = gang.to_link().resolve_from_level(gang.level, gang.template())
+    for id in resolved.keys() {
+        let s = resolved.get_str(id)?
+        assert !s.on && s.kelvin == 2900
+    }
+}
+
+test "capturing part of a gang dissolves it on apply" {
+    let live = gaffer.core.link.Link.learn([
+        ("left", state(42)),
+        ("right", state(35)),
+        ("mini", state(20))
+    ])
+    let scene = Scene.capture(states([("left", 42), ("right", 35)]), [live])
+    assert scene.gangs.len() == 1
+    let gang = scene.gangs[0]
+    assert gang.members.len() == 2
+    assert gang.members[0] == "left"
+    assert gang.members[1] == "right"
+    assert offset_in(gang.offsets, "mini").is_none()
+
+    let plan = scene.plan(present(["left", "right", "mini"]))
+    assert !plan.detach.contains("mini")
+    assert !plan.lamps.contains_str("mini")
+    assert plan.form.len() == 1
+    let formed = plan.form[0]
+    assert formed.members.len() == 2
+    assert formed.members[0] == "left"
+    assert formed.members[1] == "right"
+    let resolved = formed.to_link().resolve_from_level(formed.level, formed.template())
+    assert resolved.get_str("left")?.brightness == 42
+    assert resolved.get_str("right")?.brightness == 35
+}
+
+test "scene captures and restores hsv colour fields" {
+    let a = gaffer.core.state.LightState.hsv(true, 50, 200, 70)
+    let b = gaffer.core.state.LightState.hsv(true, 40, 200, 70)
+    let st: Map<str, gaffer.core.state.LightState> = Map.new()
+    st.insert("a", a)
+    st.insert("b", b)
+    let link = gaffer.core.link.Link.learn([("a", a), ("b", b)])
+    let scene = Scene.capture(st, [link])
+    assert scene.gangs.len() == 1
+    let gang = scene.gangs[0]
+    assert gang.color_mode == .Hsv
+    assert gang.hue == 200
+    assert gang.saturation == 70
+    let template = gang.template()
+    assert template.color_mode == .Hsv
+    assert template.hue == 200
+    assert template.saturation == 70
+    assert template.on
+
+    let plan = scene.plan(present(["a", "b"]))
+    let formed = plan.form[0]
+    let resolved = formed.to_link().resolve_from_level(formed.level, formed.template())
+    for id in ["a", "b"] {
+        let s = resolved.get_str(id)?
+        assert s.color_mode == .Hsv
+        assert s.hue == 200
+        assert s.saturation == 70
+        assert s.on
+    }
+}
+
+test "scene captures and restores hsv loose lamps" {
+    let c = gaffer.core.state.LightState.hsv(true, 30, 120, 50)
+    let st: Map<str, gaffer.core.state.LightState> = Map.new()
+    st.insert("c", c)
+    let no_links: [gaffer.core.link.Link] = []
+    let scene = Scene.capture(st, no_links)
+    assert scene.lamps.len() == 1
+    let lamp = scene.lamps[0]
+    assert lamp.color_mode == .Hsv
+    assert lamp.hue == 120
+    assert lamp.saturation == 50
+    let plan = scene.plan(present(["c"]))
+    assert plan.lamps.get_str("c")? == c
+}
+
+test "scene lamp defaults fill cct fields" {
+    let lamp = SceneLamp { id: "x", brightness: 10, kelvin: 3000, on: true }
+    assert lamp.color_mode == .Cct
+    assert lamp.hue == 0
+    assert lamp.saturation == 0
+}
+
+test "scene json round trips" {
+    let scene = Scene.capture(states([("left", 42), ("right", 35), ("mini", 64)]), [keys_link()])
+    let encoded: str = std.json.encode(scene)
+    let decoded: Scene = std.json.decode(encoded)?
+    assert decoded == scene
+}

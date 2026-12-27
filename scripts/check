@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The project's checks, run locally and in CI:
+#   scripts/check            fetch, typecheck, lint, full Blood test suite, lockfile check
+#   scripts/check --quick    typecheck and lint only (pre-commit hook)
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
+quick=false; [[ "${1:-}" == --quick ]] && quick=true
+
+QUICK_STEPS=(
+  "check|blood check"
+  "lint|blood lint"
+)
+FULL_STEPS=(
+  "fetch|blood pkg fetch"
+  "check|blood check"
+  "lint|blood lint"
+  "tests|blood test"
+)
+
+if $quick; then
+  steps=("${QUICK_STEPS[@]}")
+else
+  steps=("${FULL_STEPS[@]}")
+fi
+
+start=$SECONDS
+for step in "${steps[@]}"; do
+  step_name=${step%%|*}; step_cmd=${step#*|}; t=$SECONDS
+  if ! step_log=$(bash -c "$step_cmd" 2>&1); then
+    printf '✗ %s (%ss)\n\n%s\n\n%s failed.\n' \
+      "$step_name" $((SECONDS - t)) "$(tail -n 60 <<<"$step_log")" "$step_name" >&2
+    exit 1
+  fi
+  printf '✓ %s (%ss)\n' "$step_name" $((SECONDS - t))
+done
+
+if ! $quick && ! git diff --quiet -- package.lock; then
+  echo "package.lock changed. commit it." >&2
+  exit 1
+fi
+
+printf 'All checks passed in %ss.\n' $((SECONDS - start))

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fast checks + secret scan before committing. Skip once with `git commit --no-verify`.
+set -euo pipefail
+mise exec -- gitleaks git --staged --no-banner --redact --log-level warn .
+exec scripts/check --quick

@@ -1,0 +1,76 @@
+namespace gaffer.core.group
+
+priv fn light(on: bool, brightness: u8, kelvin: u16) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState.cct(on, brightness, kelvin)
+}
+
+test "no members means no state" {
+    let empty: [gaffer.core.state.LightState] = []
+    assert aggregate(empty).is_none()
+}
+
+test "a lone member is reported verbatim" {
+    let only = light(true, 42, 4200)
+    let result = aggregate([only])
+    assert result == .Some(only)
+}
+
+test "power is the conjunction of members" {
+    let both_on = aggregate([light(true, 50, 4000), light(true, 50, 4000)])
+    assert both_on is .Some(g) && g.on
+    let one_off = aggregate([light(true, 50, 4000), light(false, 50, 4000)])
+    assert one_off is .Some(g) && !g.on
+    let other_off = aggregate([light(false, 50, 4000), light(true, 50, 4000)])
+    assert other_off is .Some(g) && !g.on
+    let both_off = aggregate([light(false, 50, 4000), light(false, 50, 4000)])
+    assert both_off is .Some(g) && !g.on
+}
+
+test "brightness and temperature are averaged" {
+    let result = aggregate([light(true, 40, 4000), light(true, 60, 5000)])
+    assert result is .Some(g) && g.brightness == 50 && g.kelvin == 4500
+}
+
+test "averages round half up rather than truncating" {
+    let result = aggregate([light(true, 40, 4000), light(true, 41, 4001)])
+    assert result is .Some(g) && g.brightness == 41 && g.kelvin == 4001
+}
+
+test "a large group does not overflow the running sum" {
+    let members = Vec.filled(1000, light(true, 100, 7000))
+    let result = aggregate(members)
+    assert result is .Some(g) && g.brightness == 100 && g.kelvin == 7000
+}
+
+test "the aggregate is always a valid state" {
+    let result = aggregate([light(true, 100, 7000), light(true, 0, 2900)])
+    let .Some(g) = result else {
+        assert false
+        return
+    }
+    assert g == g.clamped()
+}
+
+test "hsv members aggregate hue and saturation" {
+    let a = gaffer.core.state.LightState.hsv(true, 40, 100, 60)
+    let b = gaffer.core.state.LightState.hsv(true, 60, 200, 80)
+    let result = aggregate([a, b])
+    assert result is .Some(g) &&
+        g.color_mode == .Hsv &&
+        g.brightness == 50 &&
+        g.hue == 150 &&
+        g.saturation == 70 &&
+        g.on
+}
+
+test "a mixed group reads as cct and drops hsv fields" {
+    let a = gaffer.core.state.LightState.hsv(true, 40, 100, 60)
+    let b = light(true, 60, 5000)
+    let result = aggregate([a, b])
+    assert result is .Some(g) &&
+        g.color_mode == .Cct &&
+        g.hue == 0 &&
+        g.saturation == 0 &&
+        g.brightness == 50 &&
+        g.kelvin == 4500
+}

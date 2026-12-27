@@ -1,0 +1,645 @@
+/// Non-blocking HTTP event loop, mDNS responder and process lifecycle for gaffer-sim.
+namespace gaffer.sim
+
+@derive(Copy, Eq)
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+}
+
+@derive(Copy, Eq)
+priv enum FlushResult {
+    Done
+    Blocked
+    Failed
+}
+
+priv struct Conn {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    device: u64
+    writing: bool
+}
+
+priv struct MdnsRuntime {
+    raw: i32
+    port: u16
+    use_multicast: bool
+    dest: std.sys.SocketAddr
+    packet: Vec<u8>
+    last_announce_ns: u64
+}
+
+/// Public entry point: parse arguments, bind devices, serve HTTP + mDNS until SIGINT/SIGTERM.
+pub fn run_main() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.ProcSys,
+} {
+    let args = std.os.args()
+    let parsed = parse_args(args)
+    if !parsed.error.is_empty() {
+        std.sys.Stdio.eprintln("gaffer-sim: ${parsed.error}")
+        return 2
+    }
+    let config = parsed.config
+    if config.help {
+        print_usage()
+        return 0
+    }
+    if config.version {
+        std.sys.Stdio.write_out("gaffer-sim ${gaffer.core.VERSION}\n") ?? ()
+        return 0
+    }
+    let _signals = block_shutdown_signals()
+    let devices = build_devices(config.preset, config.base_port)
+    let state = SimState {
+        devices: devices,
+        log_path: config.log_path.clone(),
+        start_ns: std.sys.Clock.now(),
+        latency_ms: config.latency_ms,
+    }
+    if !touch_log(state.log_path) {
+        std.sys.Stdio.eprintln("gaffer-sim: cannot open log ${state.log_path}")
+        return 1
+    }
+    if !config.manifest_path.is_empty() {
+        let text = manifest_json(config, state.devices)
+        let ok = try {
+            std.sys.Fs.write_atomic(config.manifest_path, std.bytes.of_str(text))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("gaffer-sim: cannot write manifest ${config.manifest_path}")
+            return 1
+        }
+    }
+    let raws = match bind_listeners(state.devices) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("gaffer-sim: cannot bind HTTP listeners starting at ${config.base_port}")
+            return 1
+        },
+    }
+    let mdns = mdns_open(config, state.devices)
+    if config.json_stdout {
+        let out = ""
+        out.push(manifest_json(config, state.devices))
+        out.push("\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
+    } else {
+        print_summary(config, state.devices, mdns)
+    }
+    let code = run_event_loop(mut state, raws, mut mdns)
+    return code
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let out = ""
+    out.push("gaffer-sim: Elgato Multi-Accessory Simulator\n")
+    out.push("usage: gaffer-sim [options]\n")
+    out.push("  --base-port N      first HTTP port on 127.0.0.1 (default 19123)\n")
+    out.push("  --preset NAME      minimal, desk (default) or full\n")
+    out.push("  --latency-ms N     simulated hardware write delay (default 15)\n")
+    out.push("  --log PATH         append writes/reads/identifies as JSONL\n")
+    out.push("  --mdns-port N      mDNS UDP port (default 5353)\n")
+    out.push("  --multicast        use multicast 224.0.0.251 even on a custom port\n")
+    out.push("  --no-mdns          HTTP only\n")
+    out.push("  --manifest PATH    write JSON endpoints manifest\n")
+    out.push("  --json             print the JSON endpoints manifest instead of a summary\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
+}
+
+priv fn preset_name(preset: SimPreset) -> str {
+    match preset {
+        .Minimal => "minimal",
+        .Desk => "desk",
+        .Full => "full",
+    }
+}
+
+priv fn print_summary(config: SimConfig, devices: Vec<Device>, mdns: MdnsRuntime) needs { std.sys.Stdio } {
+    let out = ""
+    out.push("gaffer-sim: preset=${preset_name(config.preset)} accessories=${devices.len()} latency=${config.latency_ms}ms\n")
+    for dev in devices {
+        out.push("  ${dev.display_name}  ${kind_name(dev.kind)}  id=${dev.id}  http://127.0.0.1:${dev.port}\n")
+    }
+    if mdns.raw >= 0 {
+        if mdns.use_multicast {
+            out.push("mDNS: _elg._tcp.local multicast 224.0.0.251:${mdns.port}\n")
+        } else {
+            out.push("mDNS: _elg._tcp.local loopback 127.0.0.1:${mdns.port}\n")
+        }
+    } else {
+        out.push("mDNS: disabled (HTTP only)\n")
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
+}
+
+priv fn sig_bit(sig: i32) -> u64 {
+    1u64 << (sig - 1).to_u32()
+}
+
+priv fn block_shutdown_signals() -> bool needs { std.sys.ProcSys } {
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    let old = std.sys.SigSet { words: [0u64; 16] }
+    set.words[0] = sig_bit(std.os.SIGINT) | sig_bit(std.os.SIGTERM)
+    std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old) == 0
+}
+
+priv fn shutdown_requested() -> bool needs { std.sys.ProcSys } {
+    let pending = std.sys.SigSet { words: [0u64; 16] }
+    if std.sys.ProcSys.sigpending(mut pending) != 0 {
+        return false
+    }
+    let mask = sig_bit(std.os.SIGINT) | sig_bit(std.os.SIGTERM)
+    (pending.words[0] & mask) != 0
+}
+
+priv fn touch_log(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return true
+    }
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn close_raw_net(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_raws(raws: [i32]) needs { std.sys.Net } {
+    for raw in raws {
+        close_raw_net(raw)
+    }
+}
+
+priv fn bind_listeners(devices: Vec<Device>) -> Option<Vec<i32>> needs { std.sys.Net } {
+    let raws = Vec.new()
+    for dev in devices {
+        let fd = try {
+            std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, dev.port), std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => {
+                close_raws(raws.view_of())
+                return .None
+            },
+        }
+        let nb = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !nb {
+            std.sys.Net.close_quiet(move fd)
+            close_raws(raws.view_of())
+            return .None
+        }
+        raws.push(std.os.into_raw(move fd))
+    }
+    .Some(raws)
+}
+
+// ---------------------------------------------------------------------------
+// mDNS runtime
+// ---------------------------------------------------------------------------
+
+priv fn ip_multicast_ttl_opt() -> i32 {
+    if std.os.macos() { 10 } else { 33 }
+}
+
+priv fn mdns_open(config: SimConfig, devices: Vec<Device>) -> MdnsRuntime needs { std.sys.Net, std.os.Libc } {
+    let port = config.mdns_port
+    let use_multicast = config.multicast || (port == 5353u16 && !config.no_mdns)
+    let dest = if use_multicast {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]), port)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    }
+    let packet = mdns_announcement(devices)
+    if config.no_mdns || port == 0u16 {
+        return MdnsRuntime { raw: -1, port: port, use_multicast: use_multicast, dest: dest, packet: packet, last_announce_ns: 0 }
+    }
+    let fd = try {
+        std.sys.Net.socket(.V4, .Datagram)?
+    } catch {
+        std.sys.IoError { .. } => return MdnsRuntime { raw: -1, port: port, use_multicast: use_multicast, dest: dest, packet: packet, last_announce_ns: 0 },
+    }
+    let _ = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let _ = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let bind_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+    let bound = try {
+        std.sys.Net.bind(fd, bind_addr)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !bound {
+        std.sys.Net.close_quiet(move fd)
+        return MdnsRuntime { raw: -1, port: port, use_multicast: use_multicast, dest: dest, packet: packet, last_announce_ns: 0 }
+    }
+    if use_multicast {
+        let group = std.sys.Ipv4Addr.from_octets([224, 0, 0, 251])
+        let joined = try {
+            std.sys.Net.join_multicast_v4(fd, group, std.sys.Ipv4Addr.UNSPECIFIED)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !joined {
+            std.sys.Net.close_quiet(move fd)
+            return MdnsRuntime { raw: -1, port: port, use_multicast: use_multicast, dest: dest, packet: packet, last_announce_ns: 0 }
+        }
+        let _ = try {
+            std.os.set_option(fd, 0, ip_multicast_ttl_opt(), 255)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb {
+        std.sys.Net.close_quiet(move fd)
+        return MdnsRuntime { raw: -1, port: port, use_multicast: use_multicast, dest: dest, packet: packet, last_announce_ns: 0 }
+    }
+    MdnsRuntime {
+        raw: std.os.into_raw(move fd),
+        port: port,
+        use_multicast: use_multicast,
+        dest: dest,
+        packet: packet,
+        last_announce_ns: 0,
+    }
+}
+
+priv fn udp_send(raw: i32, dest: std.sys.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let sent = try {
+        let _ = std.sys.Net.send_to(fd, dest, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+priv fn mdns_broadcast(mdns: MdnsRuntime) needs { std.sys.Net, std.sys.Clock } {
+    if mdns.raw < 0 {
+        return
+    }
+    let _ = udp_send(mdns.raw, mdns.dest, mdns.packet.view_of())
+    let now = std.sys.Clock.now()
+    // last_announce_ns lives in the caller; broadcast itself stays read-only
+    let _ = now
+}
+
+priv fn mdns_maybe_broadcast(mut mdns: MdnsRuntime) needs { std.sys.Net, std.sys.Clock } {
+    if mdns.raw < 0 {
+        return
+    }
+    let now = std.sys.Clock.now()
+    if mdns.last_announce_ns == 0 || now >= mdns.last_announce_ns + 3000000000u64 {
+        mdns_broadcast(mdns)
+        mdns.last_announce_ns = now
+    }
+}
+
+priv fn mdns_drain(mdns: MdnsRuntime) needs { std.sys.Net } {
+    if mdns.raw < 0 {
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(9000)
+    loop {
+        buf.clear()
+        let fd = std.os.from_raw(mdns.raw)
+        let got: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut buf, 9000)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move fd)
+        let .Some(info) = got else { break }
+        if is_elg_query(buf.view_of()) {
+            let _ = udp_send(mdns.raw, mdns.dest, mdns.packet.view_of())
+            if info.addr.text() != mdns.dest.text() {
+                let _ = udp_send(mdns.raw, info.addr, mdns.packet.view_of())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP event loop
+// ---------------------------------------------------------------------------
+
+priv fn io_step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR || code == std.os.EAGAIN { .Blocked } else { .Ended },
+        _ => .Ended,
+    }
+}
+
+priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let step: IoStep = try {
+        let n = std.sys.Net.recv_upto(fd, mut into, 4096)?
+        if n == 0 { .Ended } else { .Moved { n: n } }
+    } catch {
+        err => io_step_of(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    step
+}
+
+priv fn write_some(raw: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let step: IoStep = try {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if n == 0 { .Blocked } else { .Moved { n: n } }
+    } catch {
+        err => io_step_of(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    step
+}
+
+priv fn watch_raw(mut poll: std.sys.Poller, raw: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw.to_u64() + 1 }
+    try {
+        std.sys.Poll.modify(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, raw, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn flush_conn(mut poll: std.sys.Poller, raw: i32, mut c: Conn) -> FlushResult needs { std.sys.Poll, std.sys.Net } {
+    let result: FlushResult = loop (at: u64 = c.sent) {
+        if at >= c.outbox.len() {
+            c.sent = at
+            break .Done
+        }
+        match write_some(raw, c.outbox, at) {
+            .Moved { n } => continue(at + n),
+            .Blocked => {
+                c.sent = at
+                let _ = watch_raw(mut poll, raw, std.sys.Interest.of(.Writable))
+                break .Blocked
+            },
+            _ => {
+                c.sent = at
+                break .Failed
+            },
+        }
+    }
+    result
+}
+
+priv fn close_client(mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    close_raw_net(raw)
+}
+
+priv fn begin_reply(mut poll: std.sys.Poller, mut conns: Map<i32, Conn>, raw: i32, move c: Conn, response: str) needs { std.sys.Poll, std.sys.Net } {
+    c.outbox = std.bytes.Bytes.from_vec(std.bytes.of_str(response))
+    c.sent = 0
+    c.writing = true
+    c.inbox.clear()
+    match flush_conn(mut poll, raw, mut c) {
+        .Blocked => {
+            conns.insert(raw, move c)
+        },
+        _ => close_client(mut poll, raw),
+    }
+}
+
+priv fn accept_all(mut poll: std.sys.Poller, mut conns: Map<i32, Conn>, listener_raw: i32, device_index: u64) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener_raw)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match move next {
+            .None => break,
+            .Some(client) => {
+                let raw = std.os.into_raw(move client)
+                if watch_raw(mut poll, raw, std.sys.Interest.of(.Readable)) {
+                    let c = Conn {
+                        inbox: std.bytes.Bytes.with_capacity(2048),
+                        outbox: std.bytes.Bytes.new(),
+                        sent: 0,
+                        device: device_index,
+                        writing: false,
+                    }
+                    conns.insert(raw, move c)
+                } else {
+                    close_raw_net(raw)
+                }
+            },
+        }
+    }
+}
+
+priv fn on_client(
+    mut state: SimState,
+    mut poll: std.sys.Poller,
+    mut conns: Map<i32, Conn>,
+    raw: i32,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let held = conns.remove(raw)
+    let .Some(c) = held else { return }
+    if c.writing {
+        if dead {
+            close_client(mut poll, raw)
+            return
+        }
+        if writable {
+            match flush_conn(mut poll, raw, mut c) {
+                .Blocked => conns.insert(raw, move c),
+                _ => close_client(mut poll, raw),
+            }
+        } else {
+            conns.insert(raw, move c)
+        }
+        return
+    }
+    if dead {
+        close_client(mut poll, raw)
+        return
+    }
+    if !readable {
+        conns.insert(raw, move c)
+        return
+    }
+    match read_some(raw, mut c.inbox) {
+        .Ended => close_client(mut poll, raw),
+        .Blocked => {
+            let _ = watch_raw(mut poll, raw, std.sys.Interest.of(.Readable))
+            conns.insert(raw, move c)
+        },
+        .Moved { n: _ } => {
+            let parsed = parse_http(c.inbox.view_of())
+            match parsed {
+                .Incomplete => {
+                    if c.inbox.len() > 65536u64 {
+                        let resp = build_http_response(400, error_json("request_too_large"))
+                        begin_reply(mut poll, mut conns, raw, move c, resp)
+                    } else {
+                        let _ = watch_raw(mut poll, raw, std.sys.Interest.of(.Readable))
+                        conns.insert(raw, move c)
+                    }
+                },
+                .Invalid => {
+                    let resp = build_http_response(400, error_json("bad_request"))
+                    begin_reply(mut poll, mut conns, raw, move c, resp)
+                },
+                .Complete { request: req, consumed: _ } => {
+                    let r = handle_request(mut state, c.device, req)
+                    let resp = build_http_response(r.status, r.body)
+                    begin_reply(mut poll, mut conns, raw, move c, resp)
+                },
+            }
+        },
+    }
+}
+
+priv fn run_event_loop(mut state: SimState, listener_raws: Vec<i32>, mut mdns: MdnsRuntime) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+} {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poll) = poll_opt else {
+        close_raws(listener_raws.view_of())
+        if mdns.raw >= 0 {
+            close_raw_net(mdns.raw)
+        }
+        return 1
+    }
+    let registered_ok = true
+    for raw in listener_raws {
+        if !watch_raw(mut poll, raw, std.sys.Interest.of(.Readable)) {
+            registered_ok = false
+        }
+    }
+    if mdns.raw >= 0 {
+        if !watch_raw(mut poll, mdns.raw, std.sys.Interest.of(.Readable)) {
+            close_raw_net(mdns.raw)
+            mdns.raw = -1
+        }
+    }
+    if !registered_ok {
+        std.sys.Stdio.eprintln("gaffer-sim: poll registration failed")
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raws(listener_raws.view_of())
+        if mdns.raw >= 0 {
+            close_raw_net(mdns.raw)
+        }
+        return 1
+    }
+    if mdns.raw >= 0 {
+        mdns_broadcast(mdns)
+        mdns.last_announce_ns = std.sys.Clock.now()
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let conns: Map<i32, Conn> = Map.new()
+    let exit_code = 0u8
+    let running = true
+    while running {
+        if shutdown_requested() {
+            break
+        }
+        mdns_maybe_broadcast(mut mdns)
+        let got: Option<u64> = try {
+            .Some(std.sys.Poll.wait(mut poll, mut ready, .Some(20000000u64))?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match got {
+            .None => {
+                exit_code = 1
+                break
+            },
+            .Some(n) => {
+                for i in 0..n {
+                    let ev = ready[i]
+                    let raw = (ev.token.raw - 1).to_i32()
+                    if mdns.raw >= 0 && raw == mdns.raw {
+                        mdns_drain(mdns)
+                    } else if conns.contains(raw) {
+                        on_client(mut state, mut poll, mut conns, raw, ev.readable, ev.writable, ev.hangup || ev.error)
+                    } else {
+                        for di in 0..listener_raws.len() {
+                            if listener_raws[di] == raw {
+                                accept_all(mut poll, mut conns, raw, di)
+                                break
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    for raw in conns.keys_view() {
+        close_raw_net(raw)
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    close_raws(listener_raws.view_of())
+    if mdns.raw >= 0 {
+        close_raw_net(mdns.raw)
+    }
+    exit_code
+}

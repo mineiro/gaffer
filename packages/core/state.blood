@@ -1,0 +1,247 @@
+namespace gaffer.core.state
+
+// Complete light states and partial changes to them.
+
+pub const MAX_BRIGHTNESS: u8 = 100
+
+/// Whether a light is driven by colour temperature or HSV.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ColorMode {
+    Cct,
+    Hsv
+}
+
+/// A complete, valid light state.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LightState {
+    pub on: bool,
+    pub brightness: u8,
+    pub kelvin: u16,
+    pub color_mode: ColorMode,
+    pub hue: u16,
+    pub saturation: u8
+}
+
+/// Matches the defaults the earlier apps opened with.
+pub fn LightState.default() -> LightState {
+    LightState {
+        on: false,
+        brightness: 20,
+        kelvin: 4000,
+        color_mode: .Cct,
+        hue: 0,
+        saturation: 0
+    }
+}
+
+/// A CCT state.
+pub fn LightState.cct(on: bool, brightness: u8, kelvin: u16) -> LightState {
+    LightState {
+        on: on,
+        brightness: brightness,
+        kelvin: kelvin,
+        color_mode: .Cct,
+        hue: 0,
+        saturation: 0
+    }
+}
+
+/// An HSV state. Kelvin is carried at 4000 as a harmless placeholder.
+pub fn LightState.hsv(on: bool, brightness: u8, hue: u16, saturation: u8) -> LightState {
+    LightState {
+        on: on,
+        brightness: brightness,
+        kelvin: 4000,
+        color_mode: .Hsv,
+        hue: hue,
+        saturation: saturation
+    }
+}
+
+/// Force every field into its supported range.
+pub fn LightState.clamped(s: LightState) -> LightState {
+    LightState {
+        on: s.on,
+        brightness: std.num.min(s.brightness, MAX_BRIGHTNESS),
+        kelvin: gaffer.core.color.clamp_kelvin(s.kelvin),
+        color_mode: s.color_mode,
+        hue: gaffer.core.color.clamp_hue(s.hue),
+        saturation: gaffer.core.color.clamp_saturation(s.saturation)
+    }
+}
+
+/// What a command asks of a light's power.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Power {
+    On,
+    Off,
+    Toggle
+}
+
+/// An absolute or relative change to a numeric field.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Adjust {
+    Set { value: i32 },
+    By { delta: i32 }
+}
+
+/// Resolve against the current value, clamped to `lo..=hi`.
+pub fn Adjust.apply(a: Adjust, current: i32, lo: i32, hi: i32) -> i32 {
+    let raw: i64 = match a {
+        .Set { value } => value.to_i64()
+        .By { delta } => current.to_i64() + delta.to_i64()
+    }
+    let clamped: i64 = std.num.clamp(raw, lo.to_i64(), hi.to_i64())
+    clamped.to_i32()
+}
+
+priv fn wrap_hue_i64(h: i64) -> u16 {
+    let r: i64 = h % 360
+    let wrapped: i64 = if r < 0 { r + 360 } else { r }
+    wrapped.to_u16()
+}
+
+/// Resolve a hue adjustment: relative values wrap mod 360, sets clamp/normalize.
+pub fn Adjust.apply_hue(a: Adjust, current: u16) -> u16 {
+    match a {
+        .Set { value } => {
+            if value < 0 {
+                gaffer.core.color.normalize_hue(value)
+            } else if value > 360 {
+                gaffer.core.color.clamp_hue(360)
+            } else {
+                value.to_u16()
+            }
+        }
+        .By { delta } => wrap_hue_i64(current.to_i64() + delta.to_i64())
+    }
+}
+
+/// A partial change to a light's state: only the named fields move.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StatePatch {
+    pub power: Option<Power> = .None,
+    pub brightness: Option<Adjust> = .None,
+    pub kelvin: Option<Adjust> = .None,
+    pub hue: Option<Adjust> = .None,
+    pub saturation: Option<Adjust> = .None,
+    pub color_mode: Option<ColorMode> = .None
+}
+
+/// A patch that changes nothing.
+pub fn StatePatch.empty() -> StatePatch {
+    StatePatch {
+        power: .None,
+        brightness: .None,
+        kelvin: .None,
+        hue: .None,
+        saturation: .None,
+        color_mode: .None
+    }
+}
+
+/// True when the patch would leave any state untouched.
+pub fn StatePatch.is_empty(p: StatePatch) -> bool {
+    p.power.is_none()
+        && p.brightness.is_none()
+        && p.kelvin.is_none()
+        && p.hue.is_none()
+        && p.saturation.is_none()
+        && p.color_mode.is_none()
+}
+
+/// Shorthand for a bare power change.
+pub fn StatePatch.with_power(power: Power) -> StatePatch {
+    let p: StatePatch = StatePatch.empty()
+    p.power = .Some(power)
+    p
+}
+
+/// A patch that drives every field to match `s` exactly.
+pub fn StatePatch.as_absolute(s: LightState) -> StatePatch {
+    StatePatch {
+        power: .Some(if s.on { .On } else { .Off }),
+        brightness: .Some(.Set { value: s.brightness.to_i32() }),
+        kelvin: .Some(.Set { value: s.kelvin.to_i32() }),
+        hue: .Some(.Set { value: s.hue.to_i32() }),
+        saturation: .Some(.Set { value: s.saturation.to_i32() }),
+        color_mode: .Some(s.color_mode)
+    }
+}
+
+/// Resolve relative adjustments and toggles against `base`, keeping untouched
+/// fields `None` so fanning out an `all` patch never clobbers power or color mode.
+pub fn StatePatch.resolve_against(p: StatePatch, base: LightState) -> StatePatch {
+    let resolved: LightState = p.apply(base)
+    StatePatch {
+        power: if p.power.is_some() { .Some(if resolved.on { .On } else { .Off }) } else { .None },
+        brightness: if p.brightness.is_some() { .Some(.Set { value: resolved.brightness.to_i32() }) } else { .None },
+        kelvin: if p.kelvin.is_some() { .Some(.Set { value: resolved.kelvin.to_i32() }) } else { .None },
+        hue: if p.hue.is_some() { .Some(.Set { value: resolved.hue.to_i32() }) } else { .None },
+        saturation: if p.saturation.is_some() { .Some(.Set { value: resolved.saturation.to_i32() }) } else { .None },
+        color_mode: if p.color_mode.is_some() { .Some(resolved.color_mode) } else { .None },
+    }
+}
+
+/// Resolve this patch against a base state, producing a valid new state.
+pub fn StatePatch.apply(p: StatePatch, base: LightState) -> LightState {
+    let on: bool = match p.power {
+        .Some(.On) => true,
+        .Some(.Off) => false,
+        .Some(.Toggle) => !base.on,
+        .None => base.on
+    }
+    let brightness: u8 = match p.brightness {
+        .Some(adjust) => Adjust.apply(
+            adjust,
+            base.brightness.to_i32(),
+            0,
+            MAX_BRIGHTNESS.to_i32()
+        ).to_u8(),
+        .None => base.brightness
+    }
+    let kelvin: u16 = match p.kelvin {
+        .Some(adjust) => Adjust.apply(
+            adjust,
+            base.kelvin.to_i32(),
+            gaffer.core.color.MIN_KELVIN.to_i32(),
+            gaffer.core.color.MAX_KELVIN.to_i32()
+        ).to_u16(),
+        .None => base.kelvin
+    }
+    let hue: u16 = match p.hue {
+        .Some(adjust) => Adjust.apply_hue(adjust, base.hue),
+        .None => base.hue
+    }
+    let saturation: u8 = match p.saturation {
+        .Some(adjust) => Adjust.apply(
+            adjust,
+            base.saturation.to_i32(),
+            0,
+            100
+        ).to_u8(),
+        .None => base.saturation
+    }
+    let color_mode: ColorMode = match p.color_mode {
+        .Some(mode) => mode,
+        .None => {
+            let has_hsv = p.hue.is_some() || p.saturation.is_some()
+            let has_cct = p.kelvin.is_some()
+            if has_hsv && !has_cct {
+                ColorMode.Hsv
+            } else if has_cct && !has_hsv {
+                ColorMode.Cct
+            } else {
+                base.color_mode
+            }
+        }
+    }
+    LightState {
+        on: on,
+        brightness: brightness,
+        kelvin: kelvin,
+        color_mode: color_mode,
+        hue: hue,
+        saturation: saturation
+    }.clamped()
+}

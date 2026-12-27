@@ -1,0 +1,1336 @@
+namespace gaffer.gui
+
+// Pure reducer tests and headless single-canvas rendering tests for gaffer-gui v2.
+
+priv fn demo() -> AppState {
+    AppState.for_demo(false)
+}
+
+priv fn ix_of(s: AppState, id: str) -> u64 {
+    find_light_index(s.desk, id) ?? 0u64
+}
+
+priv fn last_is_patch(s: AppState) -> bool {
+    if s.pending_cmds.is_empty() {
+        return false
+    }
+    s.pending_cmds[s.pending_cmds.len() - 1u64] is .Patch { .. }
+}
+
+test "demo desk models five lamps, previews, battery source, HSV strip and plural grammar" {
+    let s = demo()
+    assert s.mode is .Demo
+    assert s.desk.lights.len() == 5u64
+    assert s.desk.light_count == 5u32
+    assert s.desk.online_count == 5u32
+    assert s.desk.links.len() == 1u64
+    assert s.desk.scenes.len() == 2u64
+    assert s.desk.scene_previews.len() == 2u64
+    assert s.desk.scene_previews[0u64].name == "Interview"
+    assert s.desk.scene_previews[0u64].active
+    assert !s.desk.scene_previews[0u64].drifted
+    assert s.desk.scene_previews[0u64].swatches.len() == 5u64
+    assert s.desk.scene_previews[0u64].swatches[0u64].gang_group == 0i32
+    assert s.desk.scene_previews[0u64].swatches[1u64].gang_group == 0i32
+    assert s.desk.scene_previews[0u64].swatches[2u64].gang_group == -1i32
+    assert s.desk.scene_previews[1u64].name == "Product Shot"
+    assert !s.desk.scene_previews[1u64].active
+    assert status_text(s) == "Demo · Connect…"
+    assert rig_lit_text(s.desk) == "4 of 5 lit"
+    assert plural_count(1u64, "gang", "gangs") == "1 gang"
+    assert plural_count(2u64, "gang", "gangs") == "2 gangs"
+    assert plural_count(5u64, "light", "lights") == "5 lights"
+    assert s.desk.lights[0u64].kind is .KeyLightMk2
+    assert s.desk.lights[1u64].kind is .KeyLightMk2
+    assert s.desk.lights[2u64].kind is .KeyLightMini
+    assert s.desk.lights[3u64].kind is .LightStripPro
+    assert s.desk.lights[4u64].kind is .KeyLightNeo
+    assert s.desk.links[0u64].mode == "offset"
+    assert s.desk.links[0u64].members[1u64].offset == -23i32
+    assert s.desk.lights[0u64].state.brightness == 78u8
+    assert s.desk.lights[1u64].state.brightness == 55u8
+    assert s.desk.lights[2u64].state.on == false
+    assert s.desk.lights[3u64].state.color_mode is .Hsv
+    assert light_hex(s.desk.lights[3u64]) == "#ff6600"
+    assert s.desk.lights[4u64].state.brightness == 45u8
+    assert s.desk.lights[4u64].state.kelvin == 5200u16
+    // Battery power_source 2 means on battery.
+    let bat = s.desk.lights[2u64].battery ?? gaffer.core.settings.BatteryInfo {}
+    assert bat.power_source == 2u8
+    assert battery_mode_text(s.desk.lights[2u64]) == "78% BAT"
+    // Elgato power_on_behavior 1 = Defaults, 2 = Last Used.
+    assert settings_of(s.desk.lights[0u64]).power_on_behavior == 1u8
+    assert settings_of(s.desk.lights[3u64]).power_on_behavior == 2u8
+    assert selected_row(s) == 1u64
+}
+
+priv fn selected_row(s: AppState) -> u64 {
+    s.selected_row
+}
+
+test "master fans out, partial status never says OFF, and master power clears and restores" {
+    let s = demo()
+    reduce(mut s, .SetMasterBrightness { value: 64.4 })
+    assert s.desk.group.state.brightness == 64u8
+    for i in 0..s.desk.lights.len() {
+        assert s.desk.lights[i].state.brightness == 64u8
+    }
+    assert last_is_patch(s)
+    assert rig_lit_text(s.desk) == "4 of 5 lit"
+    reduce(mut s, .SetMasterBrightness { value: 250.0 })
+    assert s.desk.group.state.brightness == 100u8
+    reduce(mut s, .SetMasterBrightness { value: -10.0 })
+    assert s.desk.group.state.brightness == 0u8
+    reduce(mut s, .SetMasterKelvin { value: 4200.0 })
+    assert s.desk.group.state.kelvin == 4200u16
+    for i in 0..s.desk.lights.len() {
+        assert s.desk.lights[i].state.kelvin == 4200u16
+        assert s.desk.lights[i].state.color_mode is .Cct
+    }
+    reduce(mut s, .SetMasterKelvin { value: 9999.0 })
+    assert s.desk.group.state.kelvin == 7000u16
+    reduce(mut s, .MasterTemp { kelvin: 3200u16 })
+    assert s.desk.group.state.kelvin == 3200u16
+
+    reduce(mut s, .ToggleMasterPower)
+    assert lit_count(s.desk) == 0u32
+    assert rig_lit_text(s.desk) == "All off"
+    reduce(mut s, .ToggleMasterPower)
+    assert lit_count(s.desk) == 5u32
+    assert rig_lit_text(s.desk) == "All lit"
+}
+
+test "blackout cuts lit lamps, remembers exact lit IDs, and restores only those lamps" {
+    let s = demo()
+    assert lit_count(s.desk) == 4u32
+    assert !s.desk.lights[2u64].state.on
+    reduce(mut s, .ToggleBlackout)
+    assert s.blackout_active
+    assert s.blackout_ids.len() == 4u64
+    assert lit_count(s.desk) == 0u32
+    assert s.toast_tone is .Warn
+    assert !s.desk.lights[2u64].state.on
+    reduce(mut s, .ToggleBlackout)
+    assert !s.blackout_active
+    assert s.blackout_ids.is_empty()
+    assert lit_count(s.desk) == 4u32
+    assert s.desk.lights[0u64].state.on
+    assert s.desk.lights[1u64].state.on
+    assert s.desk.lights[3u64].state.on
+    assert s.desk.lights[4u64].state.on
+    // The Mini was off before blackout, so it stays off.
+    assert !s.desk.lights[2u64].state.on
+}
+
+test "ganged brightness keeps offsets, trims alone, and Mirror converts to Offset" {
+    let s = demo()
+    let left: str = "AA:BB:CC:DD:00:01"
+    let right: str = "AA:BB:CC:DD:00:02"
+    reduce(mut s, .SetBrightness { id: left.clone(), value: 60.0 })
+    let li = ix_of(s, left)
+    let ri = ix_of(s, right)
+    assert s.desk.lights[li].state.brightness == 60u8
+    assert s.desk.lights[ri].state.brightness == 37u8
+    assert last_is_patch(s)
+
+    // Member trim strip uses SetBrightnessAlone and relearns offsets.
+    reduce(mut s, .TrimMember { id: right.clone(), delta: 5i32 })
+    assert s.desk.lights[ri].state.brightness == 42u8
+    assert s.desk.lights[li].state.brightness == 60u8
+    assert s.desk.links[0u64].members[1u64].offset == -18i32
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.BrightnessAlone { id: right.clone(), brightness: 42u8 }
+
+    // Switching to Mirror makes both identical, then a trim visibly converts to Offset.
+    reduce(mut s, .SetGangModeOf { selector: left.clone(), mirror: true })
+    assert s.desk.links[0u64].mode == "mirror"
+    assert s.desk.lights[li].state.brightness == s.desk.lights[ri].state.brightness
+    let before: u8 = s.desk.lights[ri].state.brightness
+    reduce(mut s, .TrimMember { id: right.clone(), delta: 5i32 })
+    assert s.desk.links[0u64].mode == "offset"
+    assert s.toast == "Switched to Offset"
+    assert s.desk.lights[ri].state.brightness == clamp_brightness(before.to_f32() + 5.0)
+    let cmds = s.pending_cmds
+    let n = cmds.len()
+    assert cmds[n - 1u64] is .BrightnessAlone { .. }
+    assert cmds[n - 2u64] is .SetLinkMode { .. }
+
+    reduce(mut s, .SetGangLevel { selector: left.clone(), value: 50.0 })
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] is .SetLinkLevel { .. }
+    assert s.desk.lights[li].state.brightness == 50u8
+
+    reduce(mut s, .UnlinkGang { selector: left.clone() })
+    assert s.desk.links.len() == 0u64
+    assert s.desk.lights[li].gang is .None
+    assert s.desk.lights[ri].gang is .None
+}
+
+test "color strip toggles CCT and HSV, clamps, and applies studio gel swatches" {
+    let s = demo()
+    let strip: str = "AA:BB:CC:DD:00:04"
+    let si = ix_of(s, strip)
+    assert s.desk.lights[si].state.color_mode is .Hsv
+    assert light_hex(s.desk.lights[si]) == "#ff6600"
+
+    reduce(mut s, .SetColorMode { id: strip.clone(), hsv: false })
+    assert s.desk.lights[si].state.color_mode is .Cct
+    reduce(mut s, .SetColorMode { id: strip.clone(), hsv: true })
+    assert s.desk.lights[si].state.color_mode is .Hsv
+
+    reduce(mut s, .SetHue { id: strip.clone(), value: 400.0 })
+    assert s.desk.lights[si].state.hue == 360u16
+    reduce(mut s, .SetHue { id: strip.clone(), value: 120.0 })
+    assert s.desk.lights[si].state.hue == 120u16
+    reduce(mut s, .SetSaturation { id: strip.clone(), value: 140.0 })
+    assert s.desk.lights[si].state.saturation == 100u8
+    reduce(mut s, .SetSaturation { id: strip.clone(), value: 80.0 })
+    assert s.desk.lights[si].state.saturation == 80u8
+
+    reduce(mut s, .Swatch { id: strip.clone(), index: 3u64 })
+    let (h, sat) = swatch_hsv(3u64)
+    assert s.desk.lights[si].state.hue == h
+    assert s.desk.lights[si].state.saturation == sat
+    assert s.desk.lights[si].state.color_mode is .Hsv
+    assert swatch_active(h, sat, 3u64)
+    assert !swatch_active(h, sat, 0u64)
+
+    let left: str = "AA:BB:CC:DD:00:01"
+    let li = ix_of(s, left)
+    reduce(mut s, .SetKelvin { id: left.clone(), value: 5600.0 })
+    assert s.desk.lights[li].state.kelvin == 5600u16
+    assert s.desk.lights[li].state.color_mode is .Cct
+    reduce(mut s, .SetKelvin { id: left.clone(), value: 1000.0 })
+    assert s.desk.lights[li].state.kelvin == 2900u16
+    reduce(mut s, .SetKelvin { id: left.clone(), value: 12000.0 })
+    assert s.desk.lights[li].state.kelvin == 7000u16
+}
+
+test "scenes save, apply, delete update previews and Back restores the previous desk" {
+    let s = demo()
+    let scenes0: u64 = s.desk.scenes.len()
+    reduce(mut s, .SaveScene)
+    assert s.desk.scenes.len() == scenes0
+    assert s.toast_tone is .Warn
+
+    reduce(mut s, .ToggleSaveScene)
+    assert s.open_panel is .SaveCue
+    s.scene_name.set("Close Up")
+    reduce(mut s, .SaveScene)
+    assert s.open_panel is .None
+    assert s.desk.scenes.len() == scenes0 + 1u64
+    assert s.desk.scene_previews.len() == scenes0 + 1u64
+    assert s.scene_snaps.len() == 3u64
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.SaveScene { name: "Close Up" }
+
+    let saved_brightness: u8 = s.desk.group.state.brightness
+    reduce(mut s, .SetMasterBrightness { value: 30.0 })
+    assert s.desk.group.state.brightness == 30u8
+    // Active cue's preview now shows drift ("Close Up" became active on save).
+    let found_drift = false
+    for i in 0..s.desk.scene_previews.len() {
+        if s.desk.scene_previews[i].name == "Close Up" {
+            assert s.desk.scene_previews[i].active
+            assert s.desk.scene_previews[i].drifted
+            found_drift = true
+        }
+    }
+    assert found_drift
+
+    reduce(mut s, .ApplyScene { name: "Close Up" })
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.ApplyScene { name: "Close Up" }
+    assert s.desk.group.state.brightness == saved_brightness
+    assert s.desk.scenes.len() == 3u64
+    for i in 0..s.desk.scene_previews.len() {
+        if s.desk.scene_previews[i].name == "Close Up" {
+            assert s.desk.scene_previews[i].active
+            assert !s.desk.scene_previews[i].drifted
+        } else {
+            assert !s.desk.scene_previews[i].active
+        }
+    }
+
+    reduce(mut s, .SetMasterBrightness { value: 12.0 })
+    reduce(mut s, .Back)
+    assert s.desk.group.state.brightness == saved_brightness
+    assert s.last_desk is .None
+    reduce(mut s, .Back)
+    assert s.toast == "Nothing to undo"
+
+    reduce(mut s, .DeleteScene { name: "Close Up" })
+    assert !vec_contains(s.desk.scenes, "Close Up")
+    assert s.desk.scene_previews.len() == 2u64
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.DeleteScene { name: "Close Up" }
+
+    // Recalling built-in Demo cues must preserve the cue strip (regression guard!).
+    reduce(mut s, .ApplyScene { name: "Product Shot" })
+    assert s.desk.scenes.len() == 2u64
+    assert s.desk.lights[0u64].state.brightness == 92u8
+    assert s.desk.lights[1u64].state.brightness == 69u8
+    assert s.desk.lights[3u64].state.color_mode is .Hsv
+    // Drifting and updating active cue clears drift cleanly.
+    reduce(mut s, .SetMasterBrightness { value: 50.0 })
+    assert s.scene_drifted
+    reduce(mut s, .UpdateActiveCue)
+    assert !s.scene_drifted
+    assert s.desk.scenes.len() == 2u64
+}
+
+test "The Hand toggles every option and describes all five" {
+    let s = demo()
+    let names = gaffer.core.hand.Options.names()
+    assert names.len() == 5u64
+    for i in 0..names.len() {
+        let name: str = names[i]
+        let desc: str = gaffer.core.hand.Options.describe(name) ?? ""
+        assert !desc.is_empty()
+        assert gaffer.core.hand.Options.get(s.desk.options, name) == .Some(false)
+        reduce(mut s, .SetHandOption { name: name.clone(), on: true })
+        assert gaffer.core.hand.Options.get(s.desk.options, name) == .Some(true)
+        assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.SetOption { name: name.clone(), on: true }
+        reduce(mut s, .SetHandOption { name: name.clone(), on: false })
+        assert gaffer.core.hand.Options.get(s.desk.options, name) == .Some(false)
+    }
+}
+
+test "settings rename, power-on 1/2, battery, Wi-Fi LED, hide and inspector emit updates" {
+    let s = demo()
+    let mini: str = "AA:BB:CC:DD:00:03"
+    let mi = ix_of(s, mini)
+    reduce(mut s, .ToggleInspectorFor { id: mini.clone() })
+    assert s.inspector_id == mini
+    assert s.rename_slots.len() == 1u64
+    reduce(mut s, .SelectRow { row: 2u64 })
+    reduce(mut s, .ToggleInspector)
+    assert s.inspector_id.is_empty()
+    reduce(mut s, .ToggleInspectorFor { id: mini.clone() })
+    assert s.inspector_id == mini
+
+    set_rename_text(mut s, mini, "Battery Fill")
+    reduce(mut s, .RenameSave { id: mini.clone() })
+    assert s.desk.lights[mi].name == "Battery Fill"
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.RenameDevice {
+        selector: mini.clone(),
+        name: "Battery Fill",
+    }
+    set_rename_text(mut s, mini, "   ")
+    reduce(mut s, .RenameSave { id: mini.clone() })
+    assert s.toast_tone is .Warn
+
+    // Power-on behavior: 1 = Defaults, 2 = Last Used.
+    reduce(mut s, .SetPowerOnBehavior { id: mini.clone(), last_used: false })
+    assert settings_of(s.desk.lights[mi]).power_on_behavior == 1u8
+    let cmds = s.pending_cmds
+    let n = cmds.len()
+    match cmds[n - 1u64] {
+        .UpdateSettings { selector, patch } => {
+            assert selector == mini
+            assert patch.power_on_behavior == .Some(1u8)
+        }
+        _ => assert false
+    }
+    reduce(mut s, .SetPowerOnBehavior { id: mini.clone(), last_used: true })
+    assert settings_of(s.desk.lights[mi]).power_on_behavior == 2u8
+
+    reduce(mut s, .ToggleBypassBattery { id: mini.clone() })
+    assert settings_of(s.desk.lights[mi]).bypass_battery
+    reduce(mut s, .ToggleBypassBattery { id: mini.clone() })
+    assert !settings_of(s.desk.lights[mi]).bypass_battery
+    reduce(mut s, .ToggleEnergySaving { id: mini.clone() })
+    assert settings_of(s.desk.lights[mi]).energy_saving.enabled
+    reduce(mut s, .AdjustMinBattery { id: mini.clone(), delta: 15i32 })
+    assert settings_of(s.desk.lights[mi]).energy_saving.minimum_battery_level == 30u8
+    assert settings_of(s.desk.lights[mi]).energy_saving.enabled
+    reduce(mut s, .AdjustMinBattery { id: mini.clone(), delta: -50i32 })
+    assert settings_of(s.desk.lights[mi]).energy_saving.minimum_battery_level == 0u8
+
+    let neo: str = "AA:BB:CC:DD:00:05"
+    let ni = ix_of(s, neo)
+    reduce(mut s, .SetWifiLed { id: neo.clone(), value: 72.0 })
+    let led = settings_of(s.desk.lights[ni]).wifi_led ?? gaffer.core.settings.LedIndicator {}
+    assert led.brightness == 72u8
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] is .UpdateSettings { .. }
+
+    reduce(mut s, .ToggleHidden { id: mini.clone() })
+    assert s.desk.lights[mi].hidden
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.SetHidden { selector: mini.clone(), hidden: true }
+    reduce(mut s, .ToggleHidden { id: mini.clone() })
+    assert !s.desk.lights[mi].hidden
+
+    reduce(mut s, .Escape)
+    assert s.inspector_id.is_empty()
+}
+
+test "add device validates, adds to demo desk, and cancels cleanly" {
+    let s = demo()
+    reduce(mut s, .ToggleAddDevice)
+    assert s.open_panel is .AddDevice
+    reduce(mut s, .AddDeviceSubmit)
+    assert s.toast_tone is .Warn
+    assert s.desk.lights.len() == 5u64
+
+    s.add_ip.set("10.0.0.7")
+    s.add_port.set("9123")
+    s.add_name.set("Back Light")
+    reduce(mut s, .AddDeviceSubmit)
+    assert s.open_panel is .None
+    assert s.desk.lights.len() == 6u64
+    assert s.desk.light_count == 6u32
+    let last = s.desk.lights.len() - 1u64
+    assert s.desk.lights[last].name == "Back Light"
+    assert settings_of(s.desk.lights[last]).power_on_behavior == 1u8
+    assert s.pending_cmds[s.pending_cmds.len() - 1u64] == UiCommand.AddDevice {
+        address: "10.0.0.7",
+        port: 9123u16,
+        name: .Some("Back Light"),
+    }
+
+    reduce(mut s, .ToggleAddDevice)
+    s.add_ip.set("10.0.0.8")
+    s.add_port.set("not-a-port")
+    reduce(mut s, .AddDeviceSubmit)
+    assert s.toast_tone is .Warn
+    assert s.desk.lights.len() == 6u64
+    reduce(mut s, .AddDeviceCancel)
+    assert s.open_panel is .None
+    assert s.add_port.value == "9123"
+}
+
+test "selection keys, theme, popovers, rescan and offline reconnect behave" {
+    let s = demo()
+    assert s.theme_dark
+    reduce(mut s, .SetTheme { dark: false })
+    assert !s.theme_dark
+    assert theme_of(s) is .Light
+    reduce(mut s, .SetTheme { dark: true })
+    assert s.theme_dark
+    assert theme_of(s) is .Dark
+
+    assert s.selected_row == 1u64
+    reduce(mut s, .SelectRow { row: 2u64 })
+    assert s.selected_row == 2u64
+    reduce(mut s, .MoveSelection { delta: 1i32 })
+    assert s.selected_row == 3u64
+    reduce(mut s, .MoveSelection { delta: 99i32 })
+    assert s.selected_row == 4u64
+    reduce(mut s, .SelectRow { row: 0u64 })
+    assert s.selected_row == 0u64
+
+    let b0: u8 = s.desk.group.state.brightness
+    reduce(mut s, .NudgeSelected { delta: 5i32 })
+    assert s.desk.group.state.brightness == clamp_brightness(b0.to_f32() + 5.0)
+    let k0: u16 = s.desk.group.state.kelvin
+    reduce(mut s, .NudgeKelvinSelected { delta: -100i32 })
+    assert s.desk.group.state.kelvin == clamp_kelvin(k0.to_f32() - 100.0)
+
+    // Select the Mini loose lamp (row 2) and power it with Space semantics.
+    reduce(mut s, .SelectRow { row: 2u64 })
+    let was_on: bool = s.desk.lights[2u64].state.on
+    reduce(mut s, .ToggleSelectedPower)
+    assert s.desk.lights[2u64].state.on == !was_on
+
+    // Select the HSV strip (row 3) and nudge hue with [ / ].
+    reduce(mut s, .SetColorMode { id: "AA:BB:CC:DD:00:04", hsv: true })
+    reduce(mut s, .SelectRow { row: 3u64 })
+    let h0: u16 = s.desk.lights[3u64].state.hue
+    reduce(mut s, .NudgeKelvinSelected { delta: 100i32 })
+    assert s.desk.lights[3u64].state.hue == gaffer.core.color.normalize_hue(h0.to_i32() + 15i32)
+
+    reduce(mut s, .TogglePrefs)
+    assert s.open_panel is .Prefs
+    reduce(mut s, .Escape)
+    assert s.open_panel is .None
+
+    reduce(mut s, .Identify { id: "AA:BB:CC:DD:00:01" })
+    assert s.toast == "Identifying Key Light Left"
+    assert s.toast_ttl == 4u64
+    for _ in 0..4u64 {
+        reduce(mut s, .Tick)
+    }
+    assert s.toast.is_empty()
+    reduce(mut s, .Rescan)
+    assert s.toast == "Demo desk refreshed"
+
+    // ExitDemo returns cleanly to Offline + reconnect.
+    reduce(mut s, .ExitDemo)
+    assert s.mode is .Offline
+    assert s.want_connect
+    assert s.desk.lights.is_empty()
+
+    let off = AppState.offline(true)
+    assert off.mode is .Offline
+    assert !off.theme_dark
+    assert status_text(off) == "Offline · Retry"
+    reduce(mut off, .Tick)
+    reduce(mut off, .Tick)
+    reduce(mut off, .Tick)
+    reduce(mut off, .Tick)
+    assert !off.want_connect
+    reduce(mut off, .Tick)
+    assert off.want_connect
+    reduce(mut off, .Rescan)
+    assert off.want_connect
+    assert off.pending_cmds[off.pending_cmds.len() - 1u64] == UiCommand.Rescan
+}
+
+test "pro mode toggles power-user chrome and unified toolbar tracks the inspector" {
+    let s = demo()
+    assert !s.pro_mode
+    reduce(mut s, .ToggleProMode)
+    assert s.pro_mode
+    let spec = window_spec(s)
+    match spec.kind {
+        .Standard { toolbar, .. } => match toolbar {
+            .Unified { sidebar_w } => assert sidebar_w == 0.0
+            _ => assert false
+        }
+        _ => assert false
+    }
+    reduce(mut s, .ToggleProMode)
+    assert !s.pro_mode
+    reduce(mut s, .ToggleInspectorFor { id: "AA:BB:CC:DD:00:03" })
+    assert s.inspector_id == "AA:BB:CC:DD:00:03"
+    let spec2 = window_spec(s)
+    match spec2.kind {
+        .Standard { toolbar, .. } => match toolbar {
+            .Unified { sidebar_w } => assert sidebar_w == 276.0
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let app = demo()
+    app.pro_mode = true
+    app.open_panel = .SaveCue
+    let w = ui.Scene.open<Msg>(4096u64, 920.0, 580.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    assert w.node_count() > 120u64
+}
+
+test "headless Scene renders the single-canvas desk at default and minimum widths" {
+    let sizes: [(f32, f32); 2] = [(920.0, 580.0), (820.0, 520.0)]
+    for sz in sizes {
+        let (wpt, hpt) = sz
+        let app = demo()
+        let w = ui.Scene.open<Msg>(4096u64, wpt, hpt)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        assert w.node_count() > 120u64
+        assert w.a11y_count() > 40u64
+    }
+    // Inspector, AddMenu, CreateGang, Prefs, and 5-curve Hand sheet all render cleanly.
+    let panels: [OpenPanel; 5] = [.AddMenu, .AddDevice, .CreateGang, .Prefs, .HandCurves]
+    for pan in panels {
+        let app = demo()
+        app.inspector_open = true
+        app.selected_row = 2u64
+        app.inspector_id = "AA:BB:CC:DD:00:03"
+        ensure_rename_slot(mut app, "AA:BB:CC:DD:00:03", "Key Light Mini")
+        app.open_panel = pan
+        let w2 = ui.Scene.open<Msg>(4096u64, 920.0, 580.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let _ = w2.step_with(app, mut sh2, ui.OutlineText {}, draw)
+        assert w2.node_count() > 140u64
+    }
+}
+
+test "live OS accent colours drive Look with legible ink and ThemePref follows macOS" {
+    let blue = Look.from_system(false, .Some(0x007AFFu32))
+    assert blue.accent == ui.Color.from_rgb(0x007AFFu32, 1.0)
+    assert blue.on_accent == ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    // Light Mode uses a dark slate slider_well while keeping pale form wells.
+    assert blue.slider_well == ui.Color.from_rgb(0x5F6876u32, 1.0)
+    assert !(blue.slider_well == blue.well)
+    let yellow = Look.from_system(false, .Some(0xFFCC00u32))
+    assert yellow.accent == ui.Color.from_rgb(0xFFCC00u32, 1.0)
+    assert yellow.on_accent == ui.Color.from_rgb(0x120D05u32, 1.0)
+    let orange = Look.from_system(false, .Some(0xFF9500u32))
+    assert orange.accent == ui.Color.from_rgb(0xFF9500u32, 1.0)
+    assert orange.on_accent == ui.Color.from_rgb(0x120D05u32, 1.0)
+    let purple = Look.from_system(false, .Some(0xAF52DEu32))
+    assert purple.accent == ui.Color.from_rgb(0xAF52DEu32, 1.0)
+    assert purple.on_accent == ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let graphite = Look.from_system(false, .Some(0x8E8E93u32))
+    assert graphite.accent == ui.Color.from_rgb(0x8E8E93u32, 1.0)
+    assert graphite.on_accent == ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let dark_blue = Look.from_system(true, .Some(0x007AFFu32))
+    assert dark_blue.dark
+    assert !(dark_blue.accent == ui.Color.from_rgb(0x007AFFu32, 1.0))
+    assert Look.from_system(false, .None).accent == ui.Color.from_rgb(0x007AFFu32, 1.0)
+    assert SLIDER_TRACK_H == 20.0
+    assert SLIDER_TRACK_R == 10.0
+    assert SLIDER_THUMB_R == 8.5
+    assert SLIDER_H == 30.0
+    assert SLIDER_GANG_H == 42.0
+
+    let s = demo()
+    reduce(mut s, .SetThemePref { pref: .Light })
+    assert !s.theme_dark
+    assert s.theme_pref is .Light
+    s.system_dark = false
+    reduce(mut s, .SetThemePref { pref: .Auto })
+    assert !s.theme_dark
+    s.system_dark = true
+    reduce(mut s, .SetThemePref { pref: .Auto })
+    assert s.theme_dark
+    reduce(mut s, .SetThemePref { pref: .Dark })
+    assert s.theme_pref is .Dark
+    assert s.theme_dark
+}
+
+test "clicking console controls routes messages through the single canvas" {
+    let app = demo()
+    let w = ui.Scene.open<Msg>(4096u64, 920.0, 580.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+
+    let prefs_btn = ui.key("root").child("page").child("console").child("prefs")
+    w.input_with(mut app, .Activate { id: prefs_btn }, draw, step_msg)
+    assert app.open_panel is .Prefs
+
+    let add_btn = ui.key("root").child("page").child("console").child("add_device")
+    w.input_with(mut app, .Activate { id: add_btn }, draw, step_msg)
+    assert app.open_panel is .AddMenu
+
+    let blackout_btn = ui.key("root").child("page").child("console").child("blackout")
+    w.input_with(mut app, .Activate { id: blackout_btn }, draw, step_msg)
+    assert app.blackout_active
+
+    let curves_btn = ui.key("root").child("page").child("footer").child("curves")
+    w.input_with(mut app, .Activate { id: curves_btn }, draw, step_msg)
+    assert app.open_panel is .HandCurves
+}
+
+test "Runner headless opens the window, draws and routes messages" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>(.Scale1x)
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let st = demo()
+        let cont: bool = r.next(mut st, shell, draw_win, update)
+        assert cont
+        if r.open_count() > 0u64 {
+            assert r.send(mut st, DeskWin.Main, .TogglePrefs, update)
+            assert st.open_panel is .Prefs
+        } else {
+            assert r.has_open_error(DeskWin.Main)
+        }
+        r.request_quit()
+        assert !r.next(mut st, shell, draw_win, update)
+    }
+}
+
+priv fn drag_slider_to(
+    mut w: ui.Scene<Msg>,
+    mut sh: ui.Window,
+    mut app: AppState,
+    id: ui.Id,
+    target_ratio: f32,
+) -> bool needs { ui.WindowHost } {
+    let r_opt = w.rect_of(id)
+    let .Some(r) = r_opt else {
+        return false
+    }
+    let y: f32 = r.y + r.h * 0.5
+    let pad: f32 = SLIDER_THUMB_R + 3.0
+    let travel: f32 = std.num.max<f32>(1.0, r.w - 2.0 * pad)
+    let tx: f32 = r.x + pad + travel * ui.clamp01(target_ratio)
+    let xs: [f32; 5] = [r.x - 60.0, r.x + r.w * 0.2, r.x + r.w * 0.85, r.x + r.w + 60.0, tx]
+    // Click far-left edge of track to jump cleanly with zero thumb grab offset, then sweep & land on tx.
+    w.input_with(mut app, .Down { x: r.x + 2.0, y }, draw, step_msg)
+    let k1 = w.step_host_with(app, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, k1, false)
+    for mx in xs {
+        w.input_with(mut app, .Move { x: mx, y }, draw, step_msg)
+        let km = w.step_host_with(app, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, km, false)
+    }
+    w.input_with(mut app, .Up { x: tx, y }, draw, step_msg)
+    let ku = w.step_host_with(app, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, ku, false)
+    true
+}
+
+test "every slider maps ratio accurately across full range including Hue, Saturation and Gang Flags" {
+    provide { ui.WindowHost } {
+        let app = AppState.offline(false)
+        reduce(mut app, .EnterDemo)
+        assert app.active_scene == "Interview"
+        assert !app.scene_drifted
+        app.pro_mode = true
+        app.selected_row = 4u64
+        app.inspector_open = true
+        app.inspector_id = "AA:BB:CC:DD:00:05"
+        let sh = ui.Window.open(920.0, 580.0, "Gaffer", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(1024u64, 920.0, 580.0)
+        w.prefer(.Instant)
+        let k0 = w.step_host_with(app, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, k0, false)
+
+        let desk = ui.key("root").child("page").child("main_row").child("desk_pane")
+        let master = desk.child("master_band").child("master_card").child("master_row")
+        let list = desk.child("instruments_scroll").child("instruments")
+        let gang = list.child("row_gang_0").child("gang_body").child("main")
+        let mini = list.child("row_light_2").child("light_body").child("main")
+        let strip_body = list.child("row_light_3").child("light_body")
+        let strip = strip_body.child("main")
+        let strip_sub = strip_body.child("color_sub")
+        let neo = list.child("row_light_4").child("light_body").child("main")
+        let insp_led = ui.key("root").child("page").child("main_row").child("inspector").child("inspector_scroll").child("inspector_body").child("sec_power").child("power_group").child("wifi_led").child("wifi_led_fader")
+
+        // Pin Inspector on Neo so dragging other rows keeps Wi-Fi LED visible for this test.
+        reduce(mut app, .ToggleInspectorPin)
+        let _ = w.step_host_with(app, mut sh, draw)
+
+        // Hue at 50% must land near 180° (regression guard for double *360 multiplication).
+        assert drag_slider_to(mut w, mut sh, mut app, strip.child("hue").child("hit"), 0.5)
+        assert app.desk.lights[3u64].state.hue >= 170u16 && app.desk.lights[3u64].state.hue <= 190u16
+
+        // Saturation at 50% must land near 50% (regression guard for double *100 multiplication).
+        assert drag_slider_to(mut w, mut sh, mut app, strip_sub.child("sat").child("hit"), 0.5)
+        assert app.desk.lights[3u64].state.saturation >= 45u8 && app.desk.lights[3u64].state.saturation <= 55u8
+
+        // Brightness, Gang track, Gang flag, Kelvin, and Inspector Wi-Fi LED all track accurately.
+        assert drag_slider_to(mut w, mut sh, mut app, strip.child("brightness").child("hit"), 0.3)
+        assert app.desk.lights[3u64].state.brightness >= 27u8 && app.desk.lights[3u64].state.brightness <= 33u8
+        assert drag_slider_to(mut w, mut sh, mut app, master.child("master_fader").child("hit"), 0.6)
+        assert drag_slider_to(mut w, mut sh, mut app, master.child("master_kelvin").child("hit"), 0.25)
+        assert drag_slider_to(mut w, mut sh, mut app, gang.child("gang_fader").child("hit_wrap").child("hit"), 0.8)
+        assert drag_slider_to(mut w, mut sh, mut app, gang.child("gang_kelvin").child("hit"), 0.75)
+        assert drag_slider_to(mut w, mut sh, mut app, mini.child("brightness").child("hit"), 0.4)
+        assert drag_slider_to(mut w, mut sh, mut app, mini.child("kelvin").child("hit"), 0.5)
+        assert drag_slider_to(mut w, mut sh, mut app, neo.child("brightness").child("hit"), 0.65)
+        assert drag_slider_to(mut w, mut sh, mut app, neo.child("kelvin").child("hit"), 0.9)
+        assert drag_slider_to(mut w, mut sh, mut app, insp_led.child("hit"), 0.5)
+        assert settings_of(app.desk.lights[4u64]).wifi_led is .Some(led) && led.brightness >= 45u8 && led.brightness <= 55u8
+
+        // Cancelling a drag (Input.Cancel) leaves the lamp's value untouched.
+        let .Some(nr) = w.rect_of(neo.child("brightness").child("hit")) else { assert false; return }
+        w.input_with(mut app, .Down { x: nr.x + nr.w * 0.65, y: nr.y + nr.h * 0.5 }, draw, step_msg)
+        let after_down_b: u8 = app.desk.lights[4u64].state.brightness
+        w.input_with(mut app, .Cancel, draw, step_msg)
+        assert app.desk.lights[4u64].state.brightness == after_down_b
+    }
+}
+
+test "Hybrid v4 ergonomics: grab offset, Shift fine, Kelvin 4250/4300K, single-drag undo, Inspector pin, editable readouts" {
+    let s = demo()
+    // 1. Kelvin 4250K and 4300K are reachable (not swallowed by greedy ±110K snapping).
+    let (k4300, d4300) = kelvin_from_slider_ratio((4300.0 - 2900.0) / 4100.0, 176.0, false)
+    assert k4300 == 4300u16 && d4300 == 0u16
+    let (k4250, d4250) = kelvin_from_slider_ratio((4250.0 - 2900.0) / 4100.0, 176.0, false)
+    assert k4250 == 4250u16 && d4250 == 0u16
+    let (k4200, d4200) = kelvin_from_slider_ratio((4200.0 - 2900.0) / 4100.0, 176.0, false)
+    assert k4200 == 4200u16 && d4200 == 4200u16
+    // Shift fine mode bypasses snapping right next to 4200K.
+    let (kfine, dfine) = kelvin_from_slider_ratio((4210.0 - 2900.0) / 4100.0, 176.0, true)
+    assert kfine == 4210u16 && dfine == 0u16
+
+    // 2. Thumb grab-offset preserves value on thumb press (zero jump!) and Shift slows drag to 0.25x.
+    let neo_id: str = "AA:BB:CC:DD:00:05"
+    let b0: u8 = s.desk.lights[4u64].state.brightness // 45%
+    let w_tr: f32 = 223.0 // travel = 200pt, pad = 11.5pt
+    let thumb_x: f32 = 11.5 + 200.0 * 0.45 // 101.5pt
+    // Press 6pt right of thumb centre (still on thumb) -> brightness MUST NOT jump!
+    reduce(mut s, .SliderDown { target: .LightBrightness { id: neo_id.clone() }, x: thumb_x + 6.0, width: w_tr, current_ratio: 0.45, shift: false, row: .Some(4u64) })
+    assert s.desk.lights[4u64].state.brightness == b0
+    // Drag +40pt with Shift -> 0.25 * (40/200) = +5% -> 50%!
+    reduce(mut s, .SliderMove { target: .LightBrightness { id: neo_id.clone() }, x: thumb_x + 46.0, width: w_tr, shift: true })
+    assert s.desk.lights[4u64].state.brightness == 50u8
+    // Continue dragging +40pt without Shift -> +20% -> 70%!
+    reduce(mut s, .SliderMove { target: .LightBrightness { id: neo_id.clone() }, x: thumb_x + 86.0, width: w_tr, shift: false })
+    assert s.desk.lights[4u64].state.brightness == 70u8
+    reduce(mut s, .SliderUp)
+    // Single Undo reverts the ENTIRE drag back to 45% (not just the last move tick!).
+    reduce(mut s, .Back)
+    assert s.desk.lights[4u64].state.brightness == b0
+
+    // 3. Gang flag drag trims Right member individually and relearns offset without breaking Left.
+    let right_id: str = "AA:BB:CC:DD:00:02"
+    let left_before: u8 = s.desk.lights[0u64].state.brightness
+    reduce(mut s, .SliderDown { target: .GangFlag { id: right_id }, x: 11.5 + 200.0 * 0.2, width: w_tr, current_ratio: 0.55, shift: false, row: .Some(1u64) })
+    reduce(mut s, .SliderUp)
+    assert s.desk.lights[0u64].state.brightness == left_before
+    assert s.desk.lights[1u64].state.brightness == 20u8
+
+    // 4. Gang flag labels produce L and R for Key Light Left + Key Light Right.
+    let fl = gang_flag_labels(s.desk, s.desk.links[0u64].clone())
+    assert fl.len() == 2u64 && fl[0u64] == "L" && fl[1u64] == "R"
+
+    // 5. Inspector follows selection when unpinned, holds when pinned, and Escape cascades cleanly.
+    reduce(mut s, .SelectRow { row: 2u64 })
+    reduce(mut s, .ToggleInspector)
+    assert s.is_inspector_open() && s.inspector_id == "AA:BB:CC:DD:00:03"
+    reduce(mut s, .SelectRow { row: 4u64 })
+    assert s.inspector_id == "AA:BB:CC:DD:00:05"
+    reduce(mut s, .ToggleInspectorPin)
+    reduce(mut s, .SelectRow { row: 2u64 })
+    assert s.inspected_row() == 4u64
+    // Escape cascade: readout edit -> open panel -> Inspector.
+    reduce(mut s, .StartEditReadout { key: "b:AA:BB:CC:DD:00:05", initial: "45" })
+    reduce(mut s, .TogglePrefs)
+    reduce(mut s, .Escape)
+    assert s.edit_readout_key.is_empty() && s.open_panel is .Prefs
+    reduce(mut s, .Escape)
+    assert s.open_panel is .None && s.is_inspector_open()
+    reduce(mut s, .Escape)
+    assert !s.is_inspector_open()
+
+    // 6. Editable split readouts parse and commit values cleanly.
+    reduce(mut s, .StartEditReadout { key: "k:AA:BB:CC:DD:00:05", initial: "5200" })
+    s.edit_readout_field.set("6100K")
+    reduce(mut s, .CommitEditReadout)
+    assert s.desk.lights[4u64].state.kelvin == 6100u16
+
+    // 7. Dynamic battery symbols reflect real charge percentage and Studio AC power.
+    let b_ac = gaffer.core.settings.BatteryInfo { power_source: 1u8, level_hundredths: 5000u16 }
+    assert battery_symbol_name(b_ac) == "bolt.fill"
+    let b_full = gaffer.core.settings.BatteryInfo { power_source: 2u8, level_hundredths: 9500u16 }
+    assert battery_symbol_name(b_full) == "battery.100percent"
+    let b_low = gaffer.core.settings.BatteryInfo { power_source: 2u8, level_hundredths: 2000u16 }
+    assert battery_symbol_name(b_low) == "battery.25percent"
+}
+
+test "Demo Studio ignores daemon payloads, events, and pending IPC commands" {
+    provide { std.sys.Host } {
+        let st = AppState.offline(false)
+        reduce(mut st, .EnterDemo)
+        assert st.mode is .Demo
+        assert st.desk.lights.len() == 5u64
+        // Dragging a slider in Demo Studio queues a command in pure reduce...
+        reduce(mut st, .SetMasterBrightness { value: 42.0 })
+        assert !st.pending_cmds.is_empty()
+        // ...and pump_external must discard it without touching a daemon or clearing the demo desk.
+        let session = new_session()
+        defer close_session(move session)
+        let _ = pump_external(mut session, mut st, "/nonexistent/gaffer.sock")
+        assert st.pending_cmds.is_empty()
+        assert st.desk.lights.len() == 5u64
+        assert st.desk.group.state.brightness == 42u8
+        // Even if a daemon payload or snapshot event arrives while in Demo mode, Demo desk stays intact.
+        handle_payload(mut st, gaffer.ipc.ResponsePayload.Matched { ids: [], desk: gaffer.ipc.DeskSnapshot.empty() })
+        apply_event(mut st, gaffer.ipc.Event.Snapshot { desk: gaffer.ipc.DeskSnapshot.empty() })
+        apply_event(mut st, gaffer.ipc.Event.Shutdown)
+        assert st.mode is .Demo
+        assert st.desk.lights.len() == 5u64
+        // macOS LaunchServices -psn_* argument is ignored cleanly.
+        let parsed = parse_args(["-psn_0_123456", "--demo"])
+        assert parsed.error.is_empty() && parsed.demo
+    }
+}
+
+test "Runner batched drags across calm, pro, light, dark, inspector and narrow modes never quit" {
+    provide { ui.WindowHost, SystemSys } {
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+        let st = AppState.offline(false)
+        apply_system(mut st, .None)
+        assert r.next(mut st, shell, draw_win, update)
+        let h: u64 = r.window_handle(DeskWin.Main)
+        assert h != 0u64
+
+        // Click "Try Demo Studio" via pointer Down/Up.
+        let probe_empty = ui.Window.open(920.0, 580.0, "Gaffer", theme_of(st), ui.SurfaceMode.Headless {})
+        defer probe_empty.close()
+        let pe = ui.Scene.open<Msg>(1024u64, 920.0, 580.0)
+        let _ = pe.step_host_with(st, mut probe_empty, draw)
+        let demo_btn = ui.key("root").child("page").child("main_row").child("desk_pane").child("instruments_scroll").child("instruments").child("empty").child("actions").child("demo")
+        let .Some(br) = pe.rect_of(demo_btn) else { assert false; return }
+        let bx: i64 = ((br.x + br.w * 0.5) * 16.0).to_i64()
+        let by: i64 = ((br.y + br.h * 0.5) * 16.0).to_i64()
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, bx, by)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, bx, by)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.mode is .Demo
+        assert st.desk.lights.len() == 5u64
+
+        // Clicking Light Strip Pro's name in Calm Mode selects row 3 and opens color_sub.
+        let pcalm = ui.Window.open(920.0, 580.0, "Gaffer", theme_of(st), ui.SurfaceMode.Headless {})
+        let pcw = ui.Scene.open<Msg>(1024u64, 920.0, 580.0)
+        let _ = pcw.step_host_with(st, mut pcalm, draw)
+        pcalm.close()
+        let strip_ident = ui.key("root").child("page").child("main_row").child("desk_pane").child("instruments_scroll").child("instruments").child("row_light_3").child("light_body").child("main").child("ident")
+        let .Some(sr) = pcw.rect_of(strip_ident) else { assert false; return }
+        let sx: i64 = ((sr.x + sr.w * 0.5) * 16.0).to_i64()
+        let sy: i64 = ((sr.y + sr.h * 0.5) * 16.0).to_i64()
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, sx, sy)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, sx, sy)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.selected_row == 3u64
+
+        let cfgs: [(bool, bool, str, f32, f32); 4] = [
+            (false, true,  "",                  920.0, 580.0),
+            (false, false, "",                  920.0, 580.0),
+            (true,  true,  "AA:BB:CC:DD:00:05", 920.0, 580.0),
+            (true,  false, "AA:BB:CC:DD:00:03", 820.0, 520.0),
+        ]
+        for cfg in cfgs {
+            let (pro, dark, insp, ww, wh) = cfg
+            st.pro_mode = pro
+            st.theme_pref = if dark { .Dark } else { .Light }
+            sync_theme(mut st)
+            st.inspector_id = insp.clone()
+            if !insp.is_empty() {
+                ensure_rename_slot(mut st, insp.clone(), light_name(st.desk, insp))
+            }
+            reduce(mut st, .SetColorMode { id: "AA:BB:CC:DD:00:04", hsv: true })
+            let _ = ui.WindowHost.post_event(h, ui.engine.EV_RESIZE.to_u64(), 0u64, (ww * 16.0).to_i64(), (wh * 16.0).to_i64())
+            r.invalidate_all()
+            assert r.next(mut st, shell, draw_win, update)
+
+            let psh = ui.Window.open(ww, wh, "Gaffer", theme_of(st), ui.SurfaceMode.Headless {})
+            let pw = ui.Scene.open<Msg>(1024u64, ww, wh)
+            let _ = pw.step_host_with(st, mut psh, draw)
+            psh.close()
+
+            let desk = ui.key("root").child("page").child("main_row").child("desk_pane")
+            let master = desk.child("master_band").child("master_card").child("master_row")
+            let list = desk.child("instruments_scroll").child("instruments")
+            let gang = list.child("row_gang_0").child("gang_body").child("main")
+            let mini = list.child("row_light_2").child("light_body").child("main")
+            let strip_body = list.child("row_light_3").child("light_body")
+            let strip = strip_body.child("main")
+            let strip_sub = strip_body.child("color_sub")
+            let neo = list.child("row_light_4").child("light_body").child("main")
+
+            let ids: [ui.Id; 11] = [
+                strip.child("brightness").child("hit"),
+                strip.child("hue").child("hit"),
+                strip_sub.child("sat").child("hit"),
+                master.child("master_fader").child("hit"),
+                master.child("master_kelvin").child("hit"),
+                gang.child("gang_fader").child("hit_wrap").child("hit"),
+                gang.child("gang_kelvin").child("hit"),
+                mini.child("brightness").child("hit"),
+                mini.child("kelvin").child("hit"),
+                neo.child("brightness").child("hit"),
+                neo.child("kelvin").child("hit"),
+            ]
+
+            for id in ids {
+                let .Some(rect) = pw.rect_of(id) else {
+                    continue
+                }
+                let y: f32 = rect.y + rect.h * 0.5
+                let x0: f32 = rect.x + rect.w * 0.5
+                let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, (x0 * 16.0).to_i64(), (y * 16.0).to_i64())
+                let step: i32 = 0
+                while step < 16 {
+                    let t: f32 = (step.to_f32() - 3.0) / 10.0
+                    let mx: f32 = rect.x + rect.w * t
+                    let my: f32 = y + (step - 8).to_f32() * 15.0
+                    let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, (mx * 16.0).to_i64(), (my * 16.0).to_i64())
+                    step += 1
+                }
+                let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, ((rect.x + rect.w * 0.4) * 16.0).to_i64(), (y * 16.0).to_i64())
+                assert r.next(mut st, shell, draw_win, update)
+                assert r.open_count() == 1u64
+                assert st.desk.lights.len() == 5u64
+            }
+        }
+    }
+}
+
+priv fn qa_probe_rect(st: AppState, id: ui.Id) -> Option<ui.Rect> needs { ui.WindowHost } {
+    let sh = ui.Window.open(920.0, 580.0, "Gaffer", theme_of(st), ui.SurfaceMode.Headless {})
+    defer sh.close()
+    let w = ui.Scene.open<Msg>(1024u64, 920.0, 580.0)
+    w.prefer(.Instant)
+    let _ = w.step_host_with(st, mut sh, draw)
+    w.rect_of(id)
+}
+
+priv fn qa_click_id(
+    mut r: ui.app.Runner<DeskWin, Msg>,
+    h: u64,
+    mut st: AppState,
+    mut session: Session,
+    sock: str,
+    id: ui.Id,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    let .Some(rect) = qa_probe_rect(st, id) else { return false }
+    let cx: i64 = ((rect.x + rect.w * 0.5) * 16.0).to_i64()
+    let cy: i64 = ((rect.y + rect.h * 0.5) * 16.0).to_i64()
+    let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, cx, cy)
+    let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, cx, cy)
+    if !r.next(mut st, shell, draw_win, update) { return false }
+    if pump_external(mut session, mut st, sock) {
+        r.invalidate_all()
+        if !r.next(mut st, shell, draw_win, update) { return false }
+    }
+    true
+}
+
+priv fn qa_snap(
+    mut r: ui.app.Runner<DeskWin, Msg>,
+    h: u64,
+    mut st: AppState,
+    dir: str,
+    name: str,
+) needs { ui.WindowHost } {
+    if dir.is_empty() { return }
+    r.invalidate_all()
+    let _ = r.next(mut st, shell, draw_win, update)
+    let path: str = "${dir}/${name}"
+    let raw: Vec<u8> = std.bytes.of_str(path)
+    let _ = ui.WindowHost.screenshot(h, raw.view_of())
+}
+
+test "full 12-point interactive QA sweep through live Runner with real pointer, Shift, keyboard and gafferd IPC" {
+    provide { std.sys.Host, ui.WindowHost, SystemSys } {
+        let qa_dir: str = std.sys.Env.var_non_empty("GAFFER_QA_DIR") ?? ""
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+
+        let st = AppState.offline(false)
+        apply_system(mut st, .None)
+        let session = new_session()
+        defer close_session(move session)
+        let sock: str = "/tmp/gaffer-qa-nonexistent.sock"
+
+        // Start on empty desk and open main window.
+        assert r.next(mut st, shell, draw_win, update)
+        assert r.open_count() == 1u64
+        let h: u64 = r.window_handle(DeskWin.Main)
+        assert h != 0u64
+
+        // 1. Empty state -> Click "Try Demo Studio" via real mouse press/release.
+        let desk = ui.key("root").child("page").child("main_row").child("desk_pane")
+        let list = desk.child("instruments_scroll").child("instruments")
+        let demo_btn = list.child("empty").child("actions").child("demo")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, demo_btn)
+        assert st.mode is .Demo
+        assert st.desk.lights.len() == 5u64
+        assert st.desk.scenes.len() == 2u64
+        qa_snap(mut r, h, mut st, qa_dir, "qa_01_demo_entered.png")
+
+        // 2. Drag Hue, Master, Gang & Neo via real pointer events: zero quit, smooth Hue, zero thumb jump.
+        let master = desk.child("master_band").child("master_card").child("master_row")
+        let gang = list.child("row_gang_0").child("gang_body").child("main")
+        let mini = list.child("row_light_2").child("light_body").child("main")
+        let strip_body = list.child("row_light_3").child("light_body")
+        let strip = strip_body.child("main")
+        let strip_sub = strip_body.child("color_sub")
+        let neo = list.child("row_light_4").child("light_body").child("main")
+
+        // 2a. Zero-jump thumb grab on Key Light Neo brightness (starts at 45%).
+        let .Some(neo_br) = qa_probe_rect(st, neo.child("brightness").child("hit")) else { assert false; return }
+        let neo_pad: f32 = SLIDER_THUMB_R + 3.0
+        let neo_travel: f32 = std.num.max<f32>(1.0, neo_br.w - 2.0 * neo_pad)
+        let neo_thumb_x: f32 = neo_br.x + neo_pad + neo_travel * 0.45
+        let neo_y: f32 = neo_br.y + neo_br.h * 0.5
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, ((neo_thumb_x + 5.0) * 16.0).to_i64(), (neo_y * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.lights[4u64].state.brightness == 45u8
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, ((neo_thumb_x + 5.0) * 16.0).to_i64(), (neo_y * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+
+        // 2b. Drag Light Strip Pro Hue from left edge to 50% -> lands smoothly near 180° (NOT 360°).
+        let .Some(hr) = qa_probe_rect(st, strip.child("hue").child("hit")) else { assert false; return }
+        let hy: f32 = hr.y + hr.h * 0.5
+        let h_mid: f32 = hr.x + hr.w * 0.5
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, ((hr.x + 2.0) * 16.0).to_i64(), (hy * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, (h_mid * 16.0).to_i64(), (hy * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, (h_mid * 16.0).to_i64(), (hy * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        let _ = pump_external(mut session, mut st, sock)
+        assert st.desk.lights[3u64].state.hue >= 170u16 && st.desk.lights[3u64].state.hue <= 190u16
+        assert st.desk.lights.len() == 5u64 && r.open_count() == 1u64
+
+        // 2c. Drag Master brightness: preserves Mini off and Strip HSV mode!
+        let .Some(mbr) = qa_probe_rect(st, master.child("master_fader").child("hit")) else { assert false; return }
+        let my: f32 = mbr.y + mbr.h * 0.5
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, ((mbr.x + 2.0) * 16.0).to_i64(), (my * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, ((mbr.x + mbr.w * 0.6) * 16.0).to_i64(), (my * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, ((mbr.x + mbr.w * 0.6) * 16.0).to_i64(), (my * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        let _ = pump_external(mut session, mut st, sock)
+        assert !st.desk.lights[2u64].state.on
+        assert st.desk.lights[3u64].state.color_mode is .Hsv
+
+        // Restore Interview baseline before testing Gang flags & Shift Kelvin.
+        let cues = ui.key("root").child("page").child("cues")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, cues.child("cue_0"))
+        assert st.desk.lights[0u64].state.brightness == 78u8
+
+        // 3. Shift-drag Gang Kelvin smoothly past 4200K into ~4250..4320K (MOD_SHIFT = 2u64).
+        let .Some(gkr) = qa_probe_rect(st, gang.child("gang_kelvin").child("hit")) else { assert false; return }
+        let gky: f32 = gkr.y + gkr.h * 0.5
+        let gk_pad: f32 = SLIDER_THUMB_R + 3.0
+        let gk_tr: f32 = std.num.max<f32>(1.0, gkr.w - 2.0 * gk_pad)
+        let x_4200: f32 = gkr.x + gk_pad + gk_tr * ((4200.0 - 2900.0) / 4100.0)
+        // Jump to left end (outside thumb), drag onto the 4200K detent, then Shift-drag right +14pt (~4250..4320K, not trapped!).
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, ((gkr.x + 2.0) * 16.0).to_i64(), (gky * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, (x_4200 * 16.0).to_i64(), (gky * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.lights[0u64].state.kelvin == 4200u16
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 2u64, ((x_4200 + 14.0) * 16.0).to_i64(), (gky * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 2u64, ((x_4200 + 14.0) * 16.0).to_i64(), (gky * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.lights[0u64].state.kelvin > 4200u16 && st.desk.lights[0u64].state.kelvin <= 4350u16
+
+        // 4. Drag the 'R' lettered gang flag above the gang track independently of Left!
+        let r_flag_id = gang.child("gang_fader").child("flag_pos_1").child("flag_1")
+        let .Some(rfr) = qa_probe_rect(st, r_flag_id) else { assert false; return }
+        let left_b0: u8 = st.desk.lights[0u64].state.brightness
+        let rf_cx: f32 = rfr.x + rfr.w * 0.5
+        let rf_cy: f32 = rfr.y + rfr.h * 0.5
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, (rf_cx * 16.0).to_i64(), (rf_cy * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, ((rf_cx - 70.0) * 16.0).to_i64(), (rf_cy * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, ((rf_cx - 70.0) * 16.0).to_i64(), (rf_cy * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.lights[0u64].state.brightness == left_b0
+        assert st.desk.lights[1u64].state.brightness < 50u8
+        qa_snap(mut r, h, mut st, qa_dir, "qa_02_gang_flags_dragged.png")
+
+        // 5. Click Light Strip Pro's name -> opens color_sub -> drag Saturation smoothly to ~50%.
+        assert qa_click_id(mut r, h, mut st, mut session, sock, strip.child("ident"))
+        assert st.selected_row == 3u64
+        let .Some(satr) = qa_probe_rect(st, strip_sub.child("sat").child("hit")) else { assert false; return }
+        let saty: f32 = satr.y + satr.h * 0.5
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, ((satr.x + 2.0) * 16.0).to_i64(), (saty * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, ((satr.x + satr.w * 0.5) * 16.0).to_i64(), (saty * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, ((satr.x + satr.w * 0.5) * 16.0).to_i64(), (saty * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.lights[3u64].state.saturation >= 44u8 && st.desk.lights[3u64].state.saturation <= 56u8
+        qa_snap(mut r, h, mut st, qa_dir, "qa_03_strip_hsv_sat.png")
+
+        // 6. Click Key Light Neo's '%' readout, type '62', press Enter -> commits cleanly.
+        assert qa_click_id(mut r, h, mut st, mut session, sock, neo.child("read").child("pct"))
+        assert st.edit_readout_key == "b:AA:BB:CC:DD:00:05"
+        // Click field to focus, replace text via Backspace + '6' + '2' + Enter.
+        let edit_field_id = neo.child("read").child("pct").child("edit_pct")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, edit_field_id)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 127i64, 0i64)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 127i64, 0i64)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_TEXT.to_u64(), 0u64, 0i64, 54i64) // '6'
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_TEXT.to_u64(), 0u64, 0i64, 50i64) // '2'
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 13i64, 0i64)  // Enter
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.edit_readout_key.is_empty()
+        assert st.desk.lights[4u64].state.brightness == 62u8
+
+        // 7. Click Inspector, click Master/Gang/Mini/Neo -> follows selection -> Pin -> Pencil -> Escape cascade.
+        let console = ui.key("root").child("page").child("console")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, console.child("inspector_toggle"))
+        assert st.is_inspector_open()
+        assert qa_click_id(mut r, h, mut st, mut session, sock, master.child("master_ident"))
+        assert st.inspected_row() == 0u64
+        assert qa_click_id(mut r, h, mut st, mut session, sock, mini.child("ident"))
+        assert st.inspected_row() == 2u64 && st.inspector_id == "AA:BB:CC:DD:00:03"
+        let insp_head = ui.key("root").child("page").child("main_row").child("inspector").child("head")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, insp_head.child("pin_head"))
+        assert st.inspector_pinned
+        assert qa_click_id(mut r, h, mut st, mut session, sock, neo.child("ident"))
+        assert st.selected_row == 4u64 && st.inspected_row() == 2u64
+        assert qa_click_id(mut r, h, mut st, mut session, sock, insp_head.child("rename_pencil"))
+        assert st.renaming_id == "AA:BB:CC:DD:00:03"
+        qa_snap(mut r, h, mut st, qa_dir, "qa_04_inspector_pinned_rename.png")
+        // Escape cascade: closes inline rename first, then Inspector on second Escape!
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 27i64, 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.renaming_id.is_empty() && st.is_inspector_open()
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 27i64, 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert !st.is_inspector_open()
+
+        // 8. Cues: click Product Shot (cue strip stays intact!), drift -> Modified + Update -> Interview.
+        assert qa_click_id(mut r, h, mut st, mut session, sock, cues.child("cue_1"))
+        assert st.desk.scenes.len() == 2u64
+        assert st.desk.lights[0u64].state.brightness == 92u8
+        assert !st.scene_drifted
+        let .Some(nbr2) = qa_probe_rect(st, neo.child("brightness").child("hit")) else { assert false; return }
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, ((nbr2.x + nbr2.w * 0.25) * 16.0).to_i64(), ((nbr2.y + nbr2.h * 0.5) * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, ((nbr2.x + nbr2.w * 0.25) * 16.0).to_i64(), ((nbr2.y + nbr2.h * 0.5) * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.scene_drifted
+        qa_snap(mut r, h, mut st, qa_dir, "qa_05_cue_product_shot_modified.png")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, cues.child("update_cue"))
+        assert !st.scene_drifted
+        assert qa_click_id(mut r, h, mut st, mut session, sock, cues.child("cue_0"))
+        assert st.desk.scenes.len() == 2u64 && st.desk.lights[0u64].state.brightness == 78u8
+
+        // 9. Blackout -> Restore, + Add anchored menu -> outside-click dismiss, Curves... (5 curves) -> Escape.
+        assert qa_click_id(mut r, h, mut st, mut session, sock, console.child("blackout"))
+        assert st.blackout_active && lit_count(st.desk) == 0u32
+        assert qa_click_id(mut r, h, mut st, mut session, sock, console.child("blackout"))
+        assert !st.blackout_active && lit_count(st.desk) == 4u32
+
+        assert qa_click_id(mut r, h, mut st, mut session, sock, console.child("add_device"))
+        assert st.open_panel is .AddMenu
+        qa_snap(mut r, h, mut st, qa_dir, "qa_06_add_menu_popover.png")
+        // Click outside on left side of window -> dismisses popover cleanly!
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, 1280i64, 4800i64)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, 1280i64, 4800i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.open_panel is .None
+
+        let footer = ui.key("root").child("page").child("footer")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, footer.child("curves"))
+        assert st.open_panel is .HandCurves
+        qa_snap(mut r, h, mut st, qa_dir, "qa_07_hand_curves_5.png")
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 27i64, 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.open_panel is .None
+
+        // 10. Settings gear -> Light Mode -> verify -> Auto -> dismiss.
+        assert qa_click_id(mut r, h, mut st, mut session, sock, console.child("prefs"))
+        assert st.open_panel is .Prefs
+        let prefs_panel = ui.key("root").child("prefs_overlay").child("frame").child("anchor").child("prefs_panel")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, prefs_panel.child("theme_row").child("theme_seg").child("theme_light"))
+        assert !st.theme_dark
+        // Dismiss prefs to capture clean Light Mode window.
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 27i64, 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        qa_snap(mut r, h, mut st, qa_dir, "qa_08_light_mode.png")
+        assert qa_click_id(mut r, h, mut st, mut session, sock, console.child("prefs"))
+        assert qa_click_id(mut r, h, mut st, mut session, sock, prefs_panel.child("theme_row").child("theme_seg").child("theme_auto"))
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 0u64, 27i64, 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+
+        // 11. Continuous multi-step slider drag -> single Cmd+Z (MOD_CMD = 1u64, 'z' = 122) undoes ENTIRE drag!
+        let neo_b_before: u8 = st.desk.lights[4u64].state.brightness
+        let .Some(nbr3) = qa_probe_rect(st, neo.child("brightness").child("hit")) else { assert false; return }
+        let ny3: f32 = nbr3.y + nbr3.h * 0.5
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, ((nbr3.x + 2.0) * 16.0).to_i64(), (ny3 * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, ((nbr3.x + nbr3.w * 0.3) * 16.0).to_i64(), (ny3 * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, ((nbr3.x + nbr3.w * 0.6) * 16.0).to_i64(), (ny3 * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 0u64, ((nbr3.x + nbr3.w * 0.9) * 16.0).to_i64(), (ny3 * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, ((nbr3.x + nbr3.w * 0.9) * 16.0).to_i64(), (ny3 * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.lights[4u64].state.brightness >= 85u8
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 1u64, 122i64, 0i64) // Cmd+Z
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.lights[4u64].state.brightness == neo_b_before
+
+        // 12. Window stayed open and healthy through all 11 interactive phases; explicit quit closes cleanly.
+        assert r.open_count() == 1u64
+        r.request_quit()
+        assert !r.next(mut st, shell, draw_win, update)
+    }
+}
+
+priv fn qa_probe_mini_rect(st: AppState, id: ui.Id) -> Option<ui.Rect> needs { ui.WindowHost } {
+    let mh: f32 = mini_window_height(st)
+    let sh = ui.Window.open(340.0, mh, "Gaffer Mini", theme_of(st), ui.SurfaceMode.Headless {})
+    defer sh.close()
+    let w = ui.Scene.open<Msg>(512u64, 340.0, mh)
+    w.prefer(.Instant)
+    let _ = w.step_host_with(st, mut sh, draw_mini)
+    w.rect_of(id)
+}
+
+test "Pass 3: multi-window Pop-Out Mini Desk FloatingPanel opens, drags sliders, survives Main close, reopens Main, and closes cleanly" {
+    provide { std.sys.Host, ui.WindowHost, SystemSys } {
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+
+        let st = AppState.for_demo(false)
+        assert r.next(mut st, shell, draw_win, update)
+        assert r.open_count() == 1u64
+        let main_h: u64 = r.window_handle(DeskWin.Main)
+        assert main_h != 0u64
+        assert r.window_handle(DeskWin.Mini) == 0u64
+
+        // Toggle Mini Desk via Shift+Cmd+M (MOD_CMD | MOD_SHIFT = 3u64, 'm' = 109).
+        let _ = ui.WindowHost.post_event(main_h, ui.engine.EV_KEY.to_u64(), 3u64, 109i64, 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.show_mini
+        // Next turn reconciles shell and opens the newly declared FloatingPanel Mini Desk.
+        assert r.next(mut st, shell, draw_win, update)
+        assert r.open_count() == 2u64
+        let mini_h: u64 = r.window_handle(DeskWin.Mini)
+        assert mini_h != 0u64
+
+        // Drag Master fader directly inside the FloatingPanel Mini Desk!
+        let mini_shell = ui.key("mini_root").child("mini_shell")
+        let mf_id = mini_shell.child("mini_master_band").child("mini_master").child("mini_master_fader").child("hit")
+        let .Some(mfr) = qa_probe_mini_rect(st, mf_id) else { assert false; return }
+        let mfy: f32 = mfr.y + mfr.h * 0.5
+        let _ = ui.WindowHost.post_event(mini_h, ui.engine.EV_DOWN.to_u64(), 0u64, ((mfr.x + 2.0) * 16.0).to_i64(), (mfy * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(mini_h, ui.engine.EV_MOVE.to_u64(), 0u64, ((mfr.x + mfr.w * 0.25) * 16.0).to_i64(), (mfy * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(mini_h, ui.engine.EV_UP.to_u64(), 0u64, ((mfr.x + mfr.w * 0.25) * 16.0).to_i64(), (mfy * 16.0).to_i64())
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.desk.group.state.brightness <= 30u8
+        // Still preserves Mini off and Strip HSV mode!
+        assert !st.desk.lights[2u64].state.on
+        assert st.desk.lights[3u64].state.color_mode is .Hsv
+
+        // Closing Main keeps FloatingPanel Mini Desk alive!
+        assert r.send(mut st, DeskWin.Main, .CloseMain, update)
+        assert r.next(mut st, shell, draw_win, update)
+        assert !st.show_main && st.show_mini
+        assert r.open_count() == 1u64
+        assert r.window_handle(DeskWin.Main) == 0u64
+        assert r.window_handle(DeskWin.Mini) != 0u64
+
+        // Clicking Full Desk in Mini reopens Main!
+        assert r.send(mut st, DeskWin.Mini, .ShowMainDesk, update)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.show_main && st.show_mini
+        assert r.open_count() == 2u64
+        assert r.window_handle(DeskWin.Main) != 0u64
+
+        // Closing Mini drops back to Main alone.
+        assert r.send(mut st, DeskWin.Mini, .CloseMiniDesk, update)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.show_main && !st.show_mini
+        assert r.open_count() == 1u64
+
+        r.request_quit()
+        assert !r.next(mut st, shell, draw_win, update)
+    }
+}
+
+test "Pass 3: native Menu Bar + Menu Bar Extra actions and sync metadata" {
+    let st = AppState.for_demo(false)
+    assert menu_status_summary(st).contains("4 of 5 lit")
+    assert menu_cues_lines(st) == "Interview\nProduct Shot"
+    assert active_cue_index(st) == 0i32
+    assert (menu_sync_flags(st) & 32i32) != 0i32 // show_menubar_extra defaults on
+
+    // Master preset 50% turns all lights on at 50%.
+    assert apply_menu_action(mut st, 150i32)
+    assert st.desk.lights[0u64].state.brightness == 50u8
+    assert st.desk.lights[2u64].state.on
+
+    // Master Off (100 + 0) turns all lights off.
+    assert apply_menu_action(mut st, 100i32)
+    assert lit_count(st.desk) == 0u32
+
+    // Recall Cue #1 ("Product Shot") via ACT_CUE_BASE + 1.
+    assert apply_menu_action(mut st, 1001i32)
+    assert st.active_scene == "Product Shot"
+    assert active_cue_index(st) == 1i32
+
+    // Toggle Mini Desk, Menu Bar Extra, Blackout, and Quit.
+    assert apply_menu_action(mut st, 8i32)
+    assert st.show_mini && (menu_sync_flags(st) & 4i32) != 0i32
+    assert apply_menu_action(mut st, 14i32)
+    assert !st.show_menubar_extra && (menu_sync_flags(st) & 32i32) == 0i32
+    assert apply_menu_action(mut st, 2i32)
+    assert st.blackout_active && menu_status_summary(st).contains("Blackout")
+    assert apply_menu_action(mut st, 15i32)
+    assert st.want_quit
+}
+
+test "Pass 3: desired-vs-confirmed fade marker ratio covers rest, mid-fade, ramp-up, and ramp-down" {
+    let on_80 = gaffer.core.state.LightState.cct(true, 80u8, 4300u16)
+    let on_35 = gaffer.core.state.LightState.cct(true, 35u8, 4300u16)
+    let off_80 = gaffer.core.state.LightState.cct(false, 80u8, 4300u16)
+    assert confirmed_ratio(on_80, .None) is .None
+    assert confirmed_ratio(off_80, .Some(off_80)) is .None
+    let .Some(r_mid) = confirmed_ratio(on_80, .Some(on_35)) else { assert false; return }
+    assert (r_mid - 0.35).abs() < 0.001
+    let .Some(r_up) = confirmed_ratio(on_80, .Some(off_80)) else { assert false; return }
+    assert r_up == 0.0
+    let .Some(r_down) = confirmed_ratio(off_80, .Some(on_35)) else { assert false; return }
+    assert (r_down - 0.35).abs() < 0.001
+}

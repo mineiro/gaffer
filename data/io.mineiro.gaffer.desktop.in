@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Gaffer
+GenericName=Studio Light Controller
+Comment=Discover and control Elgato studio lights, gangs, scenes, and dimmer physics
+Exec=@BINDIR@/gaffer-gui
+Icon=gaffer
+Terminal=false
+Categories=AudioVideo;Utility;Settings;
+Keywords=elgato;key light;lighting;studio;gaffer;
+StartupWMClass=gaffer-gui

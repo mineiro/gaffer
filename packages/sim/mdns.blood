@@ -1,0 +1,145 @@
+/// RFC 6762 multicast DNS encoding for `_elg._tcp.local.` announcements and queries.
+namespace gaffer.sim
+
+priv fn dns_push_name(mut out: std.bytes.Bytes, name: str) {
+    let parts = name.split(".")
+    for part in parts {
+        if !part.is_empty() {
+            out.push_byte(part.len().to_u8())
+            out.push_str(part)
+        }
+    }
+    out.push_byte(0)
+}
+
+priv fn dns_push_rr(mut out: std.bytes.Bytes, owner: str, rtype: u16, flush: bool, rdata: [u8]) {
+    dns_push_name(mut out, owner)
+    out.push_u16_be(rtype)
+    out.push_u16_be(if flush { 0x8001u16 } else { 0x0001u16 })
+    out.push_u32_be(120u32)
+    out.push_u16_be(rdata.len().to_u16())
+    out.push_bytes(rdata)
+}
+
+priv fn dns_push_ptr(mut out: std.bytes.Bytes, owner: str, target: str) {
+    let rdata = std.bytes.Bytes.new()
+    dns_push_name(mut rdata, target)
+    dns_push_rr(mut out, owner, 12u16, false, rdata.view_of())
+}
+
+priv fn dns_push_srv(mut out: std.bytes.Bytes, owner: str, host: str, port: u16) {
+    let rdata = std.bytes.Bytes.new()
+    rdata.push_u16_be(0u16)
+    rdata.push_u16_be(0u16)
+    rdata.push_u16_be(port)
+    dns_push_name(mut rdata, host)
+    dns_push_rr(mut out, owner, 33u16, true, rdata.view_of())
+}
+
+priv fn dns_push_a(mut out: std.bytes.Bytes, owner: str) {
+    let ip: [u8; 4] = [127, 0, 0, 1]
+    dns_push_rr(mut out, owner, 1u16, true, ip)
+}
+
+priv fn txt_push_item(mut out: std.bytes.Bytes, item: str) {
+    out.push_byte(item.len().to_u8())
+    out.push_str(item)
+}
+
+/// TXT record RDATA: length-prefixed `mf=Elgato`, `dt=`, `id=`, `md=`, `pv=1.0`.
+pub fn build_txt_rdata(md: str, board_type: u64, id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160)
+    txt_push_item(mut out, "mf=Elgato")
+    txt_push_item(mut out, "dt=$board_type")
+    txt_push_item(mut out, "id=$id")
+    txt_push_item(mut out, "md=$md")
+    txt_push_item(mut out, "pv=1.0")
+    out.into_vec()
+}
+
+priv fn dns_push_txt(mut out: std.bytes.Bytes, owner: str, rdata: [u8]) {
+    dns_push_rr(mut out, owner, 16u16, true, rdata)
+}
+
+/// The mDNS service instance name for a device.
+pub fn mdns_instance_name(dev: Device) -> str {
+    "${dev.display_name}._elg._tcp.local"
+}
+
+/// The synthetic host name backing the device's A record.
+pub fn mdns_host_name(dev: Device) -> str {
+    let compact = std.text.lower(compact_mac(dev.id))
+    "gaffer-sim-$compact.local"
+}
+
+/// Build one authoritative mDNS response packet carrying PTR, SRV, TXT and A for every device.
+pub fn mdns_announcement(devices: [Device]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let count = devices.len() * 4
+    out.push_u16_be(0u16)
+    out.push_u16_be(0x8400u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(count.to_u16())
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    for dev in devices {
+        let instance = mdns_instance_name(dev)
+        let host = mdns_host_name(dev)
+        dns_push_ptr(mut out, "_elg._tcp.local", instance)
+        dns_push_srv(mut out, instance, host, dev.port)
+        let txt = build_txt_rdata(dev.md, dev.board_type, dev.id)
+        dns_push_txt(mut out, instance, txt)
+        dns_push_a(mut out, host)
+    }
+    out.into_vec()
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn label_eq(packet: [u8], at: u64, want: str) -> bool {
+    if at + 1 + want.len() > packet.len() {
+        return false
+    }
+    if packet[at] != want.len().to_u8() {
+        return false
+    }
+    let i = 0
+    while i < want.len() {
+        if ascii_lower_byte(packet[at + 1 + i]) != want.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether a DNS datagram is a query asking for `_elg._tcp` (SIG-style or plain text).
+pub fn is_elg_query(packet: [u8]) -> bool {
+    if packet.len() < 12 {
+        return false
+    }
+    if (packet[2] & 0x80) != 0 {
+        return false
+    }
+    let wire = b"\x04_elg\x04_tcp"
+    if std.bytes.find(packet, 0, packet.len(), wire) != packet.len() {
+        return true
+    }
+    if std.bytes.find(packet, 0, packet.len(), b"_elg._tcp") != packet.len() {
+        return true
+    }
+    let i: u64 = 12
+    while i + 9 <= packet.len() {
+        if label_eq(packet, i, "_elg") && label_eq(packet, i + 5, "_tcp") {
+            return true
+        }
+        i += 1
+    }
+    false
+}

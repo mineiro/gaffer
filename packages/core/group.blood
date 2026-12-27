@@ -1,0 +1,47 @@
+namespace gaffer.core.group
+
+// Collapsing several lights into one displayed state.
+
+/// Collapse member states into a single representative state.
+pub fn aggregate(states: [gaffer.core.state.LightState]) -> Option<gaffer.core.state.LightState> {
+    let count: u64 = states.len()
+    if count == 0 {
+        return .None
+    }
+
+    let on: bool = true
+    let brightness_sum: u64 = 0
+    let kelvin_sum: u64 = 0
+    let hue_sum: u64 = 0
+    let saturation_sum: u64 = 0
+    let all_hsv: bool = true
+
+    for item in states {
+        if !item.on {
+            on = false
+        }
+        brightness_sum += item.brightness.to_u64()
+        kelvin_sum += item.kelvin.to_u64()
+        hue_sum += item.hue.to_u64()
+        saturation_sum += item.saturation.to_u64()
+        if item.color_mode != .Hsv {
+            all_hsv = false
+        }
+    }
+
+    let half: u64 = count / 2
+    let brightness: u8 = ((brightness_sum + half) / count).to_u8()
+    let kelvin: u16 = ((kelvin_sum + half) / count).to_u16()
+    let hue: u16 = if all_hsv { ((hue_sum + half) / count).to_u16() } else { 0 }
+    let saturation: u8 = if all_hsv { ((saturation_sum + half) / count).to_u8() } else { 0 }
+    let mode: gaffer.core.state.ColorMode = if all_hsv { .Hsv } else { .Cct }
+
+    .Some(gaffer.core.state.LightState {
+        on: on,
+        brightness: brightness,
+        kelvin: kelvin,
+        color_mode: mode,
+        hue: hue,
+        saturation: saturation
+    }.clamped())
+}

@@ -1,0 +1,1960 @@
+// The daemon's single-owner event loop: socket IPC server, mDNS browser,
+// reconcile timers, and offloaded blocking HTTP via worker tasks.
+namespace gafferd
+
+pub const WORKER_COUNT: u64 = 4u64
+pub const WORKER_POLL_NS: u64 = 200_000_000u64
+pub const SIGNAL_CHECK_NS: u64 = 200_000_000u64
+
+// ---------------------------------------------------------------------------
+// Worker offload protocol
+// ---------------------------------------------------------------------------
+
+pub enum WorkerJob {
+    GetState { id: str, addr: str, port: u16, seq: u64 },
+    PutState { id: str, addr: str, port: u16, state: gaffer.core.state.LightState, caps: gaffer.core.accessory.Capabilities, seq: u64 },
+    GetInfo { id: str, addr: str, port: u16 },
+    GetSettings { id: str, addr: str, port: u16, seq: u64 },
+    PutSettings { id: str, addr: str, port: u16, settings: gaffer.core.settings.LightSettings, caps: gaffer.core.accessory.Capabilities, seq: u64 },
+    GetBattery { id: str, addr: str, port: u16 },
+    Identify { id: str, addr: str, port: u16 }
+}
+
+pub enum WorkerReply {
+    State { id: str, seq: u64, pushed: bool, ok: bool, partial: PartialState, error: str },
+    Info { id: str, ok: bool, info: AccessoryInfo },
+    Settings { id: str, seq: u64, ok: bool, settings: gaffer.core.settings.LightSettings, error: str },
+    Battery { id: str, ok: bool, battery: gaffer.core.settings.BatteryInfo },
+    Identified { id: str }
+}
+
+fn execute_job(move job: WorkerJob) -> WorkerReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move job {
+        .GetState { id, addr, port, seq } => {
+            let res: Result<PartialState, ElgatoError> = try {
+                .Ok(get_state(addr, port)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(p) => WorkerReply.State {
+                    id: id,
+                    seq: seq,
+                    pushed: false,
+                    ok: true,
+                    partial: p,
+                    error: ""
+                },
+                .Err(e) => WorkerReply.State {
+                    id: id,
+                    seq: seq,
+                    pushed: false,
+                    ok: false,
+                    partial: PartialState.empty(),
+                    error: e.message()
+                }
+            }
+        },
+        .PutState { id, addr, port, state, caps, seq } => {
+            let res: Result<PartialState, ElgatoError> = try {
+                .Ok(put_state(addr, port, state, caps)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(p) => WorkerReply.State {
+                    id: id,
+                    seq: seq,
+                    pushed: true,
+                    ok: true,
+                    partial: p,
+                    error: ""
+                },
+                .Err(e) => WorkerReply.State {
+                    id: id,
+                    seq: seq,
+                    pushed: true,
+                    ok: false,
+                    partial: PartialState.empty(),
+                    error: e.message()
+                }
+            }
+        },
+        .GetInfo { id, addr, port } => {
+            let res: Result<AccessoryInfo, ElgatoError> = try {
+                .Ok(get_info(addr, port)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(info) => WorkerReply.Info { id: id, ok: true, info: info },
+                .Err(_) => WorkerReply.Info { id: id, ok: false, info: AccessoryInfo.empty() }
+            }
+        },
+        .GetSettings { id, addr, port, seq } => {
+            let res: Result<gaffer.core.settings.LightSettings, ElgatoError> = try {
+                .Ok(get_settings(addr, port)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(settings) => WorkerReply.Settings {
+                    id: id,
+                    seq: seq,
+                    ok: true,
+                    settings: settings,
+                    error: ""
+                },
+                .Err(e) => WorkerReply.Settings {
+                    id: id,
+                    seq: seq,
+                    ok: false,
+                    settings: gaffer.core.settings.LightSettings.default(),
+                    error: e.message()
+                }
+            }
+        },
+        .PutSettings { id, addr, port, settings, caps, seq } => {
+            let res: Result<gaffer.core.settings.LightSettings, ElgatoError> = try {
+                .Ok(put_settings(addr, port, settings, caps)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(updated) => WorkerReply.Settings {
+                    id: id,
+                    seq: seq,
+                    ok: true,
+                    settings: updated,
+                    error: ""
+                },
+                .Err(e) => WorkerReply.Settings {
+                    id: id,
+                    seq: seq,
+                    ok: false,
+                    settings: gaffer.core.settings.LightSettings.default(),
+                    error: e.message()
+                }
+            }
+        },
+        .GetBattery { id, addr, port } => {
+            let res: Result<gaffer.core.settings.BatteryInfo, ElgatoError> = try {
+                .Ok(get_battery(addr, port)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(battery) => WorkerReply.Battery { id: id, ok: true, battery: battery },
+                .Err(_) => WorkerReply.Battery {
+                    id: id,
+                    ok: false,
+                    battery: gaffer.core.settings.BatteryInfo {
+                        power_source: 0u8,
+                        level_hundredths: 0u16,
+                        status: 0u8,
+                        current_battery_voltage_mv: 0u32,
+                        input_charge_voltage_mv: 0u32,
+                        input_charge_current_ma: 0u32
+                    }
+                }
+            }
+        },
+        .Identify { id, addr, port } => {
+            let _ok: bool = try {
+                identify(addr, port)?
+                true
+            } catch {
+                ElgatoError.InvalidAddress { .. } | ElgatoError.Net { .. } | ElgatoError.Timeout
+                    | ElgatoError.TooLarge | ElgatoError.BadStatus { .. }
+                    | ElgatoError.BadResponse { .. } | ElgatoError.Device { .. }
+                    | ElgatoError.InvalidJson => false
+            }
+            WorkerReply.Identified { id: id }
+        }
+    }
+}
+
+fn worker_loop(
+    move jobs: std.sync.Receiver<WorkerJob>,
+    move out: std.sync.Sink<WorkerReply>,
+    move wake: std.sys.Waker
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let running = true
+    while running {
+        match jobs.recv_timeout(WORKER_POLL_NS) {
+            .Ok(job) => {
+                let reply = execute_job(move job)
+                let _ = out.try_send(move reply)
+                wake.wake()
+            },
+            .Err(err) => match err {
+                std.sync.RecvTimeoutError.Timeout => (),
+                std.sync.RecvTimeoutError.Closed => running = false
+            }
+        }
+    }
+    std.sync.Sink.release<WorkerReply>(move out)
+    std.sys.Waker.release(move wake)
+    std.sync.Receiver.release<WorkerJob>(move jobs)
+}
+
+fn clone_receiver<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>) -> std.sync.Receiver<T> {
+    std.sync.Channel.with_receiver<T, std.sync.Receiver<T>>(
+        ch,
+        |r: std.sync.Receiver<T>| -> std.sync.Receiver<T> {
+            std.sync.Receiver.share<T>(r)
+        }
+    )
+}
+
+fn enqueue_job(jobs: std.sync.Channel<WorkerJob>, move job: WorkerJob) {
+    match jobs.try_send(move job) {
+        .Ok(_) => (),
+        .Err(err) => match err {
+            .Full { item } => {
+                // Unbounded channel: unreachable in practice; drop the job.
+                match item {
+                    _ => ()
+                }
+            },
+            .Closed { item } => {
+                match item {
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state
+// ---------------------------------------------------------------------------
+
+pub struct RuntimeState {
+    pub world: World,
+    pub tracker: Tracker,
+    pub last_asked: Vec<(str, u64)>,
+    pub last_broadcast_revision: u64,
+    pub loaded: Config,
+    pub cfg_path: str,
+    pub cfg_healthy: bool,
+    pub cfg_existed: bool,
+    pub tops_dirty: bool,
+    pub shutdown: bool,
+    pub version: str,
+    pub build_id: str,
+    pub pid: i32,
+    pub next_refresh_ns: u64,
+    pub next_battery_ns: u64,
+    pub rescan_requested: bool
+}
+
+pub fn build_id() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("GAFFER_BUILD_ID") {
+        .Some(v) => v,
+        .None => "blood-${gaffer.core.VERSION}"
+    }
+}
+
+priv fn make_config_snapshot(
+    w: World,
+    loaded: Config,
+    path: str,
+    healthy: bool,
+    existed: bool
+) -> Config {
+    let c = Config.new()
+    c.path = path.clone()
+    c.healthy = healthy
+    c.existed = existed
+    c.links = w.links.clone()
+    c.scenes = w.scenes.clone()
+    c.options = w.options
+    if w.options.tungsten {
+        c.tops = w.tops()
+    }
+    c.devices = w.static_devices.clone()
+
+    // Custom names: world records win; entries for absent lamps survive.
+    for i in 0..loaded.custom_names.len() {
+        let id = loaded.custom_names[i].0.clone()
+        if w.find(id) is .None {
+            c.custom_names.push((id, loaded.custom_names[i].1.clone()))
+        }
+    }
+    for i in 0..w.lights.len() {
+        if w.lights[i].custom_name is .Some(name) {
+            if !name.is_empty() {
+                c.custom_names.push((w.lights[i].id.clone(), name.clone()))
+            }
+        }
+    }
+    // Hidden: same rule.
+    for i in 0..loaded.hidden.len() {
+        let id = loaded.hidden[i].clone()
+        if w.find(id) is .None {
+            c.hidden.push(id)
+        }
+    }
+    for i in 0..w.lights.len() {
+        if w.lights[i].hidden {
+            c.hidden.push(w.lights[i].id.clone())
+        }
+    }
+    c
+}
+
+fn save_config(mut s: RuntimeState) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.cfg_path.is_empty() {
+        return
+    }
+    let c = make_config_snapshot(s.world, s.loaded, s.cfg_path, s.cfg_healthy, s.cfg_existed)
+    let ok = Config.save_if_healthy(c)
+    if ok {
+        s.tops_dirty = false
+    }
+}
+
+fn remember_asked(mut s: RuntimeState, asked: [str], now_ns: u64) -> Vec<str> {
+    let followed: Vec<str> = Vec.new()
+    for i in 0..asked.len() {
+        let id = asked[i].clone()
+        let prev_opt: Option<u64> = .None
+        for j in 0..s.last_asked.len() {
+            if s.last_asked[j].0 == id {
+                prev_opt = .Some(s.last_asked[j].1)
+                s.last_asked[j].1 = now_ns
+                break
+            }
+        }
+        match prev_opt {
+            .Some(prev) => {
+                if now_ns >= prev && now_ns - prev < FOLLOW_NS {
+                    followed.push(id)
+                }
+            },
+            .None => s.last_asked.push((id, now_ns))
+        }
+    }
+    followed
+}
+
+fn flush_dirty(mut s: RuntimeState, now_ns: u64, jobs: std.sync.Channel<WorkerJob>) {
+    let due = s.world.take_due(now_ns, DEBOUNCE_NS)
+    for p in due {
+        let idx_opt = s.world.find(p.id)
+        let .Some(i) = idx_opt else { continue }
+        let addr = s.world.lights[i].endpoint.ip.clone()
+        let port = s.world.lights[i].endpoint.port
+        let caps = s.world.lights[i].caps.clone()
+        enqueue_job(jobs, WorkerJob.PutState {
+            id: p.id.clone(),
+            addr: addr,
+            port: port,
+            state: p.state,
+            caps: caps,
+            seq: p.seq
+        })
+    }
+}
+
+fn plan_moves(
+    mut s: RuntimeState,
+    asked_in: [str],
+    now_ns: u64,
+    cue: bool,
+    jobs: std.sync.Channel<WorkerJob>
+) {
+    if asked_in.len() == 0u64 {
+        return
+    }
+    let followed = remember_asked(mut s, asked_in, now_ns)
+    s.world.set_out(asked_in, followed, now_ns, cue)
+    flush_dirty(mut s, now_ns, jobs)
+}
+
+fn ids_of(changes: [(str, Changed)]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for pair in changes {
+        out.push(pair.0.clone())
+    }
+    out
+}
+
+fn refresh_one(mut s: RuntimeState, id: str, jobs: std.sync.Channel<WorkerJob>) {
+    let idx_opt = s.world.find(id)
+    let .Some(i) = idx_opt else { return }
+    let addr = s.world.lights[i].endpoint.ip.clone()
+    let port = s.world.lights[i].endpoint.port
+    let seq = s.world.lights[i].pushes
+    let need_info = !s.world.lights[i].info_fetched
+    let need_settings = s.world.lights[i].settings.is_none()
+    enqueue_job(jobs, WorkerJob.GetState { id: id.clone(), addr: addr.clone(), port: port, seq: seq })
+    if need_info {
+        enqueue_job(jobs, WorkerJob.GetInfo { id: id.clone(), addr: addr.clone(), port: port })
+    }
+    if need_settings {
+        let sseq = s.world.lights[i].settings_seq
+        enqueue_job(jobs, WorkerJob.GetSettings { id: id.clone(), addr: addr.clone(), port: port, seq: sseq })
+    }
+}
+
+fn refresh_all(mut s: RuntimeState, jobs: std.sync.Channel<WorkerJob>) {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..s.world.lights.len() {
+        ids.push(s.world.lights[i].id.clone())
+    }
+    for id in ids {
+        refresh_one(mut s, id, jobs)
+    }
+}
+
+fn battery_all(mut s: RuntimeState, jobs: std.sync.Channel<WorkerJob>) {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..s.world.lights.len() {
+        if s.world.lights[i].online() && s.world.lights[i].caps.supports_battery {
+            ids.push(s.world.lights[i].id.clone())
+        }
+    }
+    for id in ids {
+        let idx_opt = s.world.find(id)
+        if idx_opt is .Some(i) {
+            enqueue_job(jobs, WorkerJob.GetBattery {
+                id: id.clone(),
+                addr: s.world.lights[i].endpoint.ip.clone(),
+                port: s.world.lights[i].endpoint.port
+            })
+        }
+    }
+}
+
+fn on_found_light(mut s: RuntimeState, found: Discovered, now_ns: u64, jobs: std.sync.Channel<WorkerJob>) {
+    let ip = found.address.text()
+    let known = s.world.find(found.id) is .Some(_)
+    s.world.on_found(
+        found.id,
+        ip,
+        found.port,
+        found.name,
+        found.model
+    )
+    if !known {
+        s.world.apply_lamp_prefs(s.loaded, found.id)
+    }
+    let _ = now_ns
+    refresh_one(mut s, found.id, jobs)
+}
+
+fn on_lapsed(mut s: RuntimeState, fullname: str, now_ns: u64, jobs: std.sync.Channel<WorkerJob>) {
+    let aged = s.tracker.removed(fullname, now_ns)
+    match aged {
+        .Some(id) => refresh_one(mut s, id, jobs),
+        .None => ()
+    }
+}
+
+fn process_mdns_events(
+    mut s: RuntimeState,
+    events: Vec<MdnsEvent>,
+    now_ns: u64,
+    jobs: std.sync.Channel<WorkerJob>
+) {
+    for ev in events {
+        match ev {
+            .Found { found } => {
+                let sighting = s.tracker.resolved(found.fullname, found.id)
+                let _ = sighting
+                on_found_light(mut s, found, now_ns, jobs)
+            },
+            .Lapsed { fullname } => on_lapsed(mut s, fullname, now_ns, jobs)
+        }
+    }
+}
+
+fn handle_reply(mut s: RuntimeState, move reply: WorkerReply, now_ns: u64, jobs: std.sync.Channel<WorkerJob>) {
+    match move reply {
+        .State { id, seq, pushed, ok, partial, error } => {
+            let idx_opt = s.world.find(id)
+            let .Some(idx) = idx_opt else { return }
+            let stale = seq != s.world.lights[idx].pushes
+            let old_kelvin = s.world.lights[idx].desired.kelvin
+            if ok {
+                let recovered = s.world.hear_partial(id, partial, stale, now_ns)
+                if pushed {
+                    s.world.on_push_ok(id)
+                }
+                let new_kelvin = s.world.lights[idx].desired.kelvin
+                if new_kelvin != old_kelvin && s.world.options.tungsten {
+                    s.tops_dirty = true
+                }
+                if recovered {
+                    // Re-initialise the accessory after an offline spell.
+                    let addr = s.world.lights[idx].endpoint.ip.clone()
+                    let port = s.world.lights[idx].endpoint.port
+                    s.world.mark_info_stale(id)
+                    enqueue_job(jobs, WorkerJob.GetInfo { id: id.clone(), addr: addr.clone(), port: port })
+                    if s.world.lights[idx].caps.supports_battery {
+                        enqueue_job(jobs, WorkerJob.GetBattery { id: id.clone(), addr: addr, port: port })
+                    }
+                }
+            } else {
+                if pushed {
+                    s.world.on_push_error(id, error, now_ns)
+                } else {
+                    s.world.on_refresh_error(id, error, now_ns)
+                }
+            }
+        },
+        .Info { id, ok, info } => {
+            if ok {
+                let before_battery_cap = match s.world.find(id) {
+                    .Some(i) => s.world.lights[i].caps.supports_battery,
+                    .None => false
+                }
+                s.world.update_info(id, info, now_ns)
+                let idx_opt = s.world.find(id)
+                if idx_opt is .Some(idx) {
+                    let addr = s.world.lights[idx].endpoint.ip.clone()
+                    let port = s.world.lights[idx].endpoint.port
+                    if s.world.lights[idx].settings.is_none() {
+                        let sseq = s.world.lights[idx].settings_seq
+                        enqueue_job(jobs, WorkerJob.GetSettings { id: id.clone(), addr: addr.clone(), port: port, seq: sseq })
+                    }
+                    let battery_cap = s.world.lights[idx].caps.supports_battery
+                    if battery_cap && !before_battery_cap && s.world.lights[idx].online() {
+                        enqueue_job(jobs, WorkerJob.GetBattery { id: id.clone(), addr: addr, port: port })
+                    }
+                }
+            }
+        },
+        .Settings { id, seq, ok, settings, error } => {
+            if ok {
+                let fresh = match s.world.find(id) {
+                    .Some(idx) => s.world.lights[idx].settings_seq == seq,
+                    .None => false
+                }
+                if fresh {
+                    s.world.update_settings(id, settings)
+                }
+            } else {
+                let _ = error
+            }
+        },
+        .Battery { id, ok, battery } => {
+            if ok {
+                s.world.update_battery(id, battery)
+            }
+        },
+        .Identified { id } => {
+            let _ = id
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+pub struct Args {
+    pub socket_path: str,
+    pub config_path: str,
+    pub mdns_port: u16,
+    pub no_mdns: bool,
+    pub devices: Vec<StaticDevice>,
+    pub help: bool,
+    pub version: bool,
+    pub error: str
+}
+
+fn parse_device_arg(raw: str) -> Result<StaticDevice, str> {
+    let token = raw.trim()
+    if token.is_empty() {
+        return .Err("--device needs an address")
+    }
+    let addr_text = token.clone()
+    let port: u16 = ELGATO_PORT
+    let colon_opt: Option<u64> = try {
+        .Some(std.text.find(token, ":")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match colon_opt {
+        .Some(idx) => {
+            addr_text = token[0u64..idx].clone()
+            let port_text = token[idx + 1u64..].trim()
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(port_text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None
+            }
+            let .Some(p) = parsed else {
+                return .Err("--device port must be 1-65535")
+            }
+            if p == 0u64 || p > 65535u64 {
+                return .Err("--device port must be 1-65535")
+            }
+            port = p.to_u16()
+        },
+        .None => ()
+    }
+    let parsed_ip: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(addr_text.trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(ip) = parsed_ip else {
+        return .Err("--device address must be an IPv4 literal: ${raw}")
+    }
+    .Ok(StaticDevice { address: ip.text(), port: port, name: .None })
+}
+
+fn parse_args(args: Vec<str>, default_socket: str, default_config: str) -> Args needs { std.sys.Env } {
+    let mdns_port: u16 = MDNS_PORT
+    match std.sys.Env.var_non_empty("GAFFER_MDNS_PORT") {
+        .Some(v) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(v.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None
+            }
+            if parsed is .Some(p) && p <= 65535u64 {
+                mdns_port = p.to_u16()
+            }
+        },
+        .None => ()
+    }
+    let no_mdns = match std.sys.Env.var_non_empty("GAFFER_NO_MDNS") {
+        .Some(v) => {
+            let t = v.trim()
+            t == "1" || std.text.eq_ignore_ascii_case(t, "true")
+        },
+        .None => false
+    }
+    let out = Args {
+        socket_path: default_socket.clone(),
+        config_path: default_config.clone(),
+        mdns_port: mdns_port,
+        no_mdns: no_mdns,
+        devices: Vec.new<StaticDevice>(),
+        help: false,
+        version: false,
+        error: ""
+    }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--version" || a == "-V" {
+            out.version = true
+            i += 1u64
+        } else if a == "--no-mdns" {
+            out.no_mdns = true
+            i += 1u64
+        } else if a == "--socket" || a == "--config" || a == "--device" || a == "--mdns-port" {
+            if i + 1u64 >= args.len() {
+                out.error = "${a} needs a value"
+                break
+            }
+            let v = args[i + 1u64]
+            if a == "--socket" {
+                if v.trim().is_empty() {
+                    out.error = "--socket needs a path"
+                } else {
+                    out.socket_path = v.clone()
+                }
+            } else if a == "--config" {
+                out.config_path = v.clone()
+            } else if a == "--device" {
+                match parse_device_arg(v) {
+                    .Ok(d) => out.devices.push(d),
+                    .Err(msg) => out.error = msg
+                }
+            } else if a == "--mdns-port" {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(v.trim())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow {} => .None
+                }
+                let .Some(p) = parsed else {
+                    out.error = "--mdns-port must be 0-65535"
+                    i += 2u64
+                    continue
+                }
+                if p > 65535u64 {
+                    out.error = "--mdns-port must be 0-65535"
+                } else {
+                    out.mdns_port = p.to_u16()
+                }
+            }
+            if !out.error.is_empty() {
+                break
+            }
+            i += 2u64
+        } else {
+            out.error = "unknown argument: ${a}"
+            break
+        }
+    }
+    out
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    let out = "gafferd ${gaffer.core.VERSION}\n\n"
+    out.push("The gaffer daemon. Owns Elgato Key Light discovery and state.\n\n")
+    out.push("usage: gafferd [options]\n")
+    out.push("  --socket PATH      Unix socket to listen on\n")
+    out.push("  --config PATH      config.toml location\n")
+    out.push("  --device IP[:PORT] add a static-endpoint device (repeatable)\n")
+    out.push("  --mdns-port PORT   mDNS UDP port (default 5353)\n")
+    out.push("  --no-mdns          do not browse mDNS\n")
+    out.push("  --version, -V      print version and build id\n")
+    out.push("  --help, -h         show this help\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
+}
+
+// ---------------------------------------------------------------------------
+// Socket setup and signals
+// ---------------------------------------------------------------------------
+
+fn sig_bit(sig: i32) -> u64 {
+    1u64 << (sig - 1).to_u32()
+}
+
+fn block_shutdown_signals() -> bool needs { std.sys.ProcSys } {
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    let old = std.sys.SigSet { words: [0u64; 16] }
+    set.words[0] = sig_bit(std.os.SIGINT) | sig_bit(std.os.SIGTERM)
+    std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old) == 0
+}
+
+fn shutdown_requested() -> bool needs { std.sys.ProcSys } {
+    let pending = std.sys.SigSet { words: [0u64; 16] }
+    if std.sys.ProcSys.sigpending(mut pending) != 0 {
+        return false
+    }
+    let mask = sig_bit(std.os.SIGINT) | sig_bit(std.os.SIGTERM)
+    (pending.words[0] & mask) != 0
+}
+
+fn close_raw_net(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn bind_server_socket(sock_path: str) -> Result<i32, str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix
+} {
+    try {
+        gaffer.ipc.ensure_socket_parent(sock_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("cannot create socket directory: ${kind.message()}")
+        }
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(sock_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if exists {
+        let probe: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Unix.connect(sock_path)?)
+        } catch {
+            e => .Err(e)
+        }
+        match probe {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("gafferd: already running at ${sock_path}")
+            },
+            .Err(err) => {
+                let stale = match err.kind {
+                    std.sys.IoKind.NotFound => true,
+                    std.sys.IoKind.Other { code } => code == std.os.ECONNREFUSED,
+                    _ => false
+                }
+                if !stale {
+                    return .Err("cannot use existing socket path ${sock_path}: ${err.kind.message()}")
+                }
+                try {
+                    std.sys.Fs.remove(sock_path)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        return .Err("cannot remove stale socket ${sock_path}: ${kind.message()}")
+                    }
+                }
+            }
+        }
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.listen_with_mode(sock_path, 64, 0o600u32)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("cannot listen on ${sock_path}: ${kind.message()}")
+        }
+    }
+    let .Some(fd) = fd_opt else {
+        return .Err("cannot listen on ${sock_path}")
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("cannot make listener non-blocking")
+    }
+    .Ok(std.os.into_raw(move fd))
+}
+
+// ---------------------------------------------------------------------------
+// IPC server
+// ---------------------------------------------------------------------------
+
+struct ClientConn {
+    raw: i32,
+    rx: gaffer.ipc.LineBuffer,
+    tx: std.bytes.Bytes,
+    sent: u64,
+    writing: bool,
+    subscribed: bool,
+    close_after_flush: bool
+}
+
+struct HandlerResult {
+    envelope: gaffer.ipc.ResponseEnvelope,
+    subscribe: bool,
+    shutdown: bool
+}
+
+fn ok_result(id: u64, move payload: gaffer.ipc.ResponsePayload) -> HandlerResult {
+    HandlerResult {
+        envelope: gaffer.ipc.ResponseEnvelope.ok(id, move payload),
+        subscribe: false,
+        shutdown: false
+    }
+}
+
+fn err_result(id: u64, move message: str) -> HandlerResult {
+    HandlerResult {
+        envelope: gaffer.ipc.ResponseEnvelope.err(id, move message),
+        subscribe: false,
+        shutdown: false
+    }
+}
+
+fn snapshot(s: RuntimeState, include_hidden: bool) -> gaffer.ipc.DeskSnapshot {
+    s.world.to_desk_snapshot(s.version, s.build_id, s.pid, include_hidden)
+}
+
+fn version_payload(s: RuntimeState) -> gaffer.ipc.ResponsePayload {
+    gaffer.ipc.ResponsePayload.Version {
+        version: s.version.clone(),
+        build_id: s.build_id.clone(),
+        protocol_version: gaffer.ipc.PROTOCOL_VERSION,
+        pid: s.pid,
+        platform: gaffer.ipc.platform_name()
+    }
+}
+
+fn first_selected(s: RuntimeState, selector: str) -> Option<str> {
+    let ids = s.world.selected_ids(selector)
+    if ids.len() > 0u64 {
+        .Some(ids[0u64].clone())
+    } else {
+        .None
+    }
+}
+
+fn handle_request(
+    mut s: RuntimeState,
+    id: u64,
+    move req: gaffer.ipc.Request,
+    now_ns: u64,
+    jobs: std.sync.Channel<WorkerJob>
+) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio } {
+    match move req {
+        .Ping => ok_result(id, gaffer.ipc.ResponsePayload.Pong),
+        .GetVersion => ok_result(id, version_payload(s)),
+        .GetDesk { include_hidden } => {
+            let desk = snapshot(s, include_hidden)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+        },
+        .GetLight { selector } => {
+            match first_selected(s, selector) {
+                .Some(lid) => {
+                    let idx_opt = s.world.find(lid)
+                    let .Some(idx) = idx_opt else {
+                        return err_result(id, "no light matches ${selector}")
+                    }
+                    let light = s.world.light_view(idx)
+                    ok_result(id, gaffer.ipc.ResponsePayload.Light { light: light })
+                },
+                .None => err_result(id, "no light matches ${selector}")
+            }
+        },
+        .SetState { selector, tokens } => {
+            let patch_opt: Option<gaffer.core.state.StatePatch> = try {
+                .Some(gaffer.core.units.parse_patch(tokens)?)
+            } catch {
+                e => {
+                    return err_result(id, gaffer.core.units.ParseError.message(e))
+                }
+            }
+            let .Some(patch) = patch_opt else {
+                return err_result(id, "could not parse value tokens")
+            }
+            let sel = gaffer.core.selector.Selector.parse(selector)
+            let target = Target.Select { selector: sel }
+            let changes = s.world.apply(target, patch, now_ns)
+            let asked = ids_of(changes)
+            plan_moves(mut s, asked.clone(), now_ns, false, jobs)
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Matched { ids: asked, desk: desk })
+        },
+        .ApplyPatch { selector, patch } => {
+            let sel = gaffer.core.selector.Selector.parse(selector)
+            let changes = s.world.apply(Target.Select { selector: sel }, patch, now_ns)
+            let asked = ids_of(changes)
+            plan_moves(mut s, asked.clone(), now_ns, false, jobs)
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Matched { ids: asked, desk: desk })
+        },
+        .SetBrightnessAlone { id: lid, brightness } => {
+            if s.world.find(lid) is .None {
+                return err_result(id, "no light with id ${lid}")
+            }
+            let changes = s.world.set_alone(lid, brightness, now_ns)
+            let asked = ids_of(changes)
+            plan_moves(mut s, asked.clone(), now_ns, false, jobs)
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Matched { ids: asked, desk: desk })
+        },
+        .Identify { selector } => {
+            let ids = s.world.selected_ids(selector)
+            let blink = s.world.nod(ids.clone(), now_ns)
+            flush_dirty(mut s, now_ns, jobs)
+            for bid in blink {
+                match s.world.find(bid) {
+                    .Some(i) => enqueue_job(jobs, WorkerJob.Identify {
+                        id: bid.clone(),
+                        addr: s.world.lights[i].endpoint.ip.clone(),
+                        port: s.world.lights[i].endpoint.port
+                    }),
+                    .None => ()
+                }
+            }
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Matched { ids: ids, desk: desk })
+        },
+        .Rescan => {
+            s.rescan_requested = true
+            refresh_all(mut s, jobs)
+            ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+        },
+        .Refresh { selector } => {
+            let ids = s.world.selected_ids(selector)
+            for lid in ids {
+                refresh_one(mut s, lid, jobs)
+            }
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+        },
+        .Link { selectors, mirror } => {
+            let members: Vec<str> = Vec.new()
+            for sel in selectors {
+                let matches = s.world.selected_ids(sel)
+                for m in matches {
+                    if !members.contains(m) {
+                        members.push(m.clone())
+                    }
+                }
+            }
+            if members.len() < 2u64 {
+                return err_result(id, "link needs at least two matching lights")
+            }
+            let ganged = s.world.link(members)
+            if ganged.len() < 2u64 {
+                return err_result(id, "link needs at least two present lights")
+            }
+            if mirror {
+                let changes = s.world.set_link_mode(ganged[0u64].clone(), .Mirror, now_ns)
+                let asked = ids_of(changes)
+                plan_moves(mut s, asked, now_ns, false, jobs)
+            }
+            save_config(mut s)
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+        },
+        .Unlink { selector } => {
+            let ids = s.world.selected_ids(selector)
+            let touched = false
+            for lid in ids {
+                let affected = s.world.unlink(lid)
+                if affected.len() > 0u64 {
+                    touched = true
+                }
+            }
+            if touched {
+                save_config(mut s)
+            }
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+        },
+        .SetLinkMode { selector, mode } => {
+            let .Some(parsed) = gaffer.core.link.LinkMode.parse(mode) else {
+                return err_result(id, "unknown link mode: ${mode} (expected mirror or offset)")
+            }
+            let ids = s.world.selected_ids(selector)
+            let all_changes: Vec<(str, Changed)> = Vec.new()
+            for lid in ids {
+                let changes = s.world.set_link_mode(lid, parsed, now_ns)
+                for pair in changes {
+                    all_changes.push(pair.clone())
+                }
+            }
+            let asked = ids_of(all_changes)
+            plan_moves(mut s, asked, now_ns, false, jobs)
+            save_config(mut s)
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+        },
+        .SetLinkLevel { selector, level } => {
+            let ids = s.world.selected_ids(selector)
+            let all_changes: Vec<(str, Changed)> = Vec.new()
+            for lid in ids {
+                let changes = s.world.set_link_level(lid, level, now_ns)
+                for pair in changes {
+                    all_changes.push(pair.clone())
+                }
+            }
+            let asked = ids_of(all_changes)
+            plan_moves(mut s, asked, now_ns, false, jobs)
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+        },
+        .GetLinkLevel { selector } => {
+            match first_selected(s, selector) {
+                .Some(lid) => {
+                    match s.world.link_level(lid) {
+                        .Some(level) => ok_result(id, gaffer.ipc.ResponsePayload.LinkLevel { level: level }),
+                        .None => err_result(id, "light is not in a gang")
+                    }
+                },
+                .None => err_result(id, "no light matches ${selector}")
+            }
+        },
+        .SaveScene { name } => {
+            let valid = match gaffer.core.text.validate_scene_name(name) {
+                .Ok(v) => v,
+                .Err(msg) => return err_result(id, msg)
+            }
+            s.world.save_scene(valid)
+            save_config(mut s)
+            ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+        },
+        .ApplyScene { name } => {
+            match s.world.apply_saved_scene(name, now_ns) {
+                .Some(changes) => {
+                    let asked = ids_of(changes)
+                    plan_moves(mut s, asked, now_ns, true, jobs)
+                    let desk = snapshot(s, true)
+                    ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+                },
+                .None => err_result(id, "no scene named ${name}")
+            }
+        },
+        .DeleteScene { name } => {
+            if s.world.forget_scene(name) {
+                save_config(mut s)
+                ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+            } else {
+                err_result(id, "no scene named ${name}")
+            }
+        },
+        .Back => {
+            match s.world.back(now_ns) {
+                .Some(changes) => {
+                    let asked = ids_of(changes)
+                    plan_moves(mut s, asked, now_ns, true, jobs)
+                    let desk = snapshot(s, true)
+                    ok_result(id, gaffer.ipc.ResponsePayload.BackResult { moved: true, desk: desk })
+                },
+                .None => {
+                    let desk = snapshot(s, true)
+                    ok_result(id, gaffer.ipc.ResponsePayload.BackResult { moved: false, desk: desk })
+                }
+            }
+        },
+        .SetOption { name, on } => {
+            match s.world.set_option(name, on) {
+                .None => err_result(id, "unknown option: ${name}"),
+                .Some(changed) => {
+                    if changed && name == "tungsten" {
+                        s.world.owe_all(now_ns)
+                    }
+                    save_config(mut s)
+                    ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+                }
+            }
+        },
+        .GetSettings { selector } => {
+            match first_selected(s, selector) {
+                .Some(lid) => {
+                    let idx_opt = s.world.find(lid)
+                    let .Some(idx) = idx_opt else {
+                        return err_result(id, "no light matches ${selector}")
+                    }
+                    let settings = match s.world.lights[idx].settings {
+                        .Some(v) => v.clone(),
+                        .None => gaffer.core.settings.LightSettings.default()
+                    }
+                    let addr = s.world.lights[idx].endpoint.ip.clone()
+                    let port = s.world.lights[idx].endpoint.port
+                    let sseq = s.world.lights[idx].settings_seq
+                    enqueue_job(jobs, WorkerJob.GetSettings { id: lid.clone(), addr: addr, port: port, seq: sseq })
+                    ok_result(id, gaffer.ipc.ResponsePayload.Settings { id: lid, settings: settings })
+                },
+                .None => err_result(id, "no light matches ${selector}")
+            }
+        },
+        .UpdateSettings { selector, patch } => {
+            match first_selected(s, selector) {
+                .Some(lid) => {
+                    let idx_opt = s.world.find(lid)
+                    let .Some(idx) = idx_opt else {
+                        return err_result(id, "no light matches ${selector}")
+                    }
+                    let current = match s.world.lights[idx].settings {
+                        .Some(v) => v.clone(),
+                        .None => gaffer.core.settings.LightSettings.default()
+                    }
+                    let next = gaffer.core.settings.apply_settings_patch(current, patch)
+                    s.world.lights[idx].settings_seq = s.world.lights[idx].settings_seq + 1u64
+                    let sseq = s.world.lights[idx].settings_seq
+                    s.world.update_settings(lid, next)
+                    let addr = s.world.lights[idx].endpoint.ip.clone()
+                    let port = s.world.lights[idx].endpoint.port
+                    let caps = s.world.lights[idx].caps.clone()
+                    enqueue_job(jobs, WorkerJob.PutSettings {
+                        id: lid.clone(),
+                        addr: addr,
+                        port: port,
+                        settings: next.clone(),
+                        caps: caps,
+                        seq: sseq
+                    })
+                    ok_result(id, gaffer.ipc.ResponsePayload.Settings {
+                        id: lid,
+                        settings: next.clone()
+                    })
+                },
+                .None => err_result(id, "no light matches ${selector}")
+            }
+        },
+        .AddDevice { address, port, name } => {
+            match s.world.add_static_device(address, port, name, now_ns) {
+                .Ok(lid) => {
+                    save_config(mut s)
+                    refresh_one(mut s, lid, jobs)
+                    let desk = snapshot(s, true)
+                    ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
+                },
+                .Err(msg) => err_result(id, msg)
+            }
+        },
+        .RemoveDevice { selector } => {
+            let ids = s.world.selected_ids(selector)
+            if ids.len() == 0u64 {
+                return err_result(id, "no light matches ${selector}")
+            }
+            for lid in ids {
+                let _ = s.world.remove_device(lid)
+            }
+            save_config(mut s)
+            ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+        },
+        .RenameDevice { selector, name } => {
+            let ids = s.world.selected_ids(selector)
+            if ids.len() == 0u64 {
+                return err_result(id, "no light matches ${selector}")
+            }
+            for lid in ids {
+                let _ = s.world.rename_device(lid, name)
+            }
+            save_config(mut s)
+            ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+        },
+        .SetHidden { selector, hidden } => {
+            let ids = s.world.selected_ids(selector)
+            if ids.len() == 0u64 {
+                return err_result(id, "no light matches ${selector}")
+            }
+            for lid in ids {
+                let _ = s.world.set_hidden(lid, hidden)
+            }
+            save_config(mut s)
+            ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+        },
+        .Subscribe => {
+            let desk = snapshot(s, true)
+            let res = ok_result(id, gaffer.ipc.ResponsePayload.Subscribed { desk: desk })
+            res.subscribe = true
+            res
+        },
+        .Shutdown => {
+            let res = ok_result(id, gaffer.ipc.ResponsePayload.Unit)
+            res.shutdown = true
+            res
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Poll helpers
+// ---------------------------------------------------------------------------
+
+fn io_blocked_err(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false
+    }
+}
+
+priv fn watch_fd(mut poll: std.sys.Poller, raw: i32, readable: bool, writable: bool) -> bool needs { std.sys.Poll } {
+    let interest = std.sys.Interest.empty()
+    if readable {
+        interest = interest.with(.Readable)
+    }
+    if writable {
+        interest = interest.with(.Writable)
+    }
+    if interest.is_empty() {
+        interest = std.sys.Interest.of(.Readable)
+    }
+    let token = std.sys.Token { raw: raw.to_u64() + 1u64 }
+    try {
+        std.sys.Poll.modify(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, raw, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+fn close_client_at(mut poll: std.sys.Poller, mut conns: Vec<ClientConn>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= conns.len() {
+        return
+    }
+    let raw = conns[idx].raw
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    close_raw_net(raw)
+    let _ = conns.try_remove(idx)
+}
+
+fn accept_clients(mut poll: std.sys.Poller, mut conns: Vec<ClientConn>, listener_raw: i32) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let l = std.os.from_raw(listener_raw)
+        let next_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client_fd) = next_opt else { break }
+        let raw = std.os.into_raw(move client_fd)
+        if watch_fd(mut poll, raw, true, false) {
+            conns.push(ClientConn {
+                raw: raw,
+                rx: gaffer.ipc.LineBuffer.new(),
+                tx: std.bytes.Bytes.with_capacity(256u64),
+                sent: 0u64,
+                writing: false,
+                subscribed: false,
+                close_after_flush: false
+            })
+        } else {
+            close_raw_net(raw)
+        }
+    }
+}
+
+fn append_encoded<T: std.Json>(mut conn: ClientConn, value: T) {
+    let encoded = gaffer.ipc.encode_line(value)
+    conn.tx.push_bytes(encoded.view_of())
+}
+
+fn find_conn(conns: Vec<ClientConn>, raw: i32) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].raw == raw {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn flush_one(mut poll: std.sys.Poller, mut conns: Vec<ClientConn>, idx: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if idx >= conns.len() {
+        return false
+    }
+    if conns[idx].tx.len() == 0u64 {
+        conns[idx].sent = 0u64
+        if conns[idx].writing {
+            conns[idx].writing = false
+            let _ = watch_fd(mut poll, conns[idx].raw, true, false)
+        }
+        return conns[idx].close_after_flush
+    }
+    loop {
+        if conns[idx].sent >= conns[idx].tx.len() {
+            break
+        }
+        let raw = conns[idx].raw
+        let fd = std.os.from_raw(raw)
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, conns[idx].tx, conns[idx].sent)?)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move fd)
+        match step {
+            .Ok(0u64) => {
+                conns[idx].writing = true
+                let _ = watch_fd(mut poll, conns[idx].raw, true, true)
+                return false
+            },
+            .Ok(n) => conns[idx].sent += n,
+            .Err(err) => {
+                if io_blocked_err(err) {
+                    conns[idx].writing = true
+                    let _ = watch_fd(mut poll, conns[idx].raw, true, true)
+                    return false
+                }
+                return true
+            }
+        }
+    }
+    if conns[idx].sent < conns[idx].tx.len() {
+        conns[idx].writing = true
+        let _ = watch_fd(mut poll, conns[idx].raw, true, true)
+        return false
+    }
+    conns[idx].tx.clear()
+    conns[idx].sent = 0u64
+    if conns[idx].writing {
+        conns[idx].writing = false
+        let _ = watch_fd(mut poll, conns[idx].raw, true, false)
+    }
+    conns[idx].close_after_flush
+}
+
+fn flush_all(mut poll: std.sys.Poller, mut conns: Vec<ClientConn>) needs { std.sys.Net, std.sys.Poll } {
+    let idx = 0u64
+    while idx < conns.len() {
+        let close_now = flush_one(mut poll, mut conns, idx)
+        if close_now {
+            close_client_at(mut poll, mut conns, idx)
+        } else {
+            idx += 1u64
+        }
+    }
+}
+
+fn broadcast_snapshot(mut s: RuntimeState, mut conns: Vec<ClientConn>) {
+    if s.world.revision == s.last_broadcast_revision {
+        return
+    }
+    s.last_broadcast_revision = s.world.revision
+    let desk = snapshot(s, true)
+    let event = gaffer.ipc.Event.Snapshot { desk: desk }
+    let line = gaffer.ipc.encode_line(event)
+    for i in 0..conns.len() {
+        if conns[i].subscribed && !conns[i].close_after_flush {
+            conns[i].tx.push_bytes(line.view_of())
+        }
+    }
+}
+
+fn broadcast_shutdown(mut conns: Vec<ClientConn>) {
+    let line = gaffer.ipc.encode_line(gaffer.ipc.Event.Shutdown)
+    for i in 0..conns.len() {
+        if conns[i].subscribed {
+            conns[i].tx.push_bytes(line.view_of())
+        }
+        conns[i].close_after_flush = true
+    }
+}
+
+fn push_bytes_to_linebuffer(mut lb: gaffer.ipc.LineBuffer, data: [u8]) -> bool {
+    try {
+        lb.push_bytes(data)?
+        true
+    } catch {
+        gaffer.ipc.IpcError.Protocol { .. } | gaffer.ipc.IpcError.Io { .. }
+            | gaffer.ipc.IpcError.NotRunning { .. } | gaffer.ipc.IpcError.ConnectFailed { .. }
+            | gaffer.ipc.IpcError.Remote { .. } | gaffer.ipc.IpcError.Closed => false
+    }
+}
+
+fn pop_line_safe(mut lb: gaffer.ipc.LineBuffer) -> Result<Option<str>, bool> {
+    try {
+        .Ok(lb.pop_line()?)
+    } catch {
+        e => .Err(false)
+    }
+}
+
+priv fn service_conn(
+    mut s: RuntimeState,
+    mut poll: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    idx: u64,
+    readable: bool,
+    dead: bool,
+    now_ns: u64,
+    jobs: std.sync.Channel<WorkerJob>
+) -> bool needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Stdio
+} {
+    if idx >= conns.len() {
+        return false
+    }
+    if dead {
+        close_client_at(mut poll, mut conns, idx)
+        return false
+    }
+    let shutdown_after = false
+    if readable && !conns[idx].close_after_flush {
+        let scratch = std.bytes.Bytes.with_capacity(4096u64)
+        let read_closed = false
+        let keep = true
+        while keep && !read_closed {
+            scratch.clear()
+            let fd = std.os.from_raw(conns[idx].raw)
+            let got: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut scratch, 4096u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            let _ = std.os.into_raw(move fd)
+            match got {
+                .Ok(0u64) => {
+                    read_closed = true
+                },
+                .Ok(_n) => {
+                    if !push_bytes_to_linebuffer(mut conns[idx].rx, scratch.view_of()) {
+                        read_closed = true
+                    } else {
+                        let lines = true
+                        while lines {
+                            let line_res = pop_line_safe(mut conns[idx].rx)
+                            match line_res {
+                                .Err(_) => {
+                                    read_closed = true
+                                    break
+                                },
+                                .Ok(.None) => break,
+                                .Ok(.Some(line)) => {
+                                    let decoded: Option<gaffer.ipc.RequestEnvelope> = try {
+                                        .Some(std.json.decode<gaffer.ipc.RequestEnvelope>(line)?)
+                                    } catch {
+                                        std.json.Bad { .. } => .None
+                                    }
+                                    let .Some(env) = decoded else {
+                                        append_encoded(
+                                            mut conns[idx],
+                                            gaffer.ipc.ResponseEnvelope.err(0u64, "invalid request frame")
+                                        )
+                                        continue
+                                    }
+                                    let res = handle_request(
+                                        mut s,
+                                        env.id,
+                                        env.req,
+                                        now_ns,
+                                        jobs
+                                    )
+                                    append_encoded(mut conns[idx], res.envelope)
+                                    if res.subscribe {
+                                        conns[idx].subscribed = true
+                                    }
+                                    if res.shutdown {
+                                        shutdown_after = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .Err(err) => {
+                    if !io_blocked_err(err) {
+                        read_closed = true
+                    }
+                    break
+                }
+            }
+        }
+        if read_closed {
+            close_client_at(mut poll, mut conns, idx)
+            return shutdown_after
+        }
+    }
+    shutdown_after
+}
+
+fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .None => b,
+        .Some(av) => match b {
+            .None => .Some(av),
+            .Some(bv) => .Some(if bv < av { bv } else { av })
+        }
+    }
+}
+
+fn next_wait_ns(s: RuntimeState, mdns_rt: MdnsRuntime, now_ns: u64) -> Option<u64> {
+    let soonest: Option<u64> = .Some(now_ns + SIGNAL_CHECK_NS)
+    let due = s.world.next_due(DEBOUNCE_NS)
+    let earliest = min_opt(soonest, due)
+    earliest = min_opt(earliest, .Some(s.next_refresh_ns))
+    earliest = min_opt(earliest, .Some(s.next_battery_ns))
+    earliest = min_opt(earliest, s.tracker.next_requery_ns)
+    if mdns_rt.is_enabled() {
+        earliest = min_opt(earliest, mdns_rt.next_expiry_ns())
+    }
+    match earliest {
+        .Some(at) => {
+            if at <= now_ns {
+                .Some(0u64)
+            } else {
+                .Some(at - now_ns)
+            }
+        },
+        .None => .Some(SIGNAL_CHECK_NS)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event loop
+// ---------------------------------------------------------------------------
+
+fn run_loop(
+    mut s: RuntimeState,
+    mut poll: std.sys.Poller,
+    listener_raw: i32,
+    mut mdns_rt: MdnsRuntime,
+    jobs: std.sync.Channel<WorkerJob>,
+    results: std.sync.Channel<WorkerReply>
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.ProcSys
+} {
+    let conns: Vec<ClientConn> = Vec.new<ClientConn>()
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    if !watch_fd(mut poll, listener_raw, true, false) {
+        return 1u8
+    }
+    if mdns_rt.is_enabled() {
+        if !watch_fd(mut poll, mdns_rt.raw, true, false) {
+            mdns_rt.close()
+        }
+    }
+    let running = true
+    while running {
+        if shutdown_requested() {
+            s.shutdown = true
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+
+        // mDNS expiry
+        if mdns_rt.is_enabled() {
+            match mdns_rt.next_expiry_ns() {
+                .Some(at) => {
+                    if now_ns >= at {
+                        let events = mdns_rt.expire(now_ns)
+                        process_mdns_events(mut s, events, now_ns, jobs)
+                    }
+                },
+                .None => ()
+            }
+        }
+        // Pending writes due
+        flush_dirty(mut s, now_ns, jobs)
+
+        if now_ns >= s.next_refresh_ns {
+            s.next_refresh_ns = now_ns + REFRESH_NS
+            refresh_all(mut s, jobs)
+            if s.tops_dirty && s.world.options.tungsten {
+                save_config(mut s)
+            }
+        }
+        if now_ns >= s.next_battery_ns {
+            s.next_battery_ns = now_ns + BATTERY_NS
+            battery_all(mut s, jobs)
+        }
+        if s.tracker.requery_due(now_ns) {
+            mdns_rt.send_query()
+            s.tracker.requeried(now_ns)
+        }
+        if s.rescan_requested {
+            s.rescan_requested = false
+            mdns_rt.send_query()
+            s.tracker.requeried(now_ns)
+        }
+
+        let timeout_ns = next_wait_ns(s, mdns_rt, now_ns)
+        let got: Option<u64> = try {
+            .Some(std.sys.Poll.wait(mut poll, mut ready, timeout_ns)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n) = got else {
+            return 1u8
+        }
+        let wake_now = std.sys.Clock.now()
+        let shutdown_seen = s.shutdown
+        for ei in 0..n {
+            let ev = ready[ei]
+            let token_raw = ev.token.raw
+            if token_raw == std.sys.WAKE_TOKEN.raw {
+                let keep = true
+                while keep {
+                    match results.try_recv() {
+                        .Ok(reply) => handle_reply(mut s, move reply, wake_now, jobs),
+                        .Err(_) => keep = false
+                    }
+                }
+                continue
+            }
+            if token_raw == 0u64 {
+                continue
+            }
+            let raw = (token_raw - 1u64).to_i32()
+            if raw == listener_raw {
+                accept_clients(mut poll, mut conns, listener_raw)
+            } else if mdns_rt.is_enabled() && raw == mdns_rt.raw {
+                let events = mdns_rt.poll(wake_now)
+                process_mdns_events(mut s, events, wake_now, jobs)
+            } else {
+                match find_conn(conns, raw) {
+                    .Some(idx) => {
+                        let req_shutdown = service_conn(
+                            mut s,
+                            mut poll,
+                            mut conns,
+                            idx,
+                            ev.readable,
+                            ev.hangup || ev.error,
+                            wake_now,
+                            jobs
+                        )
+                        if req_shutdown {
+                            s.shutdown = true
+                            broadcast_shutdown(mut conns)
+                        }
+                    },
+                    .None => ()
+                }
+            }
+        }
+        let _ = shutdown_seen
+        if !s.shutdown {
+            broadcast_snapshot(mut s, mut conns)
+        }
+        if s.shutdown {
+            // Ensure subscriber shutdown events are queued before the final flush.
+            if !conns.is_empty() {
+                let any_close = false
+                for i in 0..conns.len() {
+                    if conns[i].close_after_flush {
+                        any_close = true
+                    }
+                }
+                if !any_close {
+                    broadcast_shutdown(mut conns)
+                }
+            }
+        }
+        flush_all(mut poll, mut conns)
+        if s.shutdown {
+            save_config(mut s)
+            running = false
+        }
+    }
+    // Close remaining clients.
+    let idx = 0u64
+    while conns.len() > 0u64 {
+        close_client_at(mut poll, mut conns, 0u64)
+    }
+    let _ = idx
+    0u8
+}
+
+/// Test harness used by the live Unix IPC round-trip test: runs only the
+/// event loop (no mDNS, no workers) on a listener the caller already bound.
+priv fn run_test_ipc_loop(listener_raw: i32, cfg_path: str) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.ProcSys
+} {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poll) = poll_opt else { return 1u8 }
+    let now_ns = std.sys.Clock.now()
+    let state = RuntimeState {
+        world: World.new(),
+        tracker: Tracker.new(),
+        last_asked: Vec.new<(str, u64)>(),
+        last_broadcast_revision: 0u64,
+        loaded: Config.new(),
+        cfg_path: cfg_path.clone(),
+        cfg_healthy: true,
+        cfg_existed: false,
+        tops_dirty: false,
+        shutdown: false,
+        version: gaffer.core.VERSION.clone(),
+        build_id: "test",
+        pid: 1i32,
+        next_refresh_ns: now_ns + REFRESH_NS,
+        next_battery_ns: now_ns + BATTERY_NS,
+        rescan_requested: false
+    }
+    let jobs: std.sync.Channel<WorkerJob> = std.sync.Channel.new<WorkerJob>(0u64)
+    let results: std.sync.Channel<WorkerReply> = std.sync.Channel.new<WorkerReply>(0u64)
+    let mdns_rt = MdnsRuntime.disabled(5353u16)
+    let code = run_loop(mut state, mut poll, listener_raw, mut mdns_rt, jobs, results)
+    std.sync.Channel.release<WorkerReply>(move results)
+    std.sync.Channel.release<WorkerJob>(move jobs)
+    let poll_mut = poll
+    std.sys.Poll.close(mut poll_mut) ?? ()
+    code
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+pub fn run_main() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.ProcSys,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    std.sys.Process,
+    std.os.Libc
+} {
+    run_daemon(std.os.args())
+}
+
+pub fn run_daemon(args_vec: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.ProcSys,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    std.sys.Process,
+    std.os.Libc
+} {
+    let default_socket = gaffer.ipc.default_socket_path()
+    let default_config = match gaffer.ipc.default_config_path() {
+        .Some(p) => p,
+        .None => ""
+    }
+    let parsed = parse_args(args_vec, default_socket, default_config)
+    if !parsed.error.is_empty() {
+        std.sys.Stdio.eprintln("gafferd: ${parsed.error}")
+        return 2u8
+    }
+    let bid = build_id()
+    if parsed.version {
+        let line = "gafferd ${gaffer.core.VERSION} (${bid})\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ()
+        return 0u8
+    }
+    if parsed.help {
+        print_help()
+        return 0u8
+    }
+    let _signals = block_shutdown_signals()
+
+    // Load config; a malformed file is left untouched (healthy=false).
+    let cfg_path = parsed.config_path.clone()
+    let loaded: Config = if cfg_path.is_empty() {
+        Config.new()
+    } else {
+        Config.load(cfg_path)
+    }
+    let cfg_healthy = loaded.healthy
+    let cfg_existed = loaded.existed
+
+    let world = World.new()
+    match std.sys.Env.var_non_empty("GAFFER_REDUCED_MOTION") {
+        .Some(v) => {
+            let token = v.trim()
+            if token == "1" || std.text.eq_ignore_ascii_case(token, "true") {
+                let _ = world.set_still(true)
+            }
+        },
+        .None => ()
+    }
+    world.apply_config(loaded)
+    for i in 0..parsed.devices.len() {
+        let d = parsed.devices[i].clone()
+        let _ = world.add_static_device(d.address, d.port, d.name, 0u64)
+    }
+
+    let sock_path = parsed.socket_path.clone()
+    let listener_opt = bind_server_socket(sock_path)
+    let listener_raw: i32 = match listener_opt {
+        .Ok(raw) => raw,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1u8
+        }
+    }
+
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poll) = poll_opt else {
+        close_raw_net(listener_raw)
+        let _ = try {
+            std.sys.Fs.remove(sock_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return 1u8
+    }
+    let waker_opt: Option<std.sys.Waker> = try {
+        .Some(poll.waker(std.sys.WAKE_TOKEN)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(base_waker) = waker_opt else {
+        let p = poll
+        std.sys.Poll.close(mut p) ?? ()
+        close_raw_net(listener_raw)
+        return 1u8
+    }
+
+    let mdns_rt = MdnsRuntime.open(parsed.mdns_port, parsed.no_mdns)
+    if mdns_rt.is_enabled() {
+        mdns_rt.send_query()
+    }
+    let tracker = Tracker.new()
+    let now_start = std.sys.Clock.now()
+    let pid = std.sys.Process.pid().to_i32()
+    let state = RuntimeState {
+        world: world,
+        tracker: tracker,
+        last_asked: Vec.new<(str, u64)>(),
+        last_broadcast_revision: 0u64,
+        loaded: loaded,
+        cfg_path: cfg_path,
+        cfg_healthy: cfg_healthy,
+        cfg_existed: cfg_existed,
+        tops_dirty: false,
+        shutdown: false,
+        version: gaffer.core.VERSION.clone(),
+        build_id: bid.clone(),
+        pid: pid,
+        next_refresh_ns: now_start,
+        next_battery_ns: now_start,
+        rescan_requested: false
+    }
+    let dbus_link = DbusLink.start()
+
+    let jobs: std.sync.Channel<WorkerJob> = std.sync.Channel.new<WorkerJob>(0u64)
+    let results: std.sync.Channel<WorkerReply> = std.sync.Channel.new<WorkerReply>(0u64)
+    let result_anchor: std.sync.Sink<WorkerReply> = results.sink()
+    let base_rx: std.sync.Receiver<WorkerJob> = clone_receiver<WorkerJob>(jobs)
+    let exit_code: u8 = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _w in 0..WORKER_COUNT {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let rx = std.sync.Receiver.share<WorkerJob>(base_rx)
+                let sink = std.sync.Sink.share<WorkerReply>(result_anchor)
+                let wake = std.sys.Waker.share(base_waker)
+                worker_loop(rx, sink, wake)
+            }
+            tasks.push_linear(move t)
+        }
+        let code = run_loop(
+            mut state,
+            mut poll,
+            listener_raw,
+            mut mdns_rt,
+            jobs,
+            results
+        )
+        // Stop workers and drain them.
+        std.sync.Channel.close(jobs)
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+        code
+    }
+    std.sys.Waker.release(move base_waker)
+    std.sync.Receiver.release<WorkerJob>(move base_rx)
+    std.sync.Sink.release<WorkerReply>(move result_anchor)
+    std.sync.Channel.release<WorkerReply>(move results)
+    std.sync.Channel.release<WorkerJob>(move jobs)
+
+    mdns_rt.close()
+    dbus_link.close()
+    save_config(mut state)
+    let poll_mut = poll
+    std.sys.Poll.close(mut poll_mut) ?? ()
+    close_raw_net(listener_raw)
+    let _ = try {
+        std.sys.Fs.remove(sock_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    exit_code
+}
+

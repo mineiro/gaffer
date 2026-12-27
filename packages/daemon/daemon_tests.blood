@@ -1,0 +1,2604 @@
+namespace gafferd
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn ls(on: bool, brightness: u8, kelvin: u16) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState.cct(on, brightness, kelvin)
+}
+
+priv fn rec(id: str, name: str, state: gaffer.core.state.LightState, online: bool) -> LightRecord {
+    let r = LightRecord.new(id, name, "Elgato Key Light MK.2", Endpoint.new("192.0.2.10", 9123))
+    r.desired = state
+    if online {
+        r.reported = .Some(state)
+    }
+    r
+}
+
+priv fn two_world() -> World {
+    let w = World.new()
+    w.insert(rec("a", "Key Light Left", ls(true, 40, 4000), true))
+    w.insert(rec("b", "Key Light Right", ls(true, 60, 5000), true))
+    w
+}
+
+priv fn patch_brightness_set(v: i32) -> gaffer.core.state.StatePatch {
+    gaffer.core.state.StatePatch {
+        brightness: .Some(.Set { value: v }),
+        ..gaffer.core.state.StatePatch.empty()
+    }
+}
+
+priv fn patch_brightness_by(v: i32) -> gaffer.core.state.StatePatch {
+    gaffer.core.state.StatePatch {
+        brightness: .Some(.By { delta: v }),
+        ..gaffer.core.state.StatePatch.empty()
+    }
+}
+
+priv fn patch_power(p: gaffer.core.state.Power) -> gaffer.core.state.StatePatch {
+    gaffer.core.state.StatePatch.with_power(p)
+}
+
+priv fn ask(mut w: World, target: str, patch: gaffer.core.state.StatePatch, now_ns: u64) -> Vec<str> {
+    let t = if target == "all" {
+        Target.Select { selector: gaffer.core.selector.Selector.All }
+    } else {
+        Target.Id { id: target.clone() }
+    }
+    let changes = w.apply(t, patch, now_ns)
+    let ids: Vec<str> = Vec.new()
+    for pair in changes {
+        ids.push(pair.0.clone())
+    }
+    let followed: Vec<str> = Vec.new()
+    w.set_out(ids.clone(), followed, now_ns, false)
+    ids
+}
+
+priv fn play_flight(mut w: World, id: str) -> Vec<(bool, u8)> {
+    let sent: Vec<(bool, u8)> = Vec.new()
+    let keep = true
+    while keep {
+        let opt: Option<Due> = match w.find(id) {
+            .Some(i) => {
+                if w.lights[i].flight.len() > 0u64 {
+                    .Some(w.lights[i].flight[0u64])
+                } else {
+                    .None
+                }
+            },
+            .None => .None
+        }
+        match opt {
+            .Some(due) => {
+                let pushes = w.take_due(due.at_ns, DEBOUNCE_NS)
+                for p in pushes {
+                    if p.id == id {
+                        sent.push((p.state.on, p.state.brightness))
+                    }
+                }
+            },
+            .None => keep = false
+        }
+    }
+    sent
+}
+
+priv fn dns_push_name_test(mut out: std.bytes.Bytes, name: str) {
+    let labels = name.split(".")
+    for label in labels {
+        if !label.is_empty() {
+            out.push_byte(label.len().to_u8())
+            out.push_str(label)
+        }
+    }
+    out.push_byte(0u8)
+}
+
+priv fn dns_push_rr(
+    mut out: std.bytes.Bytes,
+    owner: str,
+    rtype: u16,
+    ttl: u32,
+    rdata: [u8]
+) {
+    dns_push_name_test(mut out, owner)
+    out.push_u16_be(rtype)
+    out.push_u16_be(1u16)
+    out.push_u32_be(ttl)
+    out.push_u16_be(rdata.len().to_u16())
+    out.push_bytes(rdata)
+}
+
+priv fn dns_announcement_test(ttl: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0x8400u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(4u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+
+    let instance = "Café._elg._tcp.local"
+    // PTR
+    let ptr_rdata = std.bytes.Bytes.with_capacity(64u64)
+    dns_push_name_test(mut ptr_rdata, instance)
+    dns_push_rr(mut out, "_elg._tcp.local", 12u16, ttl, ptr_rdata.view_of())
+    // SRV
+    let srv_rdata = std.bytes.Bytes.with_capacity(64u64)
+    srv_rdata.push_u16_be(0u16)
+    srv_rdata.push_u16_be(0u16)
+    srv_rdata.push_u16_be(9123u16)
+    dns_push_name_test(mut srv_rdata, "lamp.local")
+    dns_push_rr(mut out, instance, 33u16, ttl, srv_rdata.view_of())
+    // TXT
+    let txt_rdata = std.bytes.Bytes.with_capacity(128u64)
+    let items: Vec<str> = ["mf=Elgato", "dt=205", "id=00:00:5E:00:53:01", "md=Elgato Key Light MK.2", "pv=1.0"]
+    for item in items {
+        txt_rdata.push_byte(item.len().to_u8())
+        txt_rdata.push_str(item)
+    }
+    dns_push_rr(mut out, instance, 16u16, ttl, txt_rdata.view_of())
+    // A
+    dns_push_rr(mut out, "lamp.local", 1u16, ttl, [192u8, 0u8, 2u8, 10u8])
+    out.into_vec()
+}
+
+priv fn http_body(raw: [u8]) -> str {
+    match parse_http_response(raw) {
+        .Ok(r) => r.body.clone(),
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elgato wire protocol
+// ---------------------------------------------------------------------------
+
+test "a normal lights response parses and converts mired to kelvin" {
+    let p = parse_lights_json(r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":75,"temperature":213}]}"#)?
+    assert p.on == .Some(true)
+    assert p.brightness == .Some(75u8)
+    assert p.kelvin == .Some(gaffer.core.color.mired_to_kelvin(213))
+    assert p.color_mode == .Some(.Cct)
+}
+
+test "zero means off rather than missing" {
+    let p = parse_lights_json(r#"{"lights":[{"on":0,"brightness":0,"temperature":344}]}"#)?
+    assert p.on == .Some(false)
+    assert p.brightness == .Some(0u8)
+    assert p.kelvin == .Some(gaffer.core.color.mired_to_kelvin(344))
+}
+
+test "missing fields stay missing and merge preserves base" {
+    let p = parse_lights_json(r#"{"lights":[{"brightness":50}]}"#)?
+    assert p.on == .None
+    assert p.brightness == .Some(50u8)
+    assert p.kelvin == .None
+    let base = ls(true, 10, 4000)
+    let merged = p.merge_into(base)
+    assert merged.on
+    assert merged.brightness == 50u8
+    assert merged.kelvin == 4000u16
+}
+
+test "an empty light list yields nothing to merge" {
+    let p = parse_lights_json(r#"{"numberOfLights":0,"lights":[]}"#)?
+    assert p.on == .None
+    assert p.brightness == .None
+    let base = ls(true, 42, 4200)
+    assert p.merge_into(base) == base
+}
+
+test "a response without lights key does not fail" {
+    let p = parse_lights_json(r#"{"numberOfLights":0}"#)?
+    assert p.on == .None && p.brightness == .None
+}
+
+test "only the first light entry is used" {
+    let p = parse_lights_json(r#"{"lights":[{"brightness":10},{"brightness":90}]}"#)?
+    assert p.brightness == .Some(10u8)
+}
+
+test "float brightness and unknown fields are tolerated and clamped" {
+    let p = parse_lights_json(r#"{"lights":[{"on":true,"brightness":100.0,"temperature":250.4,"extra":{"x":1}},{"brightness":1}]}"#)?
+    assert p.on == .Some(true)
+    assert p.brightness == .Some(100u8)
+    assert p.kelvin == .Some(gaffer.core.color.mired_to_kelvin(250))
+
+    let big = parse_lights_json(r#"{"lights":[{"brightness":250.7,"temperature":999,"hue":450,"saturation":150.2}]}"#)?
+    assert big.brightness == .Some(100u8)
+    assert big.kelvin == .Some(gaffer.core.color.mired_to_kelvin(344))
+    assert big.hue == .Some(360u16)
+    assert big.saturation == .Some(100u8)
+    assert big.color_mode == .Some(.Hsv)
+
+    let low = parse_lights_json(r#"{"lights":[{"brightness":-5,"temperature":10}]}"#)?
+    assert low.brightness == .Some(0u8)
+    assert low.kelvin == .Some(gaffer.core.color.mired_to_kelvin(143))
+}
+
+test "the put body matches the documented cct wire format" {
+    let caps = gaffer.core.accessory.capabilities_for_board(205)
+    let body = put_state_body(ls(true, 42, 4200), caps)
+    assert body == r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":42,"temperature":238}]}"#
+}
+
+test "power is serialised as an integer not a boolean" {
+    let caps = gaffer.core.accessory.capabilities_for_board(205)
+    let body = put_state_body(ls(false, 0, 4000), caps)
+    assert body.contains("\"on\":0")
+    assert !body.contains("\"on\":false")
+}
+
+test "color capable strip emits hsv only in hsv mode" {
+    let caps = gaffer.core.accessory.capabilities_for_board(206)
+    let hsv = gaffer.core.state.LightState.hsv(true, 55, 120, 80)
+    let body = put_state_body(hsv, caps)
+    assert body.contains("\"hue\":120")
+    assert body.contains("\"saturation\":80")
+    assert !body.contains("\"temperature\"")
+    let cct_body = put_state_body(ls(true, 40, 4200), caps)
+    assert cct_body.contains("\"temperature\"")
+    assert !cct_body.contains("\"hue\"")
+    let mono = gaffer.core.accessory.capabilities_for_board(205)
+    let forced = put_state_body(hsv, mono)
+    assert forced.contains("\"temperature\"")
+    assert !forced.contains("\"hue\"")
+}
+
+test "a state pushed then echoed round trips without drift" {
+    let state = ls(true, 42, 4200)
+    let current = state
+    let i: u64 = 0
+    let converged = false
+    while i < 10 {
+        let wire = gaffer.core.color.kelvin_to_mired(current.kelvin)
+        let echoed = PartialState {
+            on: .Some(true),
+            brightness: .Some(42u8),
+            kelvin: .Some(gaffer.core.color.mired_to_kelvin(wire)),
+            color_mode: .Some(.Cct),
+            hue: .None,
+            saturation: .None
+        }
+        let next = echoed.merge_into(current)
+        if next == current {
+            converged = true
+            break
+        }
+        current = next
+        i += 1
+    }
+    assert converged
+    assert gaffer.core.color.same_mired(current.kelvin, state.kelvin)
+    assert current.on == state.on && current.brightness == state.brightness
+}
+
+test "accessory info tolerates missing fields and parses full models" {
+    let minimal = parse_info_json(r#"{"displayName":"Left"}"#)?
+    assert minimal.display_name == .Some("Left")
+    assert minimal.product_name == .None
+    assert minimal.firmware_version == .None
+    assert minimal.hardware_board_type == .None
+
+    let full = parse_info_json(r#"{"productName":"Elgato Key Light Neo","hardwareBoardType":210,"firmwareBuildNumber":182,"firmwareVersion":"1.0.1","serialNumber":"SN-1","displayName":"Neo","ledCount":1,"wifi-info":{"ssid":"Studio","rssi":-45,"channel":36},"bt-info":{"enabled":true},"power-info":{"operationMode":1,"maximumBrightness":100,"maximumLumen":400}}"#)?
+    assert full.product_name == .Some("Elgato Key Light Neo")
+    assert full.hardware_board_type == .Some(210u16)
+    assert full.firmware_build_number == .Some(182u32)
+    assert full.firmware_version == .Some("1.0.1")
+    assert full.serial_number == .Some("SN-1")
+    assert full.led_count == .Some(1u32)
+    if full.wifi is .Some(w) {
+        assert w.ssid == "Studio"
+        assert w.rssi == -45i32
+    } else {
+        assert false
+    }
+    if full.remote_info is .Some(r) {
+        assert r.paired
+    } else {
+        assert false
+    }
+    if full.power_info is .Some(p) {
+        assert p.operation_mode == 1u8
+        assert p.maximum_brightness == 100u8
+        assert p.maximum_lumen == 400u32
+    } else {
+        assert false
+    }
+}
+
+test "battery info parses fractional levels and clamps" {
+    let b = parse_battery_json(r#"{"powerSource":1,"level":78.5,"status":1,"currentBatteryVoltage":3980,"inputChargeVoltage":5000,"inputChargeCurrent":0}"#)?
+    assert b.power_source == 1u8
+    assert b.level_hundredths == 7850u16
+    assert b.level_percent() == 79u8
+    assert b.status == 1u8
+    assert b.current_battery_voltage_mv == 3980u32
+    assert b.input_charge_voltage_mv == 5000u32
+    let clamped = parse_battery_json(r#"{"level":150}"#)?
+    assert clamped.level_hundredths == 10000u16
+    assert clamped.level_percent() == 100u8
+}
+
+test "settings parse tolerates model sections" {
+    let s = parse_settings_json(r##"{"powerOnBehavior":1,"powerOnBrightness":35,"powerOnTemperature":213,"switchOnDurationMs":100,"switchOffDurationMs":300,"colorChangeDurationMs":120,"battery":{"energySaving":true,"bypass":false,"minimumBatteryLevel":20,"disableWifi":true,"adjustBrightnessEnabled":true,"adjustBrightness":45},"ledIndicator":{"wifi":{"brightness":42,"color":"#ff0000"},"fav1":{"brightness":10,"color":"#00ff00"}},"remoteControl":{"enabled":true}}"##)?
+    assert s.power_on_behavior == 1u8
+    assert s.power_on_brightness == 35u8
+    assert s.power_on_kelvin == gaffer.core.color.mired_to_kelvin(213)
+    assert s.switch_on_duration_ms == 100u32
+    assert s.color_change_duration_ms == 120u32
+    assert s.energy_saving.enabled
+    assert s.energy_saving.minimum_battery_level == 20u8
+    assert s.energy_saving.disable_wifi
+    assert s.energy_saving.adjust_brightness == 45u8
+    assert !s.bypass_battery
+    if s.wifi_led is .Some(w) {
+        assert w.brightness == 42u8
+        assert w.color == "#ff0000"
+    } else {
+        assert false
+    }
+    if s.fav1_led is .Some(f) {
+        assert f.brightness == 10u8
+    } else {
+        assert false
+    }
+    assert s.fav2_led is .None
+}
+
+test "put settings body gates battery led and remote by capabilities" {
+    let neo = gaffer.core.accessory.capabilities_for_board(210)
+    let mini = gaffer.core.accessory.capabilities_for_board(202)
+    let mk2 = gaffer.core.accessory.capabilities_for_board(205)
+    let s = gaffer.core.settings.LightSettings.default()
+    let neo_body = put_settings_body(s, neo)
+    assert neo_body.contains("\"ledIndicator\"")
+    assert neo_body.contains("\"remoteControl\"")
+    assert !neo_body.contains("\"battery\"")
+    let mini_body = put_settings_body(s, mini)
+    assert mini_body.contains("\"battery\"")
+    assert !mini_body.contains("\"ledIndicator\"")
+    assert !mini_body.contains("\"remoteControl\"")
+    let mk2_body = put_settings_body(s, mk2)
+    assert mk2_body.contains("\"remoteControl\"")
+    assert !mk2_body.contains("\"battery\"")
+    assert !mk2_body.contains("\"ledIndicator\"")
+}
+
+test "device errors array is surfaced" {
+    let failed = try {
+        let _ = parse_lights_json(r#"{"errors":[{"code":"battery.bypass","message":"Battery bypass requires AC power"}]}"#)?
+        false
+    } catch {
+        ElgatoError.Device { code, message } => code == "battery.bypass" && message.contains("AC power"),
+        ElgatoError.InvalidAddress { .. } | ElgatoError.Net { .. } | ElgatoError.Timeout
+            | ElgatoError.TooLarge | ElgatoError.BadStatus { .. } | ElgatoError.BadResponse { .. }
+            | ElgatoError.InvalidJson => false
+    }
+    assert failed
+    let failed_info = try {
+        let _ = parse_info_json(r#"{"errors":["gone"]}"#)?
+        false
+    } catch {
+        ElgatoError.Device { message, .. } => message == "gone",
+        ElgatoError.InvalidAddress { .. } | ElgatoError.Net { .. } | ElgatoError.Timeout
+            | ElgatoError.TooLarge | ElgatoError.BadStatus { .. } | ElgatoError.BadResponse { .. }
+            | ElgatoError.InvalidJson => false
+    }
+    assert failed_info
+}
+
+test "http response parser handles content length" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+    let r = match parse_http_response(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            HttpResponse { status: 0u16, body: "" }
+        }
+    }
+    assert r.status == 200u16
+    assert r.body == "{}"
+
+    let incomplete = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab")
+    assert try_parse_http_response(incomplete) is .Incomplete
+    let too_big = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n")
+    assert try_parse_http_response(too_big) is .Invalid { .. }
+    let redirect = std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: http://evil/x\r\nContent-Length: 0\r\n\r\n")
+    match parse_http_response(redirect) {
+        .Ok(rr) => assert rr.status == 302u16,
+        .Err(_) => assert false
+    }
+}
+
+test "http response parser handles chunked transfer encoding" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n")
+    let r = match parse_http_response(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            HttpResponse { status: 0u16, body: "" }
+        }
+    }
+    assert r.status == 200u16
+    assert r.body == r#"{"a":1}"#
+
+    let partial = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"")
+    assert try_parse_http_response(partial) is .Incomplete
+    let bad = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    assert try_parse_http_response(bad) is .Invalid { .. }
+    let huge = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n")
+    assert try_parse_http_response(huge) is .Invalid { .. }
+}
+
+test "http response parser handles close delimited bodies" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"x\":1}")
+    let r = match parse_http_response(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            HttpResponse { status: 0u16, body: "" }
+        }
+    }
+    assert r.body == r#"{"x":1}"#
+    assert try_parse_http_response(raw) is .Incomplete
+}
+
+test "request builder emits headers and body" {
+    let req = build_request(HttpRequestSpec {
+        method: "PUT",
+        host: "192.0.2.10:9123",
+        path: "/elgato/lights",
+        body: "{\"x\":1}"
+    })
+    assert req.starts_with("PUT /elgato/lights HTTP/1.1\r\n")
+    assert req.contains("Host: 192.0.2.10:9123\r\n")
+    assert req.contains("Content-Length: 7\r\n")
+    assert req.ends_with("\r\n\r\n{\"x\":1}")
+}
+
+test "elgato error messages are useful" {
+    assert ElgatoError.message(.Timeout).contains("5 seconds")
+    assert ElgatoError.message(.Device { code: "c", message: "m" }) == "c: m"
+    assert ElgatoError.message(.BadStatus { status: 503u16, message: "offline" }).contains("503")
+}
+
+// ---------------------------------------------------------------------------
+// mDNS
+// ---------------------------------------------------------------------------
+
+test "query builder emits a ptr question for the elgato service" {
+    let q = build_query()
+    assert q.len() > 20u64
+    assert q[0u64] == 0u8 && q[1u64] == 0u8
+    assert q[2u64] == 0u8 && q[3u64] == 0u8
+    assert q[4u64] == 0u8 && q[5u64] == 1u8
+    let wire = b"\x04_elg\x04_tcp\x05local\x00"
+    assert std.bytes.find(q, 0u64, q.len(), wire) != q.len()
+    assert q[q.len() - 4u64] == 0u8 && q[q.len() - 3u64] == 12u8
+    assert q[q.len() - 2u64] == 0u8 && q[q.len() - 1u64] == 1u8
+}
+
+test "packet parser decodes ptr srv txt and a records" {
+    let packet = dns_announcement_test(120u32)
+    let records = parse_dns_packet(packet)
+    assert records.len() == 4u64
+    match records[0u64].data {
+        .Ptr { target } => assert target == "Caf\\195\\169._elg._tcp.local."
+        .Srv { .. } | .Txt { .. } | .A { .. } => assert false
+    }
+    match records[1u64].data {
+        .Srv { target, port } => {
+            assert target == "lamp.local."
+            assert port == 9123u16
+        },
+        .Ptr { .. } | .Txt { .. } | .A { .. } => assert false
+    }
+    match records[2u64].data {
+        .Txt { entries } => {
+            assert txt_value(entries, "id") == .Some("00:00:5E:00:53:01")
+            assert txt_value(entries, "dt") == .Some("205")
+            assert txt_value(entries, "mf") == .Some("Elgato")
+            assert txt_value(entries, "pv") == .Some("1.0")
+        },
+        .Ptr { .. } | .Srv { .. } | .A { .. } => assert false
+    }
+    match records[3u64].data {
+        .A { address } => assert address.text() == "192.0.2.10",
+        .Ptr { .. } | .Srv { .. } | .Txt { .. } => assert false
+    }
+}
+
+test "packet parser follows label compression pointers" {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0x8400u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(3u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    // offset 12: PTR owner _elg._tcp.local, target at offset 17? Build carefully:
+    // 12: _elg(04 ...), then _tcp, local, 0 = 5+5+6+1 = 17 bytes -> target starts at 29?
+    // Simpler: put target name first as question? We'll place target at offset 12 via a record owner "x"?
+    // Write PTR RR with owner at 12 "_elg._tcp.local" (17 bytes) then type/class/ttl/rdlen (10) => rdata at 39.
+    let name_start = 12u64
+    dns_push_name_test(mut out, "_elg._tcp.local")
+    let after_owner = out.len()
+    let ptr_rdata_start = after_owner + 10u64
+    // PTR record header
+    out.push_u16_be(12u16)
+    out.push_u16_be(1u16)
+    out.push_u32_be(120u32)
+    // name "lamp._elg._tcp.local" length: 5+5+5+6+1=22? "lamp" 4 -> 5, _elg 5, _tcp 5, local 6, root 1 = 22
+    let target_len = 22u64
+    out.push_u16_be(target_len.to_u16())
+    let target_start = out.len()
+    dns_push_name_test(mut out, "lamp._elg._tcp.local")
+    // Second record: SRV owner pointing to target_start, target "lamp.local" compressed tail? Build with pointer to
+    // owner via 0xC0 | (target_start >> 8), target_start low. Let's add TXT? Instead test PTR target already uses uncompressed.
+    // Add SRV with owner = pointer to target_start, target = "lamp.local" name, plus A owner pointer to lamp.local inside SRV.
+    let srv_owner = out.len()
+    let ptr_hi = 0xC0u8 | ((target_start >> 8u64) & 0x3Fu64).to_u8()
+    let ptr_lo = (target_start & 0xFFu64).to_u8()
+    out.push_byte(ptr_hi)
+    out.push_byte(ptr_lo)
+    out.push_u16_be(33u16)
+    out.push_u16_be(1u16)
+    out.push_u32_be(120u32)
+    let srv_rdata = std.bytes.Bytes.with_capacity(32u64)
+    srv_rdata.push_u16_be(0u16)
+    srv_rdata.push_u16_be(0u16)
+    srv_rdata.push_u16_be(9123u16)
+    // "lamp.local" 5+6+1=12 bytes; target within rdata; A later points to host_start in packet
+    let host_start = out.len() + 2u64 + 6u64
+    dns_push_name_test(mut srv_rdata, "lamp.local")
+    out.push_u16_be(srv_rdata.len().to_u16())
+    out.push_bytes(srv_rdata.view_of())
+    // A record owner compressed pointer to host_start
+    out.push_byte(0xC0u8 | ((host_start >> 8u64) & 0x3Fu64).to_u8())
+    out.push_byte((host_start & 0xFFu64).to_u8())
+    out.push_u16_be(1u16)
+    out.push_u16_be(1u16)
+    out.push_u32_be(120u32)
+    out.push_u16_be(4u16)
+    out.push_bytes([192u8, 0u8, 2u8, 33u8])
+    let _ = (ptr_rdata_start, srv_owner, name_start)
+    let records = parse_dns_packet(out.view_of())
+    assert records.len() == 3u64
+    match records[0u64].data {
+        .Ptr { target } => assert target == "lamp._elg._tcp.local."
+        .Srv { .. } | .Txt { .. } | .A { .. } => assert false
+    }
+    match records[1u64].data {
+        .Srv { target, port } => {
+            assert records[1u64].owner == "lamp._elg._tcp.local."
+            assert target == "lamp.local."
+            assert port == 9123u16
+        },
+        .Ptr { .. } | .Txt { .. } | .A { .. } => assert false
+    }
+    match records[2u64].data {
+        .A { address } => {
+            assert records[2u64].owner == "lamp.local."
+            assert address.text() == "192.0.2.33"
+        },
+        .Ptr { .. } | .Srv { .. } | .Txt { .. } => assert false
+    }
+}
+
+test "utf8 escaped dns names decode as utf8 not latin1" {
+    assert unescape_dns_text("Caf\\195\\169") == "Café"
+    assert unescape_dns_text("Elgato\\032Key\\032Light") == "Elgato Key Light"
+    assert unescape_dns_text("Studio\\.One") == "Studio.One"
+    assert unescape_dns_text("back\\\\slash") == "back\\slash"
+    assert unescape_dns_text("trailing\\") == "trailing"
+    assert unescape_dns_text("short\\12") == "short12"
+    assert instance_name("Elgato\\032Key\\032Light\\032Left._elg._tcp.local.") == "Elgato Key Light Left"
+    assert instance_name("KeyLight._elg._tcp.local.") == "KeyLight"
+    assert instance_name("Weird Name") == "Weird Name"
+}
+
+test "malformed packets never trap" {
+    assert parse_dns_packet([]).len() == 0u64
+    assert parse_dns_packet([0u8, 1u8, 2u8]).len() == 0u64
+    // Header claiming records past end.
+    let short = std.bytes.Bytes.with_capacity(32u64)
+    short.push_u16_be(0u16)
+    short.push_u16_be(0u16)
+    short.push_u16_be(0u16)
+    short.push_u16_be(5u16)
+    short.push_u16_be(0u16)
+    short.push_u16_be(0u16)
+    assert parse_dns_packet(short.view_of()).len() == 0u64
+    // Compression pointer loop.
+    let looping = std.bytes.Bytes.with_capacity(32u64)
+    looping.push_u16_be(0u16)
+    looping.push_u16_be(0x8400u16)
+    looping.push_u16_be(0u16)
+    looping.push_u16_be(1u16)
+    looping.push_u16_be(0u16)
+    looping.push_u16_be(0u16)
+    looping.push_byte(0xC0u8)
+    looping.push_byte(12u8)
+    looping.push_u16_be(12u16)
+    looping.push_u16_be(1u16)
+    looping.push_u32_be(1u32)
+    looping.push_u16_be(2u16)
+    looping.push_bytes([0xC0u8, 12u8])
+    assert parse_dns_packet(looping.view_of()).len() == 0u64
+    // Label overruns packet.
+    let over = std.bytes.Bytes.with_capacity(32u64)
+    over.push_u16_be(0u16)
+    over.push_u16_be(0x8400u16)
+    over.push_u16_be(0u16)
+    over.push_u16_be(1u16)
+    over.push_u16_be(0u16)
+    over.push_u16_be(0u16)
+    over.push_byte(63u8)
+    over.push_byte(65u8)
+    assert parse_dns_packet(over.view_of()).len() == 0u64
+}
+
+test "discover requires id and ipv4 and normalizes ids" {
+    let packet = dns_announcement_test(120u32)
+    let records = parse_dns_packet(packet)
+    let found = discover_from_records(records)
+    assert found.len() == 1u64
+    assert found[0u64].id == "00005E005301"
+    assert found[0u64].name == "Café"
+    assert found[0u64].model == "Elgato Key Light MK.2"
+    assert found[0u64].address.text() == "192.0.2.10"
+    assert found[0u64].port == 9123u16
+
+    let no_id: Vec<MdnsRecord> = [MdnsRecord {
+        owner: "x._elg._tcp.local.",
+        ttl: 120u32,
+        data: .Ptr { target: "x._elg._tcp.local." }
+    }, MdnsRecord {
+        owner: "x._elg._tcp.local.",
+        ttl: 120u32,
+        data: .Srv { target: "x.local.", port: 9123u16 }
+    }, MdnsRecord {
+        owner: "x.local.",
+        ttl: 120u32,
+        data: .A { address: std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]) }
+    }]
+    assert discover_from_records(no_id).len() == 0u64
+}
+
+test "tracker healthy desk schedules no extra queries" {
+    let t = Tracker.new()
+    assert t.resolved("left._elg._tcp.local.", "3C6A9D266B74") is .New
+    assert t.resolved("right._elg._tcp.local.", "3C6A9D25DCA7") is .New
+    assert t.resolved("left._elg._tcp.local.", "3C6A9D266B74") is .Again
+    assert t.next_requery_ns is .None
+}
+
+test "tracker lapsed record is a hint to probe and requeries promptly" {
+    let t = Tracker.new()
+    let _ = t.resolved("left._elg._tcp.local.", "AAA")
+    let _ = t.resolved("right._elg._tcp.local.", "BBB")
+    assert t.removed("left._elg._tcp.local.", 1000u64) == .Some("AAA")
+    assert t.next_requery_ns == .Some(1000u64 + REQUERY_PROMPTLY_NS)
+    assert t.lapsed.contains("AAA")
+}
+
+test "tracker lamps lapsing together share one requery" {
+    let t = Tracker.new()
+    let _ = t.resolved("left._elg._tcp.local.", "AAA")
+    let _ = t.resolved("right._elg._tcp.local.", "BBB")
+    let _ = t.removed("left._elg._tcp.local.", 1000u64)
+    let _ = t.removed("right._elg._tcp.local.", 1000u64 + 20_000_000u64)
+    assert t.next_requery_ns == .Some(1000u64 + REQUERY_PROMPTLY_NS)
+}
+
+test "tracker requeries repeat gently until records return" {
+    let t = Tracker.new()
+    let _ = t.resolved("left._elg._tcp.local.", "AAA")
+    let _ = t.removed("left._elg._tcp.local.", 1000u64)
+    t.requeried(1000u64 + REQUERY_PROMPTLY_NS)
+    assert t.next_requery_ns == .Some(1000u64 + REQUERY_PROMPTLY_NS + REQUERY_INTERVAL_NS)
+    assert t.resolved("left._elg._tcp.local.", "AAA") is .Returned
+    assert t.next_requery_ns is .None
+}
+
+test "tracker requeries continue while any lamp is missing" {
+    let t = Tracker.new()
+    let _ = t.resolved("left._elg._tcp.local.", "AAA")
+    let _ = t.resolved("right._elg._tcp.local.", "BBB")
+    let _ = t.removed("left._elg._tcp.local.", 1000u64)
+    let _ = t.removed("right._elg._tcp.local.", 1000u64)
+    let _ = t.resolved("left._elg._tcp.local.", "AAA")
+    assert t.next_requery_ns is .Some(_)
+    t.requeried(2000u64)
+    assert t.next_requery_ns == .Some(2000u64 + REQUERY_INTERVAL_NS)
+}
+
+test "tracker rescan on healthy desk leaves nothing scheduled" {
+    let t = Tracker.new()
+    let _ = t.resolved("left._elg._tcp.local.", "AAA")
+    t.requeried(500u64)
+    assert t.next_requery_ns is .None
+}
+
+test "tracker renamed light is not lapsed when old name ages out" {
+    let t = Tracker.new()
+    let _ = t.resolved("left._elg._tcp.local.", "AAA")
+    assert t.resolved("Desk._elg._tcp.local.", "AAA") is .Again
+    assert t.removed("left._elg._tcp.local.", 1000u64) is .None
+    assert t.next_requery_ns is .None
+    // Now the new name goes away and the lamp is genuinely lapsed.
+    assert t.removed("Desk._elg._tcp.local.", 2000u64) == .Some("AAA")
+    assert t.next_requery_ns == .Some(2000u64 + REQUERY_PROMPTLY_NS)
+}
+
+test "tracker removal for unknown record is ignored" {
+    let t = Tracker.new()
+    assert t.removed("Stranger._elg._tcp.local.", 1000u64) is .None
+    assert t.next_requery_ns is .None
+}
+
+test "mdns runtime ingests announcements caches split packets and lapses goodbyes" {
+    let r = MdnsRuntime.disabled(5353u16)
+    let packet = dns_announcement_test(120u32)
+    let events = r.ingest(packet, 1000u64)
+    let found_count = 0u64
+    for ev in events {
+        match ev {
+            .Found { found } => {
+                found_count += 1u64
+                assert found.id == "00005E005301"
+            },
+            .Lapsed { .. } => ()
+        }
+    }
+    assert found_count == 1u64
+    assert r.cache.len() == 4u64
+
+    let goodbye = dns_announcement_test(0u32)
+    let ev2 = r.ingest(goodbye, 2000u64)
+    let lapse_count = 0u64
+    let found_after = 0u64
+    for ev in ev2 {
+        match ev {
+            .Lapsed { .. } => lapse_count += 1u64,
+            .Found { .. } => found_after += 1u64
+        }
+    }
+    assert lapse_count >= 1u64
+    assert found_after == 0u64
+
+    let r2 = MdnsRuntime.disabled(5353u16)
+    // Split packets: PTR alone first, then SRV+TXT+A.
+    let ptr_only = std.bytes.Bytes.with_capacity(128u64)
+    ptr_only.push_u16_be(0u16)
+    ptr_only.push_u16_be(0x8400u16)
+    ptr_only.push_u16_be(0u16)
+    ptr_only.push_u16_be(1u16)
+    ptr_only.push_u16_be(0u16)
+    ptr_only.push_u16_be(0u16)
+    let ptr_rdata = std.bytes.Bytes.with_capacity(64u64)
+    dns_push_name_test(mut ptr_rdata, "Café._elg._tcp.local")
+    dns_push_rr(mut ptr_only, "_elg._tcp.local", 12u16, 120u32, ptr_rdata.view_of())
+    let _ = r2.ingest(ptr_only.view_of(), 1000u64)
+    let rest = std.bytes.Bytes.with_capacity(256u64)
+    rest.push_u16_be(0u16)
+    rest.push_u16_be(0x8400u16)
+    rest.push_u16_be(0u16)
+    rest.push_u16_be(3u16)
+    rest.push_u16_be(0u16)
+    rest.push_u16_be(0u16)
+    let srv_rdata = std.bytes.Bytes.with_capacity(64u64)
+    srv_rdata.push_u16_be(0u16)
+    srv_rdata.push_u16_be(0u16)
+    srv_rdata.push_u16_be(9123u16)
+    dns_push_name_test(mut srv_rdata, "lamp.local")
+    dns_push_rr(mut rest, "Café._elg._tcp.local", 33u16, 120u32, srv_rdata.view_of())
+    let txt_rdata = std.bytes.Bytes.with_capacity(64u64)
+    let txt_item = "id=00:00:5E:00:53:01"
+    txt_rdata.push_byte(txt_item.len().to_u8())
+    txt_rdata.push_str(txt_item)
+    dns_push_rr(mut rest, "Café._elg._tcp.local", 16u16, 120u32, txt_rdata.view_of())
+    dns_push_rr(mut rest, "lamp.local", 1u16, 120u32, [192u8, 0u8, 2u8, 10u8])
+    let ev3 = r2.ingest(rest.view_of(), 1100u64)
+    let split_found = false
+    for ev in ev3 {
+        match ev {
+            .Found { found } => {
+                split_found = true
+                assert found.name == "Café"
+            },
+            .Lapsed { .. } => ()
+        }
+    }
+    assert split_found
+    let expired = r2.expire(1100u64 + 121_000_000_000u64)
+    assert expired.len() >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+priv fn scene_of() -> gaffer.core.scene.Scene {
+    let offsets: Vec<gaffer.core.link.LinkOffset> = [
+        gaffer.core.link.LinkOffset { id: "left", offset: 0 },
+        gaffer.core.link.LinkOffset { id: "right", offset: -7 }
+    ]
+    gaffer.core.scene.Scene {
+        gangs: [gaffer.core.scene.SceneGang {
+            members: ["left", "right"],
+            mode: .Offset,
+            offsets: offsets,
+            level: 42,
+            kelvin: 4200u16,
+            on: true
+        }],
+        lamps: [gaffer.core.scene.SceneLamp {
+            id: "mini",
+            brightness: 20u8,
+            kelvin: 5000u16,
+            on: false
+        }]
+    }
+}
+
+test "config round trips links scenes options tops names hidden devices" {
+    let c = Config.new()
+    let offsets: Vec<gaffer.core.link.LinkOffset> = [
+        gaffer.core.link.LinkOffset { id: "left", offset: 0 },
+        gaffer.core.link.LinkOffset { id: "right", offset: -7 }
+    ]
+    let link = gaffer.core.link.Link.from_parts(.Offset, .Some("left"), offsets)
+    c.links.push(link.clone())
+    c.scenes.push(SavedScene { name: "on camera", scene: scene_of() })
+    c.options = gaffer.core.hand.Options { tungsten: true, fade: false, soft_switch: true, in_turn: false, nod: true }
+    c.tops.push(("00005E005301", 4400u16))
+    c.custom_names.push(("00005E005301", "Left Key"))
+    c.hidden.push("00005E005302")
+    c.devices.push(StaticDevice { address: "192.0.2.10", port: 9123u16, name: .Some("Desk Lamp") })
+    let text = Config.to_toml(c)
+    let back = match Config.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Config.new()
+        }
+    }
+    assert back.links.len() == 1u64
+    assert back.links[0u64] == link
+    assert back.scenes.len() == 1u64
+    assert back.scenes[0u64].name == "on camera"
+    assert back.scenes[0u64].scene == scene_of()
+    assert back.options.tungsten
+    assert back.options.soft_switch
+    assert back.options.nod
+    assert !back.options.fade
+    assert back.tops.len() == 1u64 && back.tops[0u64].1 == 4400u16
+    assert back.custom_names.len() == 1u64 && back.custom_names[0u64].1 == "Left Key"
+    assert back.hidden.len() == 1u64 && back.hidden[0u64] == "00005E005302"
+    assert back.devices.len() == 1u64
+    assert back.devices[0u64].address == "192.0.2.10"
+    assert back.devices[0u64].port == 9123u16
+    assert back.devices[0u64].name == .Some("Desk Lamp")
+}
+
+test "written config is legible" {
+    let c = Config.new()
+    let offsets: Vec<gaffer.core.link.LinkOffset> = [
+        gaffer.core.link.LinkOffset { id: "left", offset: 0 },
+        gaffer.core.link.LinkOffset { id: "right", offset: -7 }
+    ]
+    c.links.push(gaffer.core.link.Link.from_parts(.Offset, .Some("left"), offsets))
+    let text = Config.to_toml(c)
+    assert text.contains("mode = \"offset\"")
+    assert text.contains("reference = \"left\"")
+    assert text.contains("right = -7")
+    assert text.contains("[link.offsets]")
+    assert text.contains("safe to edit by hand")
+}
+
+test "unknown option and mode are tolerated" {
+    let cfg = match Config.parse("[options]\ntungsten = true\nstrobe = true\n\n[[link]]\nmode = \"nonsense\"\n[link.offsets]\na = 0\nb = -7\n") {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Config.new()
+        }
+    }
+    assert cfg.options.tungsten
+    assert !cfg.options.fade
+    assert cfg.links.len() == 1u64
+    assert cfg.links[0u64].mode is .Offset
+}
+
+test "gang of one and nameless scene are discarded" {
+    let cfg = match Config.parse("[[link]]\nmode = \"offset\"\n[link.offsets]\nonly = 0\n\n[[scene]]\nname = \"  \"\n") {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Config.new()
+        }
+    }
+    assert cfg.links.len() == 0u64
+    assert cfg.scenes.len() == 0u64
+}
+
+test "signed unclamped scene level survives round trip" {
+    let c = Config.new()
+    let sc = scene_of()
+    sc.gangs[0u64].level = -23
+    c.scenes.push(SavedScene { name: "dim", scene: sc })
+    let text = Config.to_toml(c)
+    assert text.contains("level = -23")
+    let back = match Config.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Config.new()
+        }
+    }
+    assert back.scenes[0u64].scene.gangs[0u64].level == -23
+}
+
+test "config load missing file is healthy and empty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gafferd-cfg-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.toml")?
+        let cfg = Config.load(path)
+        assert cfg.healthy
+        assert !cfg.existed
+        assert cfg.links.len() == 0u64
+        assert cfg.devices.len() == 0u64
+    }
+}
+
+test "config save and load preserves links scenes and devices" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gafferd-cfg-rt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("nested/config.toml")?
+        let c = Config.new()
+        c.path = path.clone()
+        c.healthy = true
+        let offsets: Vec<gaffer.core.link.LinkOffset> = [
+            gaffer.core.link.LinkOffset { id: "left", offset: 0 },
+            gaffer.core.link.LinkOffset { id: "right", offset: -7 }
+        ]
+        c.links.push(gaffer.core.link.Link.from_parts(.Offset, .Some("left"), offsets))
+        c.scenes.push(SavedScene { name: "evening", scene: scene_of() })
+        c.devices.push(StaticDevice { address: "192.0.2.10", port: 9123u16, name: .None })
+        Config.save(path, c)?
+        let back = Config.load(path)
+        assert back.healthy
+        assert back.existed
+        assert back.links.len() == 1u64
+        assert back.scenes.len() == 1u64
+        assert back.devices.len() == 1u64
+        assert back.devices[0u64].address == "192.0.2.10"
+        // No temp file left behind.
+        assert !std.sys.Fs.exists("${path}.new")?
+    }
+}
+
+test "malformed config is healthy false and routine saves do not clobber it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gafferd-cfg-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.toml")?
+        let broken = "this is not toml {{{\n"
+        std.sys.write_text(path, broken)?
+        let cfg = Config.load(path)
+        assert !cfg.healthy
+        assert cfg.existed
+        assert cfg.links.len() == 0u64
+        // A routine save refuses to overwrite.
+        let mutated = Config.new()
+        mutated.path = path.clone()
+        mutated.healthy = false
+        mutated.existed = true
+        mutated.options.tungsten = true
+        assert !Config.save_if_healthy(mutated)
+        let after = std.sys.Fs.read_text(path)?
+        assert after == broken
+    }
+}
+
+test "invalid static device entries are skipped" {
+    let cfg = match Config.parse("[[device]]\naddress = \"not-an-ip\"\nport = 9123\n\n[[device]]\naddress = \"192.0.2.7\"\nname = \"Desk\"\n") {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Config.new()
+        }
+    }
+    assert cfg.devices.len() == 1u64
+    assert cfg.devices[0u64].address == "192.0.2.7"
+    assert cfg.devices[0u64].port == 9123u16
+    assert cfg.devices[0u64].name == .Some("Desk")
+}
+
+// ---------------------------------------------------------------------------
+// World state machine
+// ---------------------------------------------------------------------------
+
+test "base urls are built only from address and port" {
+    let e = Endpoint.new("192.0.2.10", 9123u16)
+    assert e.base_url() == "http://192.0.2.10:9123"
+    let v6 = Endpoint.new("2001:db8::1", 9123u16)
+    assert v6.base_url() == "http://[2001:db8::1]:9123"
+    let e2 = Endpoint.new("127.0.0.1", 11434u16)
+    let url = e2.base_url()
+    assert url.starts_with("http://")
+    let after = url[7u64..].clone()
+    assert !after.contains("/") && !after.contains("#") && !after.contains("?") && !after.contains("@")
+}
+
+test "a named selector adjusts relative to that light" {
+    let w = two_world()
+    let touched = w.apply(Target.Select { selector: gaffer.core.selector.Selector.parse("left") }, patch_brightness_by(10), 0u64)
+    assert touched.len() == 1u64 && touched[0u64].0 == "a"
+    assert touched[0u64].1.brightness
+    assert w.lights[match w.find("a") { .Some(i) => i, .None => 0u64 }].desired.brightness == 50u8
+    assert w.lights[match w.find("b") { .Some(i) => i, .None => 0u64 }].desired.brightness == 60u8
+}
+
+test "all resolves once against the aggregate then fans out without clobbering untouched fields" {
+    let w = two_world()
+    let touched = w.apply(Target.Select { selector: gaffer.core.selector.Selector.All }, patch_brightness_by(10), 0u64)
+    // Lamp a moves 40 -> 60%; lamp b is already 60% and keeps its 5000K untouched.
+    assert touched.len() == 1u64 && touched[0u64].0 == "a"
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 60u8 && w.lights[ia].desired.kelvin == 4000u16
+    assert w.lights[ib].desired.brightness == 60u8 && w.lights[ib].desired.kelvin == 5000u16
+}
+
+test "toggling a mixed group turns everything on and touches only changed lights" {
+    let w = World.new()
+    w.insert(rec("a", "Left", ls(true, 20, 4000), true))
+    w.insert(rec("b", "Right", ls(false, 20, 4000), true))
+    let touched = w.apply(Target.Select { selector: gaffer.core.selector.Selector.All }, patch_power(.Toggle), 0u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.on
+    assert w.lights[ib].desired.on
+    assert touched.len() == 1u64 && touched[0u64].0 == "b"
+}
+
+test "all brightness patch preserves individual power and HSV color mode on mixed rigs" {
+    let w = World.new()
+    w.insert(rec("a", "Left", gaffer.core.state.LightState.cct(true, 78u8, 4300u16), true))
+    w.insert(rec("b", "Mini", gaffer.core.state.LightState.cct(false, 35u8, 3600u16), true))
+    w.insert(rec("c", "Strip", gaffer.core.state.LightState.hsv(true, 70u8, 24u16, 100u8), true))
+    let _ = w.apply(Target.Select { selector: gaffer.core.selector.Selector.All }, patch_brightness_set(60), 0u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    let ic = w.find("c") ?? 0u64
+    assert w.lights[ia].desired.on && w.lights[ia].desired.brightness == 60u8 && w.lights[ia].desired.kelvin == 4300u16
+    assert !w.lights[ib].desired.on && w.lights[ib].desired.brightness == 60u8 && w.lights[ib].desired.kelvin == 3600u16
+    assert w.lights[ic].desired.on && w.lights[ic].desired.brightness == 60u8
+    assert w.lights[ic].desired.color_mode is .Hsv && w.lights[ic].desired.hue == 24u16 && w.lights[ic].desired.saturation == 100u8
+}
+
+test "a command matching nothing touches nothing" {
+    let w = two_world()
+    let rev = w.revision
+    let touched = w.apply(Target.Select { selector: gaffer.core.selector.Selector.parse("nonexistent") }, patch_power(.On), 0u64)
+    assert touched.len() == 0u64
+    assert w.revision == rev
+}
+
+test "re-issuing a command pushes when hardware disagrees" {
+    let w = two_world()
+    let ia = w.find("a") ?? 0u64
+    w.lights[ia].reported = .Some(ls(true, 5, 4000))
+    let touched = w.apply(Target.Id { id: "a" }, patch_brightness_set(40), 0u64)
+    assert touched.len() == 1u64 && touched[0u64].0 == "a"
+    assert w.lights[ia].dirty_since_ns == .Some(0u64)
+    assert !Changed.any(touched[0u64].1)
+}
+
+test "a genuine no-op does not mark the light dirty" {
+    let w = two_world()
+    let touched = w.apply(Target.Id { id: "a" }, patch_brightness_set(40), 0u64)
+    assert touched.len() == 0u64
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].dirty_since_ns is .None
+}
+
+test "offline members are excluded from the aggregate" {
+    let w = two_world()
+    let ib = w.find("b") ?? 0u64
+    w.lights[ib].reported = .None
+    assert w.group_state() is .Some { value: gaffer.core.state.LightState { brightness: 40u8, .. } }
+    assert w.online_count() == 1u32
+    let ia = w.find("a") ?? 0u64
+    w.lights[ia].reported = .None
+    assert w.group_state() is .Some { value: gaffer.core.state.LightState { brightness: 50u8, .. } }
+    assert w.online_count() == 0u32
+    assert World.new().group_state() is .None
+}
+
+test "the change diff reports only what moved" {
+    let before = rec("a", "Left", ls(true, 40, 4000), true)
+    let after = before.clone()
+    after.desired.brightness = 50u8
+    let changed = Changed.between(before, after)
+    assert changed.brightness
+    assert !changed.on && !changed.kelvin && !changed.meta && !changed.online
+    assert Changed.any(changed)
+    assert !Changed.any(Changed.between(before, before))
+}
+
+test "ganging learns the current brightness difference" {
+    let w = two_world()
+    let g = w.link(["a", "b"])
+    assert g.len() == 2u64
+    let link = w.link_of("a") ?? gaffer.core.link.Link.mirror([])
+    assert link.offset_of("a") == .Some(0)
+    assert link.offset_of("b") == .Some(20)
+}
+
+test "moving either gang member moves the whole gang and mirrors power and temp" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 0u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 50u8
+    assert w.lights[ib].desired.brightness == 70u8
+    let _ = w.apply(Target.Id { id: "a" }, patch_power(.Off), 10u64)
+    assert !w.lights[ia].desired.on && !w.lights[ib].desired.on
+    let kelvin_patch = gaffer.core.state.StatePatch {
+        kelvin: .Some(.Set { value: 4200 }),
+        ..gaffer.core.state.StatePatch.empty()
+    }
+    let _ = w.apply(Target.Id { id: "a" }, kelvin_patch, 20u64)
+    assert w.lights[ia].desired.kelvin == 4200u16 && w.lights[ib].desired.kelvin == 4200u16
+}
+
+test "applying the resolved state again changes nothing" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 0u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    w.lights[ia].reported = .Some(w.lights[ia].desired)
+    w.lights[ia].dirty_since_ns = .None
+    w.lights[ib].reported = .Some(w.lights[ib].desired)
+    w.lights[ib].dirty_since_ns = .None
+    assert w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 10u64).len() == 0u64
+    assert w.apply(Target.Id { id: "b" }, gaffer.core.state.StatePatch.empty(), 20u64).len() == 0u64
+}
+
+test "a lamp belongs to at most one gang" {
+    let w = two_world()
+    w.insert(rec("c", "Mini", ls(true, 10, 4000), true))
+    let _ = w.link(["a", "b"])
+    let _ = w.link(["b", "c"])
+    assert w.link_of("a") is .None
+    assert w.link_of("b") is .Some(_)
+    assert w.link_of("c") is .Some(_)
+    assert w.links.len() == 1u64
+}
+
+test "unlinking dissolves a pair and a remnant survives when three remain" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let affected = w.unlink("a")
+    assert affected.len() == 2u64
+    assert w.link_of("a") is .None
+    assert w.link_of("b") is .None
+
+    let w2 = two_world()
+    w2.insert(rec("c", "Mini", ls(true, 10, 4000), true))
+    let _ = w2.link(["a", "b", "c"])
+    let before: Vec<gaffer.core.state.LightState> = [
+        w2.lights[match w2.find("a") { .Some(i) => i, .None => 0u64 }].desired,
+        w2.lights[match w2.find("b") { .Some(i) => i, .None => 0u64 }].desired,
+        w2.lights[match w2.find("c") { .Some(i) => i, .None => 0u64 }].desired
+    ]
+    let _ = w2.unlink("a")
+    let after: Vec<gaffer.core.state.LightState> = [
+        w2.lights[match w2.find("a") { .Some(i) => i, .None => 0u64 }].desired,
+        w2.lights[match w2.find("b") { .Some(i) => i, .None => 0u64 }].desired,
+        w2.lights[match w2.find("c") { .Some(i) => i, .None => 0u64 }].desired
+    ]
+    assert before == after
+    assert w2.link_of("a") is .None
+    assert w2.link_of("b") is .Some(_)
+    assert w2.link_of("c") is .Some(_)
+    assert (w2.link_of("b") ?? gaffer.core.link.Link.mirror([])).len() == 2u64
+}
+
+test "ganging needs at least two present lamps" {
+    let w = two_world()
+    assert w.link(["a"]).len() == 0u64
+    assert w.link(["a", "nonexistent"]).len() == 0u64
+    assert w.link_of("a") is .None
+}
+
+test "alt drag relearns the spacing" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let ib = w.find("b") ?? 0u64
+    w.lights[ib].desired.brightness = 45u8
+    assert w.relearn("b", 45u8)
+    let link = w.link_of("b") ?? gaffer.core.link.Link.mirror([])
+    assert link.offset_of("b") == .Some(5)
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(60), 0u64)
+    let ib2 = w.find("b") ?? 0u64
+    assert w.lights[ib2].desired.brightness == 65u8
+}
+
+test "all still keeps a gang shape rather than flattening it" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let _ = w.apply(Target.Select { selector: gaffer.core.selector.Selector.All }, patch_brightness_set(50), 0u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 50u8
+    assert w.lights[ib].desired.brightness == 70u8
+}
+
+test "a gang can be driven by its level from either member" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    assert w.link_level("a") == .Some(40)
+    let changes = w.set_link_level("a", 55, 0u64)
+    assert changes.len() == 2u64
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 55u8
+    assert w.lights[ib].desired.brightness == 75u8
+    assert w.link_level("b") == .Some(55)
+    let _ = w.set_link_level("a", 90, 10u64)
+    assert w.lights[ia].desired.brightness == 90u8
+    assert w.lights[ib].desired.brightness == 100u8
+    let _ = w.set_link_level("a", 40, 20u64)
+    assert w.lights[ia].desired.brightness == 40u8
+    assert w.lights[ib].desired.brightness == 60u8
+}
+
+test "a gang survives a member disappearing and resumes when it returns" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let ib = w.find("b") ?? 0u64
+    let vanished = w.lights.try_remove(ib)
+    assert vanished is .Some(_)
+    assert w.link_of("a") is .Some(_)
+    if vanished is .Some(v) {
+        w.lights.push(v)
+    }
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 0u64)
+    let ib2 = w.find("b") ?? 0u64
+    assert w.lights[ib2].desired.brightness == 70u8
+}
+
+test "scenes restore values and gang topology" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let scene = w.capture_scene()
+    let _ = w.unlink("a")
+    let _ = w.apply(Target.Select { selector: gaffer.core.selector.Selector.All }, patch_brightness_set(5), 0u64)
+    assert w.link_of("a") is .None
+    let _ = w.apply_scene(scene, 10u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 40u8
+    assert w.lights[ib].desired.brightness == 60u8
+    assert w.link_of("a") is .Some(_)
+    assert w.links.len() == 1u64
+}
+
+test "a scene rebuilds a gang from lamps ganged elsewhere" {
+    let w = two_world()
+    w.insert(rec("c", "Mini", ls(true, 20, 4000), true))
+    let _ = w.link(["a", "b"])
+    let scene = w.capture_scene()
+    let _ = w.unlink("a")
+    let _ = w.link(["a", "c"])
+    let _ = w.apply_scene(scene, 10u64)
+    let gang = w.link_of("a") ?? gaffer.core.link.Link.mirror([])
+    assert gang.contains("b")
+    assert !gang.contains("c")
+}
+
+test "a lamp a scene never names keeps its brightness even if its gang dissolves" {
+    let w = two_world()
+    w.insert(rec("c", "Mini", ls(true, 20, 4000), true))
+    let states: Map<str, gaffer.core.state.LightState> = Map.new()
+    let ia = w.find("a") ?? 0u64
+    states.insert("a", w.lights[ia].desired)
+    let links: Vec<gaffer.core.link.Link> = Vec.new()
+    let scene = gaffer.core.scene.Scene.capture(states, links)
+    let _ = w.link(["a", "c"])
+    let touched = w.apply_scene(scene, 10u64)
+    let ids: Vec<str> = Vec.new()
+    for pair in touched {
+        ids.push(pair.0.clone())
+    }
+    assert !ids.contains("c")
+    let ic = w.find("c") ?? 0u64
+    assert w.lights[ic].desired.brightness == 20u8
+    assert w.link_of("c") is .None
+}
+
+test "a scene survives an absent lamp and re-forms when it returns" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let scene = w.capture_scene()
+    let ib = w.find("b") ?? 0u64
+    let vanished = w.lights.try_remove(ib)
+    let _ = w.apply_scene(scene, 10u64)
+    assert w.link_of("a") is .None
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.brightness == 40u8
+    if vanished is .Some(v) {
+        w.lights.push(v)
+    }
+    let _ = w.apply_scene(scene, 20u64)
+    let gang = w.link_of("a") ?? gaffer.core.link.Link.mirror([])
+    assert gang.contains("b")
+    let ib2 = w.find("b") ?? 0u64
+    assert w.lights[ib2].desired.brightness == 60u8
+}
+
+test "applying a scene twice changes nothing observable the second time" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let scene = w.capture_scene()
+    let _ = w.apply(Target.Select { selector: gaffer.core.selector.Selector.All }, patch_brightness_set(5), 0u64)
+    let first = w.apply_scene(scene, 10u64)
+    let mut_first = false
+    for pair in first {
+        if Changed.any(pair.1) {
+            mut_first = true
+        }
+    }
+    assert mut_first
+    let second = w.apply_scene(scene, 20u64)
+    for pair in second {
+        assert !Changed.any(pair.1)
+    }
+    assert w.links.len() == 1u64
+}
+
+test "back returns the desk to before the last thing that moved it" {
+    let w = two_world()
+    let _ = w.apply(Target.Select { selector: gaffer.core.selector.Selector.All }, patch_brightness_set(90), 0u64)
+    let changes_opt = w.back(10u64)
+    assert changes_opt is .Some(_)
+    if changes_opt is .Some(changes) {
+        assert changes.len() == 2u64
+    }
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 40u8
+    assert w.lights[ib].desired.brightness == 60u8
+    assert w.back(20u64) is .None
+}
+
+test "a drag is one thing to go back over and a no-op is not remembered" {
+    let w = two_world()
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(42), 0u64)
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(45), 100u64)
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 200u64)
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(58), 300u64)
+    let _ = w.back(400u64)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.brightness == 40u8
+    assert w.back(500u64) is .None
+}
+
+test "going back again goes further back and history is bounded" {
+    let w = two_world()
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(70), 0u64)
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(10), 2_000_000_000u64)
+    let _ = w.back(3_000_000_000u64)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.brightness == 70u8
+    let _ = w.back(4_000_000_000u64)
+    assert w.lights[ia].desired.brightness == 40u8
+
+    let w2 = two_world()
+    let step = 0u64
+    while step < 40u64 {
+        let v = (10u64 + step % 70u64).to_i32()
+        let _ = w2.apply(Target.Id { id: "a" }, patch_brightness_set(v), step * 2_000_000_000u64)
+        step += 1u64
+    }
+    let backs = 0u64
+    let keep = true
+    while keep {
+        if w2.back(step * 2_000_000_000u64) is .None {
+            keep = false
+        } else {
+            backs += 1u64
+        }
+    }
+    assert backs == 16u64
+}
+
+test "back puts gangs back and covers another hand's change" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let ia = w.find("a") ?? 0u64
+    let states: Map<str, gaffer.core.state.LightState> = Map.new()
+    states.insert("a", w.lights[ia].desired)
+    let links: Vec<gaffer.core.link.Link> = Vec.new()
+    let loose = gaffer.core.scene.Scene.capture(states, links)
+    let one_lamp = gaffer.core.scene.Scene {
+        gangs: [],
+        lamps: [gaffer.core.scene.SceneLamp {
+            id: "a",
+            brightness: 5u8,
+            kelvin: loose.lamps[0u64].kelvin,
+            on: loose.lamps[0u64].on
+        }]
+    }
+    let _ = w.apply_scene(one_lamp, 0u64)
+    assert w.link_of("a") is .None
+    let _ = w.back(10u64)
+    assert w.link_of("a") is .Some(_)
+    let ia2 = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia2].desired.brightness == 40u8
+    assert w.lights[ib].desired.brightness == 60u8
+
+    let w2 = two_world()
+    let _ = w2.hear("a", ls(true, 95, 4000), false, 0u64)
+    let ia3 = w2.find("a") ?? 0u64
+    assert w2.lights[ia3].desired.brightness == 95u8
+    let _ = w2.back(10u64)
+    assert w2.lights[ia3].desired.brightness == 40u8
+}
+
+test "a lamp's first word is not a move" {
+    let w = World.new()
+    w.insert(rec("a", "Key Light Left", gaffer.core.state.LightState.default(), false))
+    let _ = w.hear("a", ls(true, 70, 5000), false, 0u64)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.brightness == 70u8
+    assert w.back(10u64) is .None
+}
+
+test "tungsten keeps the chosen temperature while adopting another hand" {
+    let w = World.new()
+    let _ = w.set_option("tungsten", true)
+    let warm = ls(true, 10, 4400)
+    let r = rec("a", "Key Light Left", warm, false)
+    r.reported = .Some(gaffer.core.hand.shown(warm, true))
+    w.insert(r)
+    let ia = w.find("a") ?? 0u64
+    w.hear("a", gaffer.core.hand.shown(warm, true), false, 0u64)
+    assert w.lights[ia].desired == warm
+    w.hear("a", ls(true, 70, 5600), false, 10u64)
+    assert w.lights[ia].desired.brightness == 70u8 && w.lights[ia].desired.kelvin == 5600u16
+    assert w.lights[ia].sent == .Some(ls(true, 70, 5600))
+
+    let w2 = World.new()
+    let _ = w2.set_option("tungsten", true)
+    let r2 = rec("a", "Key Light Left", warm, false)
+    r2.reported = .None
+    w2.insert(r2)
+    let ia2 = w2.find("a") ?? 0u64
+    w2.lights[ia2].reported = .None
+    w2.hear("a", ls(true, 70, 5600), true, 0u64)
+    assert w2.lights[ia2].online()
+    assert w2.lights[ia2].desired == warm
+
+    let w3 = World.new()
+    let _ = w3.set_option("tungsten", true)
+    w3.insert(rec("a", "Key Light Left", warm, false))
+    let ia3 = w3.find("a") ?? 0u64
+    w3.lights[ia3].dirty_since_ns = .Some(0u64)
+    w3.hear("a", ls(true, 70, 5600), false, 10u64)
+    assert w3.lights[ia3].desired == warm
+}
+
+test "after a restart the remembered temperature comes back only if borne out" {
+    let w = World.new()
+    let _ = w.set_option("tungsten", true)
+    w.set_tops([("a", 4400u16)])
+    w.insert(rec("a", "Key Light Left", gaffer.core.state.LightState.default(), false))
+    let ia = w.find("a") ?? 0u64
+    w.lights[ia].reported = .None
+    let warm = ls(true, 10, 4400)
+    let _ = w.hear("a", gaffer.core.hand.shown(warm, true), false, 0u64)
+    assert w.lights[ia].desired == warm
+    let _ = w.hear("a", ls(true, 10, 6500), false, 10u64)
+    assert w.lights[ia].desired.kelvin == 6500u16
+}
+
+test "tungsten switch owes each lamp a write and announces nothing observable" {
+    let w = two_world()
+    let before = w.group_state()
+    assert w.set_option("tungsten", true) == .Some(true)
+    w.owe_all(0u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].dirty_since_ns is .Some(_)
+    assert w.lights[ib].dirty_since_ns is .Some(_)
+    assert w.group_state() == before
+    assert w.set_option("tungsten", true) == .Some(false)
+    assert w.set_option("strobe", true) is .None
+}
+
+test "with nothing switched on hearing ignores reciprocal rounding artifacts" {
+    let w = two_world()
+    let ia = w.find("a") ?? 0u64
+    w.lights[ia].desired.kelvin = 4200u16
+    w.hear("a", ls(true, 40, 4202), false, 0u64)
+    assert w.lights[ia].desired.kelvin == 4200u16
+    w.hear("a", ls(true, 55, 4400), false, 10u64)
+    assert w.lights[ia].desired == ls(true, 55, 4400)
+}
+
+test "with nothing switched on a command waits out the debounce" {
+    let w = two_world()
+    let now = 0u64
+    let _ = ask(mut w, "a", patch_brightness_set(80), now)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].flight.len() == 0u64
+    assert w.take_due(now, DEBOUNCE_NS).len() == 0u64
+    let due = w.take_due(now + DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert due.len() == 1u64
+    assert due[0u64].state == ls(true, 80, 4000)
+    assert w.take_due(now + 5_000_000_000u64, DEBOUNCE_NS).len() == 0u64
+}
+
+test "a fade is a move whose first write leaves at once and arrives exactly" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let now = 0u64
+    let _ = ask(mut w, "a", patch_brightness_set(90), now)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].dirty_since_ns is .None
+    assert w.lights[ia].flight.len() > 3u64
+    assert w.next_due(DEBOUNCE_NS) == .Some(now)
+    let first = w.take_due(now, DEBOUNCE_NS)
+    assert first.len() == 1u64
+    assert first[0u64].state.brightness > 40u8 && first[0u64].state.brightness < 90u8
+    assert w.lights[ia].desired.brightness == 90u8
+
+    let sent: Vec<Push> = Vec.new()
+    let at = now
+    let keep = true
+    while keep {
+        match w.next_due(DEBOUNCE_NS) {
+            .Some(due) => {
+                at = due
+                let pushes = w.take_due(at, DEBOUNCE_NS)
+                for p in pushes {
+                    sent.push(p.clone())
+                }
+            },
+            .None => keep = false
+        }
+    }
+    assert sent.len() > 0u64 && sent.len() <= 10u64
+    assert sent[sent.len() - 1u64].state.brightness == 90u8
+    let ok_seq = true
+    for i in 1..sent.len() {
+        if sent[i].seq != sent[i - 1u64].seq + 1u64 {
+            ok_seq = false
+        }
+    }
+    assert ok_seq
+    assert !w.lights[ia].busy()
+    assert w.take_due(at + 60_000_000_000u64, DEBOUNCE_NS).len() == 0u64
+}
+
+test "the middle of a move is not mistaken for another hand" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let ia = w.find("a") ?? 0u64
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    let first = w.take_due(0u64, DEBOUNCE_NS)
+    assert first.len() == 1u64
+    let _ = w.hear("a", first[0u64].state, false, 0u64)
+    assert w.lights[ia].desired.brightness == 90u8
+}
+
+test "a new command mid move continues from where the light is" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    let first = w.take_due(0u64, DEBOUNCE_NS)
+    let _ = ask(mut w, "a", patch_brightness_set(5), 500_000_000u64)
+    let next = w.take_due(500_000_000u64, DEBOUNCE_NS)
+    assert next.len() == 1u64
+    assert next[0u64].state.brightness < first[0u64].state.brightness
+}
+
+test "a hand already moving is followed not eased" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let _ = ask(mut w, "a", patch_brightness_set(60), 0u64)
+    let _ = w.take_due(0u64, DEBOUNCE_NS)
+    let asked = ask(mut w, "a", patch_brightness_set(62), 80_000_000u64)
+    let followed = asked.clone()
+    w.set_out(asked, followed, 80_000_000u64, false)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].flight.len() == 0u64
+    let due = w.take_due(80_000_000u64 + DEBOUNCE_NS, DEBOUNCE_NS)
+    assert due.len() == 1u64 && due[0u64].state.brightness == 62u8
+}
+
+test "a gang moves as one with its spacing kept on the way" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let _ = w.link(["a", "b"])
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    let spacing = w.lights[ia].desired.brightness.to_i32() - w.lights[ib].desired.brightness.to_i32()
+    let _ = ask(mut w, "a", patch_brightness_by(30), 0u64)
+    assert w.lights[ia].flight.len() == w.lights[ib].flight.len()
+    for i in 0..w.lights[ia].flight.len() {
+        assert w.lights[ia].flight[i].at_ns == w.lights[ib].flight[i].at_ns
+        let diff = w.lights[ia].flight[i].state.brightness.to_i32()
+            - w.lights[ib].flight[i].state.brightness.to_i32()
+        assert diff == spacing
+    }
+}
+
+test "a lamp never heard from is not planned for" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let ia = w.find("a") ?? 0u64
+    w.lights[ia].reported = .None
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    assert w.lights[ia].flight.len() == 0u64
+    assert w.take_due(1_000_000_000u64, DEBOUNCE_NS).len() == 1u64
+}
+
+test "soft switch drops holds an ember and goes; on catches at floor" {
+    let w = two_world()
+    let _ = w.set_option("soft-switch", true)
+    let _ = ask(mut w, "a", patch_power(.Off), 0u64)
+    let sent = play_flight(mut w, "a", )
+    assert sent == [(true, 7u8), (true, 3u8), (false, 40u8)]
+    let ia = w.find("a") ?? 0u64
+    assert !w.lights[ia].busy()
+    let _ = ask(mut w, "a", patch_power(.On), 5_000_000_000u64)
+    let on_sent = play_flight(mut w, "a", )
+    assert on_sent.len() > 0u64
+    assert on_sent[0u64] == (true, 3u8)
+    assert on_sent[on_sent.len() - 1u64] == (true, 40u8)
+}
+
+test "a soft switch does not ease brightness and switch remains soft when followed" {
+    let w = two_world()
+    let _ = w.set_option("soft-switch", true)
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].flight.len() == 0u64
+    let changes = w.apply(Target.Id { id: "a" }, patch_power(.Off), 10u64)
+    let ids: Vec<str> = Vec.new()
+    for pair in changes {
+        ids.push(pair.0.clone())
+    }
+    let followed = ids.clone()
+    w.set_out(ids, followed, 10u64, false)
+    assert w.lights[ia].flight.len() == 3u64
+}
+
+test "switched back on during the ember the lamp comes up from there" {
+    let w = two_world()
+    let _ = w.set_option("soft-switch", true)
+    let _ = w.set_option("fade", true)
+    let _ = ask(mut w, "a", patch_power(.Off), 0u64)
+    let _ = w.take_due(0u64, DEBOUNCE_NS)
+    let _ = ask(mut w, "a", patch_power(.On), 60_000_000u64)
+    let sent = play_flight(mut w, "a")
+    let all_on = true
+    for pair in sent {
+        if !pair.0 {
+            all_on = false
+        }
+    }
+    assert all_on
+    assert sent[sent.len() - 1u64] == (true, 40u8)
+}
+
+test "in turn cues rise first and groups move in turn" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let _ = w.set_option("in-turn", true)
+    let _ = ask(mut w, "a", patch_brightness_set(10), 0u64)
+    let _ = ask(mut w, "b", patch_brightness_set(90), 0u64)
+    let both = ["a", "b"]
+    w.set_out(both, [], 0u64, true)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ib].flight[0u64].at_ns == 0u64
+    assert w.lights[ia].flight[0u64].at_ns == 180_000_000u64
+
+    let w2 = two_world()
+    let _ = w2.set_option("fade", true)
+    let _ = w2.set_option("in-turn", true)
+    let _ = ask(mut w2, "a", patch_brightness_set(10), 0u64)
+    let _ = ask(mut w2, "b", patch_brightness_set(90), 0u64)
+    w2.set_out(["a", "b"], [], 0u64, false)
+    let ia2 = w2.find("a") ?? 0u64
+    let ib2 = w2.find("b") ?? 0u64
+    assert w2.lights[ia2].flight[0u64].at_ns == 0u64
+    assert w2.lights[ib2].flight[0u64].at_ns == 0u64
+}
+
+test "in-turn alone holds the second lamp back and still groups a gang" {
+    let w = two_world()
+    let _ = w.set_option("in-turn", true)
+    let _ = ask(mut w, "a", patch_brightness_set(10), 0u64)
+    let _ = ask(mut w, "b", patch_brightness_set(90), 0u64)
+    w.set_out(["a", "b"], [], 0u64, true)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ib].flight[0u64].at_ns == 0u64
+    assert w.lights[ia].flight[0u64].at_ns == 180_000_000u64
+    assert w.lights[ia].flight.len() == 1u64
+
+    let w2 = two_world()
+    let _ = w2.set_option("in-turn", true)
+    let _ = ask(mut w2, "a", patch_brightness_set(10), 0u64)
+    let _ = ask(mut w2, "b", patch_brightness_set(90), 0u64)
+    w2.set_out(["a", "b"], [], 0u64, false)
+    let ia2 = w2.find("a") ?? 0u64
+    let ib2 = w2.find("b") ?? 0u64
+    assert w2.lights[ia2].flight.len() == 0u64 && w2.lights[ib2].flight.len() == 0u64
+
+    let w3 = two_world()
+    let _ = w3.set_option("fade", true)
+    let _ = w3.set_option("in-turn", true)
+    let _ = w3.link(["a", "b"])
+    let changes = w3.apply(Target.Id { id: "a" }, patch_brightness_set(70), 0u64)
+    let ids: Vec<str> = Vec.new()
+    for pair in changes {
+        ids.push(pair.0.clone())
+    }
+    w3.set_out(ids, [], 0u64, true)
+    let ia3 = w3.find("a") ?? 0u64
+    let ib3 = w3.find("b") ?? 0u64
+    assert w3.lights[ia3].flight[0u64].at_ns == 0u64
+    assert w3.lights[ib3].flight[0u64].at_ns == 0u64
+}
+
+test "nod dips once and respects rest and busy" {
+    let w = two_world()
+    let asked = ["a", "b"]
+    let blink = w.nod(asked, 0u64)
+    assert blink.len() == 2u64
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].flight.len() == 0u64
+
+    let w2 = two_world()
+    let _ = w2.set_option("nod", true)
+    let blink2 = w2.nod(["a"], 0u64)
+    assert blink2.len() == 0u64
+    let played = play_flight(mut w2, "a")
+    assert played == [(true, 24u8), (true, 33u8), (true, 40u8)]
+    let ia2 = w2.find("a") ?? 0u64
+    assert w2.lights[ia2].sent == .Some(ls(true, 40, 4000))
+    assert !w2.lights[ia2].busy()
+    let blink_soon = w2.nod(["a"], 600_000_000u64)
+    assert blink_soon.len() == 0u64
+    assert w2.lights[ia2].flight.len() == 0u64
+    let blink_later = w2.nod(["a"], 1_100_000_000u64)
+    assert blink_later.len() == 0u64
+    assert w2.lights[ia2].flight.len() > 0u64
+
+    let w3 = two_world()
+    let _ = w3.set_option("nod", true)
+    let ia3 = w3.find("a") ?? 0u64
+    w3.lights[ia3].reported = .Some(ls(false, 40, 4000))
+    assert w3.nod(["a"], 0u64) == ["a"]
+}
+
+test "reduced motion goes straight there and never glares on" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    assert w.set_still(true)
+    assert !w.set_still(true)
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    let due = w.take_due(0u64, DEBOUNCE_NS)
+    assert due.len() == 1u64 && due[0u64].state.brightness == 90u8
+    let ia = w.find("a") ?? 0u64
+    assert !w.lights[ia].busy()
+
+    let w2 = two_world()
+    let _ = w2.set_option("soft-switch", true)
+    let _ = w2.set_still(true)
+    let _ = ask(mut w2, "a", patch_power(.Off), 0u64)
+    let off_sent = play_flight(mut w2, "a")
+    assert off_sent == [(false, 40u8)]
+    let _ = ask(mut w2, "a", patch_power(.On), 5_000_000_000u64)
+    let on_sent = play_flight(mut w2, "a")
+    assert on_sent == [(true, 3u8), (true, 40u8)]
+}
+
+test "three-strike offline hysteresis keeps last report until the third failure" {
+    let w = two_world()
+    let ia = w.find("a") ?? 0u64
+    w.on_refresh_error("a", "connect refused", 1u64)
+    assert w.lights[ia].online()
+    assert w.lights[ia].consecutive_failures == 1u8
+    assert w.lights[ia].last_error == "connect refused"
+    w.on_refresh_error("a", "connect refused", 2u64)
+    assert w.lights[ia].online()
+    assert w.lights[ia].consecutive_failures == 2u8
+    w.on_refresh_error("a", "connect refused", 3u64)
+    assert !w.lights[ia].online()
+    assert w.lights[ia].reported is .None
+    assert w.lights[ia].consecutive_failures == 3u8
+    // Recovery resets strikes and marks accessory-info stale for immediate re-init.
+    w.lights[ia].info_fetched = true
+    let recovered = w.hear("a", ls(true, 40, 4000), false, 4u64)
+    assert recovered
+    assert w.lights[ia].online()
+    assert w.lights[ia].consecutive_failures == 0u8
+    assert w.lights[ia].last_error == ""
+    assert !w.lights[ia].info_fetched
+}
+
+test "push failure retries with exponential backoff and success resets it" {
+    let w = two_world()
+    let _ = ask(mut w, "a", patch_brightness_set(80), 0u64)
+    let due = w.take_due(DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert due.len() == 1u64
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].pushes == 1u64
+    let fail_at = 1_000_000_000u64
+    w.on_push_error("a", "push refused", fail_at)
+    assert w.lights[ia].retry_count == 1u8
+    assert w.lights[ia].retry_at_ns == .Some(fail_at + 250_000_000u64)
+    assert w.lights[ia].dirty_since_ns == .Some(fail_at)
+    assert w.take_due(fail_at + 100_000_000u64, DEBOUNCE_NS).len() == 0u64
+    let second = w.take_due(fail_at + 250_000_000u64, DEBOUNCE_NS)
+    assert second.len() == 1u64 && second[0u64].seq == 2u64
+    let fail2 = fail_at + 250_000_000u64
+    w.on_push_error("a", "push refused", fail2)
+    assert w.lights[ia].retry_count == 2u8
+    assert w.lights[ia].retry_at_ns == .Some(fail2 + 750_000_000u64)
+    assert w.take_due(fail2 + 500_000_000u64, DEBOUNCE_NS).len() == 0u64
+    let third = w.take_due(fail2 + 750_000_000u64, DEBOUNCE_NS)
+    assert third.len() == 1u64 && third[0u64].seq == 3u64
+    let fail3 = fail2 + 750_000_000u64
+    w.on_push_error("a", "push refused", fail3)
+    assert w.lights[ia].retry_count == 3u8
+    assert w.lights[ia].retry_at_ns == .Some(fail3 + 2_000_000_000u64)
+    w.on_push_ok("a")
+    assert w.lights[ia].retry_count == 0u8
+    assert w.lights[ia].retry_at_ns is .None
+}
+
+test "push failure cancels an in-flight move and retries the final intent" {
+    let w = two_world()
+    let _ = w.set_option("fade", true)
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    let first = w.take_due(0u64, DEBOUNCE_NS)
+    assert first.len() == 1u64
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].flight.len() > 0u64
+    w.on_push_error("a", "push refused", 0u64)
+    assert w.lights[ia].flight.len() == 0u64
+    assert w.lights[ia].retry_at_ns == .Some(250_000_000u64)
+    assert w.take_due(100_000_000u64, DEBOUNCE_NS).len() == 0u64
+    let retry = w.take_due(250_000_000u64, DEBOUNCE_NS)
+    assert retry.len() == 1u64
+    assert retry[0u64].state.brightness == 90u8
+    assert w.lights[ia].flight.len() == 0u64
+}
+
+test "push retry success through hear clears backoff and keeps newest intent" {
+    let w = two_world()
+    let _ = ask(mut w, "a", patch_brightness_set(80), 0u64)
+    let _ = w.take_due(DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    let ia = w.find("a") ?? 0u64
+    w.on_push_error("a", "busy", 1_000_000_000u64)
+    let retry = w.take_due(1_500_000_000u64, DEBOUNCE_NS)
+    assert retry.len() == 1u64
+    let pushed_state = retry[0u64].state
+    let partial = PartialState {
+        on: .Some(pushed_state.on),
+        brightness: .Some(pushed_state.brightness),
+        kelvin: .Some(pushed_state.kelvin),
+        color_mode: .Some(.Cct),
+        hue: .None,
+        saturation: .None
+    }
+    let recovered = w.hear_partial("a", partial, false, 1_600_000_000u64)
+    assert !recovered
+    assert w.lights[ia].retry_count == 0u8
+    assert w.lights[ia].retry_at_ns is .None
+    assert w.lights[ia].desired.brightness == 80u8
+}
+
+test "on_found updates routes and migrates static endpoints" {
+    let w = World.new()
+    w.on_found("00005E005301", "192.0.2.10", 9123u16, "Kitchen", "Elgato Key Light MK.2")
+    assert w.lights.len() == 1u64
+    let ia = w.find("00005E005301") ?? 0u64
+    assert w.lights[ia].device_name == "Kitchen"
+    assert w.lights[ia].endpoint.ip == "192.0.2.10"
+    let rev1 = w.revision
+    w.on_found("00005E005301", "192.0.2.11", 9123u16, "Kitchen", "Elgato Key Light MK.2")
+    assert w.lights[ia].endpoint.ip == "192.0.2.11"
+    assert w.revision > rev1
+
+    let w2 = World.new()
+    let added = w2.add_static_device("192.0.2.50", 9123u16, .Some("Static"), 0u64)
+    assert added is .Ok(_)
+    if added is .Ok(id) {
+        assert w2.find(id) is .Some(_)
+    }
+    w2.on_found("AAAABBBBCCCC", "192.0.2.50", 9123u16, "Discovered", "Elgato Key Light")
+    assert w2.lights.len() == 1u64
+    assert w2.find("AAAABBBBCCCC") is .Some(_)
+    assert !w2.lights[0u64].is_static
+}
+
+test "static devices add validate rename hide remove and snapshot" {
+    let w = World.new()
+    assert w.add_static_device("not-an-ip", 9123u16, .None, 0u64) is .Err(_)
+    let added = w.add_static_device("192.0.2.10", 0u16, .Some("Desk Lamp"), 0u64)
+    let id = match added {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert id == "IPC000020AP9123"
+    let ia = w.find(id) ?? 0u64
+    assert w.lights[ia].endpoint.port == 9123u16
+    assert w.lights[ia].name() == "Desk Lamp"
+    assert w.static_devices.len() == 1u64
+    assert w.rename_device(id, "Studio Key")
+    assert w.lights[ia].name() == "Studio Key"
+    assert w.lights[ia].device_name == "Desk Lamp"
+    assert w.set_hidden(id, true)
+    assert w.lights[ia].hidden
+    let desk_hidden = w.to_desk_snapshot("0.4.0", "b", 1i32, false)
+    assert desk_hidden.lights.len() == 0u64
+    let desk_all = w.to_desk_snapshot("0.4.0", "b", 1i32, true)
+    assert desk_all.lights.len() == 1u64
+    assert desk_all.lights[0u64].hidden
+    assert desk_all.lights[0u64].name == "Studio Key"
+    assert desk_all.version == "0.4.0"
+    assert w.remove_device(id)
+    assert w.lights.len() == 0u64
+    assert w.static_devices.len() == 0u64
+    assert !w.remove_device(id)
+}
+
+test "update info battery and settings populate the light view" {
+    let w = World.new()
+    w.on_found("00005E005301", "192.0.2.10", 9123u16, "Lamp", "")
+    let id = "00005E005301"
+    let info = AccessoryInfo {
+        display_name: .Some("Desk Left"),
+        product_name: .Some("Elgato Key Light MK.2"),
+        hardware_board_type: .Some(205u16),
+        firmware_version: .Some("1.0.4"),
+        firmware_build_number: .Some(199u32),
+        serial_number: .Some("SN-1"),
+        led_count: .Some(1u32),
+        wifi: .Some(gaffer.core.settings.WifiInfo { ssid: "Studio", frequency_mhz: 0u32, rssi: -48i32 }),
+        power_info: .None,
+        remote_info: .Some(gaffer.core.settings.RemoteInfo {
+            paired: true,
+            pairing_status: 1u8,
+            broadcast_mode: 0u8
+        })
+    }
+    w.update_info(id, info, 0u64)
+    let ia = w.find(id) ?? 0u64
+    assert w.lights[ia].device_name == "Desk Left"
+    assert w.lights[ia].model == "Elgato Key Light MK.2"
+    assert w.lights[ia].firmware == "1.0.4"
+    assert w.lights[ia].firmware_build == 199u32
+    assert w.lights[ia].serial_number == "SN-1"
+    assert w.lights[ia].board_type == 205u16
+    assert w.lights[ia].caps.kind is gaffer.core.accessory.AccessoryKind.KeyLightMk2
+    assert w.lights[ia].info_fetched
+    w.update_battery(id, gaffer.core.settings.BatteryInfo {
+        power_source: 1u8,
+        level_hundredths: 5000u16,
+        status: 1u8,
+        current_battery_voltage_mv: 3900u32,
+        input_charge_voltage_mv: 5000u32,
+        input_charge_current_ma: 0u32
+    })
+    let s = gaffer.core.settings.LightSettings.default()
+    s.power_on_brightness = 30u8
+    w.update_settings(id, s)
+    let view = w.light_view(ia)
+    assert view.model == "Elgato Key Light MK.2"
+    assert view.wifi is .Some(_)
+    assert view.remote_info is .Some(_)
+    assert view.battery is .Some(_)
+    assert view.settings is .Some(_)
+    if view.battery is .Some(b) {
+        assert b.level_percent() == 50u8
+    }
+    if view.settings is .Some(st) {
+        assert st.power_on_brightness == 30u8
+    }
+}
+
+test "desk snapshot reports group links scenes options counts and revision" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    w.save_scene("on camera")
+    let _ = w.set_option("nod", true)
+    let desk = w.to_desk_snapshot("0.4.0", "gitabc", 123i32, false)
+    assert desk.version == "0.4.0"
+    assert desk.build_id == "gitabc"
+    assert desk.pid == 123i32
+    assert desk.platform == gaffer.ipc.platform_name()
+    assert desk.protocol_version == gaffer.ipc.PROTOCOL_VERSION
+    assert desk.lights.len() == 2u64
+    assert desk.light_count == 2u32
+    assert desk.online_count == 2u32
+    assert desk.links.len() == 1u64
+    assert desk.links[0u64].reference == "a"
+    assert desk.scenes == ["on camera"]
+    assert desk.options.nod
+    assert desk.revision == w.revision
+    assert desk.group.online && desk.group.online_count == 2u32
+    assert desk.group.state.brightness == 50u8
+    let ia = w.find("a") ?? 0u64
+    assert w.light_view(ia).gang is .Some(_)
+    assert !w.light_view(ia).is_group
+    let rev = w.revision
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(45), 5_000_000_000u64)
+    assert w.revision > rev
+}
+
+test "scene previews group gangs first then loose lamps with clamped brightness" {
+    let w = World.new()
+    w.insert(rec("a", "Left", ls(true, 60, 4000), true))
+    w.insert(rec("b", "Right", ls(true, 40, 4000), true))
+    w.insert(rec("c", "Key", ls(true, 70, 5000), true))
+    w.insert(rec("d", "Fill", ls(true, 90, 5000), true))
+    w.insert(rec("e", "Loose", ls(false, 15, 3000), true))
+    let _ = w.link(["a", "b"])
+    let _ = w.set_link_level("a", 5, 0u64)
+    let _ = w.link(["c", "d"])
+    let _ = w.set_link_level("c", 90, 0u64)
+    w.save_scene("mixed")
+    let desk = w.to_desk_snapshot("0.4.0", "b", 1i32, true)
+    assert desk.scenes == ["mixed"]
+    assert desk.scene_previews.len() == 1u64
+    let preview = desk.scene_previews[0u64]
+    assert preview.name == "mixed"
+    assert preview.active
+    assert !preview.drifted
+    assert preview.swatches.len() == 5u64
+    assert preview.swatches[0u64].id == "a"
+    assert preview.swatches[0u64].gang_group == 0i32
+    assert preview.swatches[0u64].brightness == 5u8
+    assert preview.swatches[1u64].id == "b"
+    assert preview.swatches[1u64].gang_group == 0i32
+    assert preview.swatches[1u64].brightness == 0u8
+    assert preview.swatches[2u64].id == "c"
+    assert preview.swatches[2u64].gang_group == 1i32
+    assert preview.swatches[2u64].brightness == 90u8
+    assert preview.swatches[3u64].id == "d"
+    assert preview.swatches[3u64].gang_group == 1i32
+    assert preview.swatches[3u64].brightness == 100u8
+    assert preview.swatches[4u64].id == "e"
+    assert preview.swatches[4u64].gang_group == -1i32
+    assert !preview.swatches[4u64].on
+    assert preview.swatches[4u64].brightness == 15u8
+    assert preview.swatches[4u64].kelvin == 3000u16
+}
+
+test "scene previews track active scene apply drift forget and back" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    w.save_scene("evening")
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(10), 1_000_000_000u64)
+    w.save_scene("late")
+    let desk = w.to_desk_snapshot("0.4.0", "b", 1i32, true)
+    assert desk.scenes == ["evening", "late"]
+    assert desk.scene_previews.len() == 2u64
+    assert !desk.scene_previews[0u64].active
+    assert !desk.scene_previews[0u64].drifted
+    assert desk.scene_previews[1u64].active
+    assert !desk.scene_previews[1u64].drifted
+
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(30), 2_000_000_000u64)
+    let drifted = w.to_desk_snapshot("0.4.0", "b", 1i32, true)
+    assert drifted.scene_previews[1u64].active
+    assert drifted.scene_previews[1u64].drifted
+    assert !drifted.scene_previews[0u64].active
+    assert !drifted.scene_previews[0u64].drifted
+
+    let applied = w.apply_saved_scene("evening", 3_000_000_000u64)
+    assert applied is .Some(_)
+    let after = w.to_desk_snapshot("0.4.0", "b", 1i32, true)
+    assert after.scene_previews[0u64].active
+    assert !after.scene_previews[0u64].drifted
+    assert !after.scene_previews[1u64].active
+    assert !after.scene_previews[1u64].drifted
+
+    assert w.forget_scene("evening")
+    let gone = w.to_desk_snapshot("0.4.0", "b", 1i32, true)
+    assert gone.scenes == ["late"]
+    assert gone.scene_previews.len() == 1u64
+    assert !gone.scene_previews[0u64].active
+
+    w.save_scene("late")
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(33), 4_000_000_000u64)
+    let _ = w.back(5_000_000_000u64)
+    let after_back = w.to_desk_snapshot("0.4.0", "b", 1i32, true)
+    assert !after_back.scene_previews[0u64].active
+    assert !after_back.scene_previews[0u64].drifted
+}
+
+test "revision advances only on observable change" {
+    let w = two_world()
+    let rev0 = w.revision
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(40), 0u64)
+    assert w.revision == rev0
+    let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 1_000_000_000u64)
+    assert w.revision == rev0 + 1u64
+    let rev1 = w.revision
+    let _ = w.rename_device("a", "Left Key")
+    assert w.revision == rev1 + 1u64
+    let rev2 = w.revision
+    let _ = w.rename_device("a", "Left Key")
+    assert w.revision == rev2
+}
+
+test "a rename sanitizes control characters and empty clears it" {
+    let w = two_world()
+    assert w.rename_device("a", "  Key\x07Light  ")
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].custom_name == .Some("KeyLight")
+    assert w.lights[ia].name() == "KeyLight"
+    assert w.rename_device("a", "   ")
+    assert w.lights[ia].custom_name is .None
+    assert w.lights[ia].name() == "Key Light Left"
+}
+
+test "group state aggregation matches core group semantics" {
+    let states: Vec<gaffer.core.state.LightState> = [
+        gaffer.core.state.LightState.hsv(true, 20, 100, 90),
+        gaffer.core.state.LightState.hsv(false, 80, 200, 10)
+    ]
+    let agg = gaffer.core.group.aggregate(states)
+    assert agg is .Some(_)
+    if agg is .Some(a) {
+        assert !a.on
+        assert a.brightness == 50u8
+        assert a.color_mode is .Hsv
+        assert a.hue == 150u16
+        assert a.saturation == 50u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus wire framing
+// ---------------------------------------------------------------------------
+
+test "dbus alignment helpers" {
+    assert align_up(0u64, 8u64) == 0u64
+    assert align_up(1u64, 8u64) == 8u64
+    assert align_up(8u64, 8u64) == 8u64
+    assert align_up(17u64, 4u64) == 20u64
+    assert align_up(5u64, 1u64) == 5u64
+    assert type_alignment(115u8) == 4u64
+    assert type_alignment(111u8) == 4u64
+    assert type_alignment(117u8) == 4u64
+    assert type_alignment(120u8) == 8u64
+    assert type_alignment(103u8) == 1u64
+}
+
+test "dbus hello method call framing is well formed" {
+    let msg = hello_message(1u32)
+    let info = inspect_header(msg) ?? DbusMessageInfo {
+        msg_type: 0u8, flags: 0u8, version: 0u8, body_len: 0u32, serial: 0u32,
+        fields_len: 0u32, header_len: 0u64, total_len: 0u64
+    }
+    assert msg[0u64] == 108u8
+    assert info.msg_type == DBUS_METHOD_CALL
+    assert info.version == 1u8
+    assert info.serial == 1u32
+    assert info.body_len == 0u32
+    assert info.total_len == msg.len()
+    let text = std.text.from_utf8_lossy(msg)
+    assert text.contains("org.freedesktop.DBus")
+    assert text.contains("/org/freedesktop/DBus")
+    assert text.contains("Hello")
+}
+
+test "dbus request name body carries signature and string" {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    push_body_string(mut body, "io.mineiro.gaffer")
+    push_body_u32(mut body, 0u32)
+    assert body.len() == 4u64 + 17u64 + 1u64 + 2u64 + 4u64
+    assert u32_at_le(body.view_of(), 0u64) == .Some(17u32)
+    assert u32_at_le(body.view_of(), 24u64) == .Some(0u32)
+    let msg = request_name_message(2u32, "io.mineiro.gaffer")
+    let info = inspect_header(msg.view_of()) ?? DbusMessageInfo {
+        msg_type: 0u8, flags: 0u8, version: 0u8, body_len: 0u32, serial: 0u32,
+        fields_len: 0u32, header_len: 0u64, total_len: 0u64
+    }
+    assert info.serial == 2u32
+    assert info.body_len == 28u32
+    assert info.total_len == msg.len()
+    let text = std.text.from_utf8_lossy(msg.view_of())
+    assert text.contains("RequestName")
+}
+
+test "dbus signal framing" {
+    let msg = encode_signal(
+        3u32,
+        DbusTarget {
+            path: "/io/mineiro/gaffer",
+            interface: "io.mineiro.gaffer.Manager1",
+            member: "Changed"
+        },
+        "",
+        []
+    )
+    let info = inspect_header(msg.view_of()) ?? DbusMessageInfo {
+        msg_type: 0u8, flags: 0u8, version: 0u8, body_len: 0u32, serial: 0u32,
+        fields_len: 0u32, header_len: 0u64, total_len: 0u64
+    }
+    assert info.msg_type == DBUS_SIGNAL
+    assert info.serial == 3u32
+    assert info.total_len == msg.len()
+    let text = std.text.from_utf8_lossy(msg.view_of())
+    assert text.contains("/io/mineiro/gaffer")
+    assert text.contains("Manager1")
+    assert text.contains("Changed")
+}
+
+test "dbus method return framing carries reply serial" {
+    let msg = encode_method_return(4u32, 7u32, "", [])
+    let info = inspect_header(msg.view_of()) ?? DbusMessageInfo {
+        msg_type: 0u8, flags: 0u8, version: 0u8, body_len: 0u32, serial: 0u32,
+        fields_len: 0u32, header_len: 0u64, total_len: 0u64
+    }
+    assert info.msg_type == DBUS_METHOD_RETURN
+    assert info.serial == 4u32
+    assert info.total_len == msg.len()
+    assert msg.len() > 16u64
+}
+
+test "sasl external command hex encodes uid" {
+    assert sasl_external_command(1000u32) == "AUTH EXTERNAL 31303030\r\n"
+    assert sasl_external_command(0u32) == "AUTH EXTERNAL 30\r\n"
+    match parse_sasl_line("OK deadbeef") {
+        .Ok { guid } => assert guid == "deadbeef",
+        _ => assert false
+    }
+    match parse_sasl_line("REJECTED EXTERNAL") {
+        .Rejected { message } => assert message == "EXTERNAL",
+        _ => assert false
+    }
+    assert parse_sasl_line("ERROR") is .Error
+    match parse_sasl_line("DATA") {
+        .Unknown { .. } => assert true,
+        _ => assert false
+    }
+    match parse_sasl_line("DATA abc") {
+        .Data { payload } => assert payload == "abc",
+        _ => assert false
+    }
+}
+
+test "session address parsing handles unix paths and percent decoding" {
+    assert parse_session_address("unix:path=/run/user/1000/bus") == .Some("/run/user/1000/bus")
+    assert parse_session_address("unix:path=/tmp/a%2Fb,guid=xyz") == .Some("/tmp/a/b")
+    assert parse_session_address("tcp:host=localhost,port=1234;unix:path=/tmp/bus,guid=1") == .Some("/tmp/bus")
+    assert parse_session_address("tcp:host=localhost,port=1234") is .None
+    assert percent_decode("a%20b%2Fc") == "a b/c"
+    assert percent_decode("bad%ZZ") == "bad%ZZ"
+}
+
+// ---------------------------------------------------------------------------
+// CLI and live IPC server
+// ---------------------------------------------------------------------------
+
+test "cli args parse flags values devices and environment defaults" {
+    provide { std.sys.Env.Test } {
+        let a = parse_args(["--version"], "/tmp/s.sock", "/tmp/c.toml")
+        assert a.version
+        assert a.socket_path == "/tmp/s.sock"
+        assert a.config_path == "/tmp/c.toml"
+        assert a.error.is_empty()
+
+        let args: Vec<str> = [
+            "--socket", "/run/gaffer.sock",
+            "--config", "/etc/gaffer.toml",
+            "--device", "192.0.2.10",
+            "--device", "192.0.2.11:9124",
+            "--mdns-port", "15353",
+            "--no-mdns"
+        ]
+        let b = parse_args(args, "/tmp/s.sock", "/tmp/c.toml")
+        assert b.error.is_empty()
+        assert b.socket_path == "/run/gaffer.sock"
+        assert b.config_path == "/etc/gaffer.toml"
+        assert b.mdns_port == 15353u16
+        assert b.no_mdns
+        assert b.devices.len() == 2u64
+        assert b.devices[0u64].address == "192.0.2.10"
+        assert b.devices[0u64].port == 9123u16
+        assert b.devices[1u64].address == "192.0.2.11"
+        assert b.devices[1u64].port == 9124u16
+
+        let bad_device = parse_args(["--device", "not-an-ip"], "/tmp/s.sock", "/tmp/c.toml")
+        assert !bad_device.error.is_empty()
+        let bad_port = parse_args(["--device", "192.0.2.10:0"], "/tmp/s.sock", "/tmp/c.toml")
+        assert !bad_port.error.is_empty()
+        let bad_flag = parse_args(["--nope"], "/tmp/s.sock", "/tmp/c.toml")
+        assert !bad_flag.error.is_empty()
+        let missing = parse_args(["--socket"], "/tmp/s.sock", "/tmp/c.toml")
+        assert !missing.error.is_empty()
+        let bad_mdns = parse_args(["--mdns-port", "99999"], "/tmp/s.sock", "/tmp/c.toml")
+        assert !bad_mdns.error.is_empty()
+
+        std.sys.Env.Test.set("GAFFER_MDNS_PORT", "15354")
+        std.sys.Env.Test.set("GAFFER_NO_MDNS", "1")
+        let env_args: Vec<str> = []
+        let c = parse_args(env_args, "/tmp/s.sock", "/tmp/c.toml")
+        assert c.mdns_port == 15354u16
+        assert c.no_mdns
+    }
+}
+
+test "build id reads GAFFER_BUILD_ID or falls back to the crate version" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("GAFFER_BUILD_ID")
+        assert build_id() == "blood-${gaffer.core.VERSION}"
+        std.sys.Env.Test.set("GAFFER_BUILD_ID", "gaffer-0.4.0-1.fc41")
+        assert build_id() == "gaffer-0.4.0-1.fc41"
+    }
+}
+
+test "socket binding rejects a live listener and removes a stale socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "g")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock = dir.join("s")?
+        let first = bind_server_socket(sock)
+        match first {
+            .Ok(raw) => {
+                assert raw >= 0i32
+                let st = std.sys.Fs.lstat(sock)?
+                assert (st.mode & 1016u16) == 384u16
+                let second = bind_server_socket(sock)
+                assert second is .Err(_)
+                close_raw_net(raw)
+                // Entry exists but no one listens: second bind cleans it up.
+                let third = bind_server_socket(sock)
+                match third {
+                    .Ok(raw3) => {
+                        assert raw3 >= 0i32
+                        close_raw_net(raw3)
+                    },
+                    .Err(_) => assert false
+                }
+            },
+            .Err(_) => assert false
+        }
+        let _ = try {
+            std.sys.Fs.remove(sock)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn connect_ready(path: str) -> gaffer.ipc.Client needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock
+} fails { gaffer.ipc.IpcError } {
+    let attempt = 0u64
+    while attempt < 400u64 {
+        attempt += 1u64
+        let connected: Option<gaffer.ipc.Client> = try {
+            .Some(gaffer.ipc.Client.connect(path)?)
+        } catch {
+            gaffer.ipc.IpcError.NotRunning { .. } => .None,
+            gaffer.ipc.IpcError.ConnectFailed { .. } => .None,
+            e => fail e
+        }
+        match move connected {
+            .Some(c) => return c,
+            .None => ()
+        }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    fail gaffer.ipc.IpcError.NotRunning { path: path.clone() }
+}
+
+priv fn test_join_daemon(move t: std.tasks.Task<u8, std.tasks.NoError>) needs { std.tasks.Tasks } {
+    let code = std.tasks.Task.join_ok<u8>(move t)
+    assert code == 0u8
+}
+
+test "live unix ipc server round trips ping add device desk set state subscribe and shutdown" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "g")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = dir.join("s")?
+        let cfg_path = dir.join("c")?
+        let listener = bind_server_socket(sock_path)
+        let listener_raw = match listener {
+            .Ok(raw) => raw,
+            .Err(_) => {
+                assert false
+                -1i32
+            }
+        }
+        scope {
+            let daemon_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                run_test_ipc_loop(listener_raw, cfg_path)
+            }
+            defer test_join_daemon(move daemon_task)
+            let c = connect_ready(sock_path)?
+            defer gaffer.ipc.Client.close(move c)
+            c.ping()?
+            let version = c.get_version()?
+            assert version.version == gaffer.core.VERSION
+            assert version.protocol_version == gaffer.ipc.PROTOCOL_VERSION
+            assert version.platform == gaffer.ipc.platform_name()
+            assert version.pid > 0i32
+
+            let desk0 = c.add_device("127.0.0.1", 1u16, .Some("Test Lamp"))?
+            assert desk0.lights.len() == 1u64
+            assert desk0.lights[0u64].name == "Test Lamp"
+            assert desk0.lights[0u64].address == "127.0.0.1"
+            assert !desk0.lights[0u64].online
+
+            let desk1 = c.get_desk(false)?
+            assert desk1.lights.len() == 1u64
+            assert desk1.revision >= desk0.revision
+
+            let tokens: Vec<str> = ["on", "55%", "4200k"]
+            let desk2 = c.set_state("Test Lamp", move tokens)?
+            assert desk2.lights[0u64].state.on
+            assert desk2.lights[0u64].state.brightness == 55u8
+            assert desk2.lights[0u64].state.kelvin == 4200u16
+
+            let (sub, sub_desk) = gaffer.ipc.Subscription.connect(sock_path)?
+            defer gaffer.ipc.Subscription.close(move sub)
+            assert sub_desk.lights.len() == 1u64
+            let tokens2: Vec<str> = ["60%"]
+            let desk3 = c.set_state("Test Lamp", move tokens2)?
+            assert desk3.lights[0u64].state.brightness == 60u8
+
+            let got_snapshot = false
+            let tries = 0u64
+            while !got_snapshot && tries < 20u64 {
+                tries += 1u64
+                let ev = sub.next_event()?
+                match ev {
+                    .Snapshot { desk } => {
+                        if desk.revision > sub_desk.revision {
+                            assert desk.lights.len() == 1u64
+                            assert desk.lights[0u64].state.brightness == 60u8
+                            got_snapshot = true
+                        }
+                    },
+                    .Error { .. } => (),
+                    .Shutdown => ()
+                }
+            }
+            assert got_snapshot
+            c.shutdown()?
+        }
+    }
+}
+
+test "live unix ipc server handles the whole request surface" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "g")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = dir.join("s")?
+        let cfg_path = dir.join("c")?
+        let listener_raw = match bind_server_socket(sock_path) {
+            .Ok(raw) => raw,
+            .Err(_) => {
+                assert false
+                -1i32
+            }
+        }
+        scope {
+            let daemon_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                run_test_ipc_loop(listener_raw, cfg_path)
+            }
+            defer test_join_daemon(move daemon_task)
+            let c = connect_ready(sock_path)?
+            defer gaffer.ipc.Client.close(move c)
+
+            let d0 = c.add_device("127.0.0.1", 1u16, .Some("A"))?
+            assert d0.lights.len() == 1u64
+            let d1 = c.add_device("127.0.0.1", 2u16, .Some("B"))?
+            assert d1.lights.len() == 2u64
+            let v = c.get_version()?
+            assert v.protocol_version == gaffer.ipc.PROTOCOL_VERSION
+            let one = c.get_light("A")?
+            assert one.name == "A"
+            let singleton = c.get_light("A")?
+            assert !singleton.is_group
+
+            let linked = c.link(["A", "B"], false)?
+            assert linked.links.len() == 1u64
+            let level = c.get_link_level("A")?
+            assert level >= 0i32
+            let driven = c.set_link_level("A", 30)?
+            assert driven.lights.len() == 2u64
+            let mirrored = c.set_link_mode("A", "mirror")?
+            assert mirrored.links.len() == 1u64
+            let offset = c.set_link_mode("A", "offset")?
+            assert offset.links.len() == 1u64
+
+            let patch = gaffer.core.state.StatePatch {
+                brightness: .Some(.By { delta: 5 }),
+                ..gaffer.core.state.StatePatch.empty()
+            }
+            let patched = c.apply_patch("A", patch)?
+            assert patched.lights.len() == 2u64
+            let alone = c.set_brightness_alone(one.id, 50u8)?
+            assert alone.lights.len() == 2u64
+            let refreshed = c.refresh("all")?
+            assert refreshed.lights.len() == 2u64
+            let identified = c.identify("A")?
+            assert identified.len() >= 1u64
+            c.rescan()?
+
+            let settings = c.get_settings("A")?
+            assert settings.power_on_brightness <= 100u8
+            let settings_patch = gaffer.core.settings.SettingsPatch {
+                power_on_brightness: .Some(30u8),
+                ..gaffer.core.settings.SettingsPatch.empty()
+            }
+            let updated = c.update_settings("A", settings_patch)?
+            assert updated.power_on_brightness == 30u8
+
+            c.rename_device("A", "Renamed")?
+            let renamed = c.get_desk(false)?
+            assert renamed.lights[0u64].name == "Renamed"
+            c.set_hidden("B", true)?
+            let hidden = c.get_desk(false)?
+            assert hidden.lights.len() == 1u64
+            let shown = c.get_desk(true)?
+            assert shown.lights.len() == 2u64
+
+            let unlinked = c.unlink("Renamed")?
+            assert unlinked.links.len() == 0u64
+            c.save_scene("evening")?
+            let applied = c.apply_scene("evening")?
+            assert applied.lights.len() == 2u64
+            let went_back = c.back()?
+            assert went_back.desk.lights.len() == 2u64
+            c.set_option("nod", true)?
+            c.set_option("nod", false)?
+            c.delete_scene("evening")?
+            c.remove_device("B")?
+            let final_desk = c.get_desk(true)?
+            assert final_desk.lights.len() == 1u64
+            c.shutdown()?
+        }
+    }
+}

@@ -1,0 +1,178 @@
+namespace gaffer.core.state
+
+priv fn base() -> LightState {
+    LightState.cct(false, 50, 4000)
+}
+
+test "an empty patch changes nothing" {
+    let empty = StatePatch.empty()
+    assert empty.is_empty()
+    assert StatePatch.apply(empty, base()) == base()
+}
+
+test "setting brightness leaves power alone" {
+    let patch = StatePatch { brightness: .Some(.Set { value: 42 }) }
+    let next = StatePatch.apply(patch, base())
+    assert next.brightness == 42
+    assert !next.on
+    assert next.kelvin == base().kelvin
+}
+
+test "toggle reads the base state" {
+    let off_patch = StatePatch.with_power(.Toggle)
+    assert StatePatch.apply(off_patch, base()).on
+    let on_state = LightState { on: true, ..base() }
+    assert !StatePatch.apply(off_patch, on_state).on
+}
+
+test "relative adjustments accumulate from the base" {
+    let up = StatePatch { brightness: .Some(.By { delta: 10 }) }
+    assert StatePatch.apply(up, base()).brightness == 60
+    let down = StatePatch { brightness: .Some(.By { delta: -10 }) }
+    assert StatePatch.apply(down, base()).brightness == 40
+}
+
+test "relative adjustments saturate at the bounds" {
+    let dim = LightState { brightness: 5, ..base() }
+    let down = StatePatch { brightness: .Some(.By { delta: -40 }) }
+    assert StatePatch.apply(down, dim).brightness == 0
+
+    let bright = LightState { brightness: 95, ..base() }
+    let up = StatePatch { brightness: .Some(.By { delta: 40 }) }
+    assert StatePatch.apply(up, bright).brightness == 100
+}
+
+test "kelvin is clamped to the hardware range" {
+    let high = StatePatch { kelvin: .Some(.Set { value: 9000 }) }
+    assert StatePatch.apply(high, base()).kelvin == gaffer.core.color.MAX_KELVIN
+    let low = StatePatch { kelvin: .Some(.Set { value: 1000 }) }
+    assert StatePatch.apply(low, base()).kelvin == gaffer.core.color.MIN_KELVIN
+    let down = StatePatch { kelvin: .Some(.By { delta: -5000 }) }
+    assert StatePatch.apply(down, base()).kelvin == gaffer.core.color.MIN_KELVIN
+}
+
+test "a full patch moves every field at once" {
+    let patch = StatePatch {
+        power: .Some(.On),
+        brightness: .Some(.Set { value: 42 }),
+        kelvin: .Some(.Set { value: 4200 })
+    }
+    assert StatePatch.apply(patch, base()) == LightState.cct(true, 42, 4200)
+}
+
+test "extreme deltas do not overflow" {
+    let bright = Adjust.apply(.By { delta: std.i32.MAX }, 50, 0, 100)
+    assert bright == 100
+    let dim = Adjust.apply(.By { delta: std.i32.MIN }, 50, 0, 100)
+    assert dim == 0
+    let patch = StatePatch { brightness: .Some(.By { delta: std.i32.MAX }) }
+    assert StatePatch.apply(patch, base()).brightness == 100
+    let patch_k = StatePatch { kelvin: .Some(.By { delta: std.i32.MIN }) }
+    assert StatePatch.apply(patch_k, base()).kelvin == gaffer.core.color.MIN_KELVIN
+}
+
+test "light state constructors and clamping" {
+    let d = LightState.default()
+    assert !d.on
+    assert d.brightness == 20
+    assert d.kelvin == 4000
+    assert d.color_mode == .Cct
+    assert d.hue == 0
+    assert d.saturation == 0
+
+    let c = LightState.cct(true, 42, 4200)
+    assert c.on && c.brightness == 42 && c.kelvin == 4200 && c.color_mode == .Cct
+
+    let h = LightState.hsv(true, 64, 200, 75)
+    assert h.on && h.brightness == 64 && h.color_mode == .Hsv
+    assert h.hue == 200 && h.saturation == 75 && h.kelvin == 4000
+
+    let wild = LightState {
+        on: true,
+        brightness: 200,
+        kelvin: 9000,
+        color_mode: .Hsv,
+        hue: 500,
+        saturation: 200
+    }
+    let clamped = wild.clamped()
+    assert clamped.brightness == 100
+    assert clamped.kelvin == gaffer.core.color.MAX_KELVIN
+    assert clamped.hue == 360
+    assert clamped.saturation == 100
+
+    let cold = LightState { kelvin: 100, ..wild }.clamped()
+    assert cold.kelvin == gaffer.core.color.MIN_KELVIN
+}
+
+test "hue adjustments wrap relative and clamp or normalize set" {
+    assert Adjust.apply_hue(.By { delta: 20 }, 350) == 10
+    assert Adjust.apply_hue(.By { delta: -10 }, 5) == 355
+    assert Adjust.apply_hue(.By { delta: 720 }, 10) == 10
+    assert Adjust.apply_hue(.By { delta: -370 }, 10) == 0
+    assert Adjust.apply_hue(.Set { value: 180 }, 0) == 180
+    assert Adjust.apply_hue(.Set { value: 360 }, 0) == 360
+    assert Adjust.apply_hue(.Set { value: 450 }, 0) == 360
+    assert Adjust.apply_hue(.Set { value: -10 }, 0) == 350
+    assert Adjust.apply_hue(.Set { value: -370 }, 0) == 350
+}
+
+test "patch applies hue saturation and colour mode" {
+    let base_hsv = LightState.hsv(true, 50, 350, 80)
+    let patch = StatePatch {
+        hue: .Some(.By { delta: 30 }),
+        saturation: .Some(.By { delta: -30 }),
+        color_mode: .Some(.Hsv)
+    }
+    let next = StatePatch.apply(patch, base_hsv)
+    assert next.hue == 20
+    assert next.saturation == 50
+    assert next.color_mode == .Hsv
+
+    let switch_mode = StatePatch { color_mode: .Some(.Cct) }
+    assert StatePatch.apply(switch_mode, base_hsv).color_mode == .Cct
+
+    let sat_clamp = StatePatch { saturation: .Some(.Set { value: 500 }) }
+    assert StatePatch.apply(sat_clamp, base_hsv).saturation == 100
+}
+
+test "hue or kelvin patches implicitly switch colour mode when mode omitted" {
+    let base_cct = LightState.cct(true, 50, 4200)
+    let to_hsv = StatePatch.apply(
+        StatePatch {
+            hue: .Some(.Set { value: 24 }),
+            saturation: .Some(.Set { value: 100 })
+        },
+        base_cct
+    )
+    assert to_hsv.color_mode == .Hsv
+    assert to_hsv.hue == 24
+    assert to_hsv.saturation == 100
+    assert to_hsv.kelvin == 4200
+
+    let back_to_cct = StatePatch.apply(
+        StatePatch { kelvin: .Some(.Set { value: 5000 }) },
+        to_hsv
+    )
+    assert back_to_cct.color_mode == .Cct
+    assert back_to_cct.kelvin == 5000
+    assert back_to_cct.hue == 24
+}
+
+test "as_absolute reproduces a full state" {
+    let target = LightState.hsv(true, 64, 210, 60)
+    let patch = StatePatch.as_absolute(target)
+    assert !patch.is_empty()
+    let other = LightState.cct(false, 10, 5000)
+    assert StatePatch.apply(patch, other) == target
+
+    let target_cct = LightState.cct(false, 33, 3100)
+    assert StatePatch.apply(StatePatch.as_absolute(target_cct), other) == target_cct
+}
+
+test "light state json round trips" {
+    let s = LightState.hsv(true, 64, 210, 60)
+    let encoded: str = std.json.encode(s)
+    let decoded: LightState = std.json.decode(encoded)?
+    assert decoded == s
+}

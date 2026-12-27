@@ -1,0 +1,133 @@
+namespace gaffer.core.accessory
+
+/// The Elgato product families gaffer knows by board type.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AccessoryKind {
+    KeyLight,
+    KeyLightAir,
+    KeyLightMini,
+    KeyLightMk2,
+    KeyLightAirMk2,
+    KeyLightNeo,
+    RingLight,
+    RingLightAir,
+    LightStrip,
+    LightStripPro,
+    EveLightStrip,
+    Unknown
+}
+
+/// What a particular Elgato board type can do.
+@derive(Eq, Show, std.Json)
+pub struct Capabilities {
+    pub kind: AccessoryKind,
+    pub board_type: u16,
+    pub model_name: str,
+    pub min_brightness: u8,
+    pub supports_cct: bool,
+    pub supports_color: bool,
+    pub supports_battery: bool,
+    pub supports_scenes: bool,
+    pub supports_js_scenes: bool,
+    pub supports_remote: bool,
+    pub supports_wifi_led: bool,
+    pub supports_fav_leds: bool,
+    pub supports_power_info: bool
+}
+
+priv fn caps(
+    kind: AccessoryKind,
+    board_type: u16,
+    model_name: str,
+    min_brightness: u8,
+    supports_cct: bool,
+    supports_color: bool,
+    supports_battery: bool,
+    supports_scenes: bool,
+    supports_js_scenes: bool,
+    supports_remote: bool,
+    supports_wifi_led: bool,
+    supports_fav_leds: bool,
+    supports_power_info: bool,
+) -> Capabilities {
+    Capabilities {
+        kind: kind,
+        board_type: board_type,
+        model_name: model_name.clone(),
+        min_brightness: min_brightness,
+        supports_cct: supports_cct,
+        supports_color: supports_color,
+        supports_battery: supports_battery,
+        supports_scenes: supports_scenes,
+        supports_js_scenes: supports_js_scenes,
+        supports_remote: supports_remote,
+        supports_wifi_led: supports_wifi_led,
+        supports_fav_leds: supports_fav_leds,
+        supports_power_info: supports_power_info
+    }
+}
+
+/// Map an Elgato board type to its capabilities, with a graceful fallback.
+pub fn capabilities_for_board(board_type: u16) -> Capabilities {
+    if board_type == 53 {
+        caps(.KeyLight, 53, "Key Light", 3, true, false, false, false, false, false, false, false, false)
+    } else if board_type == 54 {
+        caps(.EveLightStrip, 54, "Eve Light Strip", 0, true, true, false, true, false, false, false, false, false)
+    } else if board_type == 57 || board_type == 70 {
+        caps(.LightStrip, board_type, "Light Strip", 0, true, true, false, true, false, false, false, false, false)
+    } else if board_type == 200 {
+        caps(.KeyLightAir, 200, "Key Light Air", 3, true, false, false, false, false, false, false, false, false)
+    } else if board_type == 201 {
+        caps(.RingLight, 201, "Ring Light", 3, true, false, false, false, false, false, false, false, false)
+    } else if board_type == 202 {
+        caps(.KeyLightMini, 202, "Key Light Mini", 3, true, false, true, false, false, false, false, false, false)
+    } else if board_type == 204 {
+        caps(.RingLightAir, 204, "Ring Light Air", 3, true, false, true, false, false, false, false, false, false)
+    } else if board_type == 205 {
+        caps(.KeyLightMk2, 205, "Key Light MK.2", 3, true, false, false, false, false, true, false, false, false)
+    } else if board_type == 206 {
+        caps(.LightStripPro, 206, "Light Strip Pro", 0, true, true, false, true, true, false, false, false, false)
+    } else if board_type == 210 {
+        caps(.KeyLightNeo, 210, "Key Light Neo", 3, true, false, false, false, false, true, true, false, true)
+    } else if board_type == 214 {
+        caps(.KeyLightAirMk2, 214, "Key Light Air MK.2", 3, true, false, false, false, false, false, true, true, true)
+    } else {
+        caps(.Unknown, board_type, "Unknown", 3, true, false, false, false, false, false, false, false, false)
+    }
+}
+
+/// Human-readable product label.
+pub fn kind_label(k: AccessoryKind) -> str {
+    match k {
+        .KeyLight => "Key Light",
+        .KeyLightAir => "Key Light Air",
+        .KeyLightMini => "Key Light Mini",
+        .KeyLightMk2 => "Key Light MK.2",
+        .KeyLightAirMk2 => "Key Light Air MK.2",
+        .KeyLightNeo => "Key Light Neo",
+        .RingLight => "Ring Light",
+        .RingLightAir => "Ring Light Air",
+        .LightStrip => "Light Strip",
+        .LightStripPro => "Light Strip Pro",
+        .EveLightStrip => "Eve Light Strip",
+        .Unknown => "Unknown"
+    }
+}
+
+/// Short label for tight panels and status lines.
+pub fn kind_short(k: AccessoryKind) -> str {
+    match k {
+        .KeyLight => "Key",
+        .KeyLightAir => "Air",
+        .KeyLightMini => "Mini",
+        .KeyLightMk2 => "MK.2",
+        .KeyLightAirMk2 => "Air MK.2",
+        .KeyLightNeo => "Neo",
+        .RingLight => "Ring",
+        .RingLightAir => "Ring Air",
+        .LightStrip => "Strip",
+        .LightStripPro => "Strip Pro",
+        .EveLightStrip => "Eve",
+        .Unknown => "?"
+    }
+}

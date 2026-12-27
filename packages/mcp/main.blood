@@ -1,0 +1,69 @@
+namespace gaffer.mcp
+
+priv const HELP_TEXT: str = "gaffer-mcp — Model Context Protocol server for gaffer key lights\n\nUsage: gaffer-mcp [--socket PATH]\n\nOptions:\n  --socket PATH   Path to gafferd's Unix socket (default: $$GAFFER_SOCKET,\n                  $$XDG_RUNTIME_DIR/gaffer/gafferd.sock, or /tmp/gaffer-<uid>/gafferd.sock)\n  --help, -h      Show this help\n  --version, -V   Print the version\n\nSpeaks newline-delimited JSON-RPC over stdin/stdout (MCP 2025-06-18, 2025-11-25, 2026-07-28).\nAll diagnostics go to stderr so stdout carries only MCP frames."
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    try {
+        let args = std.os.args()
+        let sock_path: str = ""
+        let explicit: bool = false
+        let i: u64 = 0
+        while i < args.len() {
+            let arg: str = args[i].clone()
+            if arg == "--help" || arg == "-h" {
+                std.sys.Stdio.eprintln(HELP_TEXT)
+                return 0
+            } else if arg == "--version" || arg == "-V" {
+                std.sys.Stdio.eprintln("gaffer-mcp ${gaffer.core.VERSION}")
+                return 0
+            } else if arg == "--socket" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("gaffer-mcp: --socket requires a path")
+                    return 2
+                }
+                sock_path = args[i + 1].clone()
+                explicit = true
+                i += 2
+            } else if arg.starts_with("--socket=") {
+                sock_path = arg[9..].clone()
+                explicit = true
+                i += 1
+            } else {
+                std.sys.Stdio.eprintln("gaffer-mcp: unknown argument: $arg")
+                std.sys.Stdio.eprintln("Try --help for usage.")
+                return 2
+            }
+        }
+        if !explicit {
+            sock_path = gaffer.ipc.default_socket_path()
+        }
+        if sock_path.is_empty() {
+            std.sys.Stdio.eprintln("gaffer-mcp: socket path must not be empty")
+            return 2
+        }
+
+        let session = new_session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            serve_event(mut session, move event, sock_path)
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("gaffer-mcp: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("gaffer-mcp: $message")
+            1
+        }
+    }
+}

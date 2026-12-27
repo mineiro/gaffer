@@ -1,0 +1,13 @@
+Package {
+    name: "gafferd"
+    version: "0.1.0"
+    entry: "gafferd.main"
+    caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]
+    test_caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]
+    deps: [
+        Dep { name: "gaffer.core" }
+        Dep { name: "gaffer.ipc", caps: [.Env, .Fs, .Net, .Clock, .Process] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

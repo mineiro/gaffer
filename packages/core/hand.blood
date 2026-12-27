@@ -1,0 +1,537 @@
+namespace gaffer.core.hand
+
+// A hand on the dimmer: how a light gets from where it is to where it was
+// asked to be.
+
+/// The dimmest a Key Light shows. Where a lamp catches, and where it embers.
+pub const FLOOR: u8 = 3
+/// How long after one lamp the next starts, when they go in turn.
+pub const IN_TURN_MS: u32 = 180
+
+/// A soft switch-off: the ember comes this long after the drop.
+pub const EMBER_AT_MS: u32 = 150
+/// A soft switch-off: the lamp goes out this long after the drop began.
+pub const OUT_AT_MS: u32 = 750
+/// A soft switch-on: the rise starts this long after the lamp catches.
+pub const CATCH_MS: u32 = 140
+/// Standing still, a lamp catches and reaches its goal this long after.
+pub const STILL_ON_MS: u32 = 400
+
+/// What may be switched on. Each is one named setting; all are off by default.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Options {
+    pub tungsten: bool,
+    pub fade: bool,
+    pub soft_switch: bool,
+    pub in_turn: bool,
+    pub nod: bool
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        tungsten: false,
+        fade: false,
+        soft_switch: false,
+        in_turn: false,
+        nod: false
+    }
+}
+
+/// Every option, by the name a person types.
+pub fn Options.names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("tungsten")
+    out.push("fade")
+    out.push("soft-switch")
+    out.push("in-turn")
+    out.push("nod")
+    out
+}
+
+/// One plain line saying what an option does, for whoever lists them.
+pub fn Options.describe(name: str) -> Option<str> {
+    if name == "tungsten" {
+        .Some("dimming warms the light, as a filament does")
+    } else if name == "fade" {
+        .Some("a jump becomes a move: it starts at once and settles slowly")
+    } else if name == "soft-switch" {
+        .Some("on catches and comes up; off holds one ember, then goes")
+    } else if name == "in-turn" {
+        .Some("in a scene the lamps move one after another, the rising one first")
+    } else if name == "nod" {
+        .Some("identify dips the lamp once instead of blinking it")
+    } else {
+        .None
+    }
+}
+
+pub fn Options.get(o: Options, name: str) -> Option<bool> {
+    if name == "tungsten" {
+        .Some(o.tungsten)
+    } else if name == "fade" {
+        .Some(o.fade)
+    } else if name == "soft-switch" {
+        .Some(o.soft_switch)
+    } else if name == "in-turn" {
+        .Some(o.in_turn)
+    } else if name == "nod" {
+        .Some(o.nod)
+    } else {
+        .None
+    }
+}
+
+/// Switch one option. `false` when there is none by that name.
+pub fn Options.set(mut o: Options, name: str, on: bool) -> bool {
+    if name == "tungsten" {
+        o.tungsten = on
+        true
+    } else if name == "fade" {
+        o.fade = on
+        true
+    } else if name == "soft-switch" {
+        o.soft_switch = on
+        true
+    } else if name == "in-turn" {
+        o.in_turn = on
+        true
+    } else if name == "nod" {
+        o.nod = on
+        true
+    } else {
+        false
+    }
+}
+
+/// All options paired with their current value, in canonical order.
+pub fn Options.iter(o: Options) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for name in Options.names() {
+        if o.get(name) is .Some(value) {
+            out.push((name.clone(), value))
+        }
+    }
+    out
+}
+
+/// One write, and when to send it: milliseconds after the plan starts.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Step {
+    pub at_ms: u32,
+    pub state: gaffer.core.state.LightState
+}
+
+/// How warm a filament is at each percent of its full light, in ten-thousandths
+/// of its temperature at full.
+pub const FILAMENT: [u16; 101] = [
+    0, 5662, 6168, 6485, 6719, 6907, 7064, 7200, 7320, 7427, 7524, 7613, 7696, 7772, 7844, 7911,
+    7974, 8034, 8091, 8145, 8197, 8247, 8294, 8340, 8384, 8426, 8467, 8507, 8545, 8582, 8618, 8653,
+    8687, 8720, 8752, 8784, 8814, 8844, 8873, 8902, 8930, 8957, 8984, 9010, 9036, 9061, 9085, 9109,
+    9133, 9157, 9179, 9202, 9224, 9246, 9267, 9288, 9309, 9329, 9349, 9369, 9388, 9408, 9427, 9445,
+    9464, 9482, 9500, 9517, 9535, 9552, 9569, 9586, 9602, 9619, 9635, 9651, 9667, 9682, 9698, 9713,
+    9728, 9743, 9758, 9772, 9787, 9801, 9815, 9829, 9843, 9857, 9871, 9884, 9898, 9911, 9924, 9937,
+    9950, 9962, 9975, 9988, 10000,
+]
+
+/// The temperature a filament would show at this brightness, if `top` is what
+/// it shows at full. Never cooler than `top`, never outside the lamp's range.
+pub fn tungsten(top: u16, brightness: u8) -> u16 {
+    let top_clamped: u64 = gaffer.core.color.clamp_kelvin(top).to_u64()
+    let idx: u64 = std.num.min(brightness, 100).to_u64()
+    let factor: u64 = FILAMENT[idx].to_u64()
+    let kelvin: u64 = (top_clamped * factor + 5000) / 10000
+    std.num.max(kelvin, gaffer.core.color.MIN_KELVIN.to_u64()).to_u16()
+}
+
+/// What a lamp is sent to show a state: itself, or warmed by its brightness.
+pub fn shown(st: gaffer.core.state.LightState, warm: bool) -> gaffer.core.state.LightState {
+    if warm && st.color_mode == .Cct {
+        gaffer.core.state.LightState {
+            on: st.on,
+            brightness: st.brightness,
+            kelvin: tungsten(st.kelvin, st.brightness),
+            color_mode: st.color_mode,
+            hue: st.hue,
+            saturation: st.saturation
+        }
+    } else {
+        st
+    }
+}
+
+/// Are two states the same thing to the hardware?
+pub fn same_setting(a: gaffer.core.state.LightState, b: gaffer.core.state.LightState) -> bool {
+    if a.on != b.on || a.brightness != b.brightness || a.color_mode != b.color_mode {
+        return false
+    }
+    match a.color_mode {
+        .Cct => gaffer.core.color.same_mired(a.kelvin, b.kelvin)
+        .Hsv => a.hue == b.hue && a.saturation == b.saturation
+    }
+}
+
+priv fn seen(brightness: u8) -> f64 {
+    std.f64.sqrt(brightness.to_f64() / 100.0)
+}
+
+priv fn warmth(
+    top: Option<u16>,
+    brightness: u8,
+    otherwise: u16,
+) -> u16 {
+    match top {
+        .Some(t) => tungsten(t, brightness)
+        .None => otherwise
+    }
+}
+
+priv fn finish(mut steps: Vec<Step>, goal: gaffer.core.state.LightState) {
+    if steps.len() == 0 {
+        steps.push(Step { at_ms: 0, state: goal })
+        return
+    }
+    let idx: u64 = steps.len() - 1
+    if same_setting(steps[idx].state, goal) {
+        steps[idx].state = goal
+    } else {
+        let at_ms: u32 = steps[idx].at_ms
+        steps.push(Step { at_ms: at_ms, state: goal })
+    }
+}
+
+priv fn fade(
+    from: gaffer.core.state.LightState,
+    goal: gaffer.core.state.LightState,
+    top: Option<u16>,
+) -> Vec<Step> {
+    let p0: f64 = seen(from.brightness)
+    let p1: f64 = seen(goal.brightness)
+    let m0: f64 = gaffer.core.color.kelvin_to_mired(from.kelvin).to_f64()
+    let m1: f64 = gaffer.core.color.kelvin_to_mired(goal.kelvin).to_f64()
+    let by_i: i32 = from.brightness.to_i32() - goal.brightness.to_i32()
+    let by: u32 = (if by_i < 0 { -by_i } else { by_i }).to_u32()
+    let mdiff: f64 = if m1 >= m0 { m1 - m0 } else { m0 - m1 }
+    let warmer: u32 = mdiff.to_u32()
+
+    let duration: u32 = if by == 0 {
+        300 + 4 * warmer
+    } else {
+        140 + std.f64.round(1360.0 * std.f64.abs(p1 - p0)).to_u32()
+    }
+    let raw_count: u64 = (duration.to_u64() * 67 + 6500) / 10000
+    let span: u32 = std.num.max(by, (warmer + 2) / 3)
+    let cap: u32 = std.num.max(1, span)
+    let count: u32 = std.num.clamp(raw_count.to_u32(), 1, cap)
+    let count64: u64 = count.to_u64()
+
+    let steps: Vec<Step> = []
+    let last: gaffer.core.state.LightState = from
+    for j in 1..=count64 {
+        let state: gaffer.core.state.LightState = if j == count64 {
+            goal
+        } else {
+            let x: f64 = j.to_f64() / count64.to_f64()
+            let u: f64 = 1.0 - (1.0 - x) * (1.0 - x)
+            let p: f64 = p0 + (p1 - p0) * u
+            let bf: f64 = 100.0 * p * p
+            let brightness: u8 = std.f64.clamp(std.f64.round(bf), 0.0, 100.0).to_u8()
+            let kelvin: u16 = match top {
+                .Some(t) => tungsten(t, brightness)
+                .None => {
+                    let mf: f64 = std.f64.round(m0 + (m1 - m0) * u)
+                    gaffer.core.color.mired_to_kelvin(mf.to_u16())
+                }
+            }
+            gaffer.core.state.LightState {
+                on: true,
+                brightness: brightness,
+                kelvin: kelvin,
+                color_mode: goal.color_mode,
+                hue: goal.hue,
+                saturation: goal.saturation
+            }
+        }
+        if !same_setting(state, last) {
+            let at_ms: u32 = (duration.to_u64() * (j - 1) / count64).to_u32()
+            steps.push(Step { at_ms: at_ms, state: state })
+            last = state
+        }
+    }
+    finish(mut steps, goal)
+    steps
+}
+
+/// The writes that take one lamp from where it is to where it was asked to be.
+pub fn travel(
+    from: gaffer.core.state.LightState,
+    to: gaffer.core.state.LightState,
+    options: Options,
+    still: bool,
+) -> Vec<Step> {
+    let goal: gaffer.core.state.LightState = shown(to, options.tungsten)
+    let top: Option<u16> = if options.tungsten {
+        .Some(to.kelvin)
+    } else {
+        .None
+    }
+
+    if from.on && !goal.on && options.soft_switch && !still {
+        let steps: Vec<Step> = []
+        let last: gaffer.core.state.LightState = from
+        let raw_drop: u16 = from.brightness.to_u16() * 18 / 100
+        let drop: u8 = std.num.max(raw_drop, FLOOR.to_u16()).to_u8()
+        if from.brightness.to_u16() > drop.to_u16() + 1 {
+            let state = gaffer.core.state.LightState {
+                on: true,
+                brightness: drop,
+                kelvin: warmth(top, drop, from.kelvin),
+                color_mode: from.color_mode,
+                hue: from.hue,
+                saturation: from.saturation
+            }
+            steps.push(Step { at_ms: 0, state: state })
+            last = state
+        }
+        let ember_brightness: u8 = std.num.min(from.brightness, FLOOR)
+        let ember = gaffer.core.state.LightState {
+            on: true,
+            brightness: ember_brightness,
+            kelvin: gaffer.core.color.MIN_KELVIN,
+            color_mode: from.color_mode,
+            hue: from.hue,
+            saturation: from.saturation
+        }
+        if !same_setting(ember, last) {
+            let at_ms: u32 = if steps.len() == 0 { 0 } else { EMBER_AT_MS }
+            steps.push(Step { at_ms: at_ms, state: ember })
+        }
+        let out_at: u32 = if steps.len() == 0 { 0 } else { OUT_AT_MS }
+        steps.push(Step { at_ms: out_at, state: goal })
+        return steps
+    }
+
+    if !from.on && goal.on && options.soft_switch && goal.brightness > FLOOR {
+        let catch = gaffer.core.state.LightState {
+            on: true,
+            brightness: FLOOR,
+            kelvin: warmth(top, FLOOR, goal.kelvin),
+            color_mode: goal.color_mode,
+            hue: goal.hue,
+            saturation: goal.saturation
+        }
+        let steps: Vec<Step> = [Step { at_ms: 0, state: catch }]
+        if still {
+            steps.push(Step { at_ms: STILL_ON_MS, state: goal })
+        } else {
+            let tail: Vec<Step> = fade(catch, goal, top)
+            for k in 0..tail.len() {
+                let step: Step = tail[k]
+                steps.push(Step { at_ms: step.at_ms + CATCH_MS, state: step.state })
+            }
+        }
+        return steps
+    }
+
+    if from.on && goal.on && options.fade && !still {
+        return fade(from, goal, top)
+    }
+
+    [Step { at_ms: 0, state: goal }]
+}
+
+priv fn way_of(pair: (gaffer.core.state.LightState, gaffer.core.state.LightState)) -> i32 {
+    pair.1.brightness.to_i32() - pair.0.brightness.to_i32()
+}
+
+/// [`travel`] for the members of one gang, which is one instrument.
+pub fn together(
+    moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)],
+    options: Options,
+    still: bool,
+) -> Vec<Vec<Step>> {
+    let alone: Vec<Vec<Step>> = []
+    for i in 0..moves.len() {
+        alone.push(travel(moves[i].0, moves[i].1, options, still))
+    }
+
+    let lit: bool = true
+    for i in 0..moves.len() {
+        if !moves[i].0.on || !moves[i].1.on {
+            lit = false
+        }
+    }
+    if moves.len() < 2 || !lit || !options.fade || still {
+        return alone
+    }
+
+    let lead: u64 = 0
+    let best_abs: i32 = -1
+    let lead_way: i32 = 0
+    for i in 0..moves.len() {
+        let w: i32 = way_of(moves[i])
+        let a: i32 = if w < 0 { -w } else { w }
+        if a >= best_abs {
+            best_abs = a
+            lead = i
+            lead_way = w
+        }
+    }
+    if lead_way == 0 {
+        return alone
+    }
+
+    let lead_from: gaffer.core.state.LightState = moves[lead].0
+    let lead_to: gaffer.core.state.LightState = moves[lead].1
+    let lead_steps: Vec<Step> = travel(lead_from, lead_to, options, still)
+
+    let plans: Vec<Vec<Step>> = []
+    for index in 0..moves.len() {
+        if index == lead {
+            plans.push(lead_steps.clone())
+            continue
+        }
+        let from: gaffer.core.state.LightState = moves[index].0
+        let to: gaffer.core.state.LightState = moves[index].1
+        let goal: gaffer.core.state.LightState = shown(to, options.tungsten)
+        let own_way: f64 = way_of(moves[index]).to_f64()
+        let last: gaffer.core.state.LightState = from
+        let steps: Vec<Step> = []
+        let lead_count: u64 = lead_steps.len()
+        if lead_count > 1 {
+            for k in 0..(lead_count - 1) {
+                let step: Step = lead_steps[k]
+                let done_num: i32 =
+                    step.state.brightness.to_i32() - lead_from.brightness.to_i32()
+                let done: f64 = done_num.to_f64() / lead_way.to_f64()
+                let bf: f64 = from.brightness.to_f64() + own_way * done
+                let brightness: u8 = std.f64.clamp(std.f64.round(bf), 0.0, 100.0).to_u8()
+                let kelvin: u16 = if options.tungsten {
+                    tungsten(to.kelvin, brightness)
+                } else if to.kelvin == lead_to.kelvin {
+                    step.state.kelvin
+                } else {
+                    goal.kelvin
+                }
+                let state = gaffer.core.state.LightState {
+                    on: true,
+                    brightness: brightness,
+                    kelvin: kelvin,
+                    color_mode: goal.color_mode,
+                    hue: goal.hue,
+                    saturation: goal.saturation
+                }
+                if !same_setting(state, last) {
+                    steps.push(Step { at_ms: step.at_ms, state: state })
+                    last = state
+                }
+            }
+        }
+        let at_ms: u32 = if lead_count > 0 {
+            lead_steps[lead_count - 1].at_ms
+        } else {
+            0
+        }
+        if !same_setting(goal, last) || steps.len() == 0 {
+            steps.push(Step { at_ms: at_ms, state: goal })
+        } else {
+            let idx: u64 = steps.len() - 1
+            steps[idx].state = goal
+        }
+        plans.push(steps)
+    }
+    plans
+}
+
+priv fn state_light(s: gaffer.core.state.LightState) -> u8 {
+    if s.on { s.brightness } else { 0 }
+}
+
+priv fn turn_less(
+    moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)],
+    a: u64,
+    b: u64,
+) -> bool {
+    let from_a = moves[a].0
+    let goal_a = moves[a].1
+    let from_b = moves[b].0
+    let goal_b = moves[b].1
+    let la_from = state_light(from_a)
+    let la_goal = state_light(goal_a)
+    let lb_from = state_light(from_b)
+    let lb_goal = state_light(goal_b)
+    let rises_a: bool = la_goal >= la_from
+    let rises_b: bool = lb_goal >= lb_from
+    if rises_a != rises_b {
+        return rises_a
+    }
+    let max_a: u8 = std.num.max(la_goal, la_from)
+    let max_b: u8 = std.num.max(lb_goal, lb_from)
+    if max_a != max_b {
+        return max_a > max_b
+    }
+    a < b
+}
+
+/// How long each lamp waits before it starts, when lamps go in turn.
+pub fn in_turn(
+    moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)],
+) -> Vec<u32> {
+    let n: u64 = moves.len()
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    if n > 1 {
+        for i in 1..n {
+            let cur: u64 = order[i]
+            let pos: u64 = i
+            while pos > 0 && turn_less(moves, cur, order[pos - 1]) {
+                order[pos] = order[pos - 1]
+                pos -= 1
+            }
+            order[pos] = cur
+        }
+    }
+    let waits: Vec<u32> = []
+    for i in 0..n {
+        let _ = i
+        waits.push(0)
+    }
+    for place in 0..n {
+        let idx: u64 = order[place]
+        waits[idx] = place.to_u32() * IN_TURN_MS
+    }
+    waits
+}
+
+/// Down a little and up, once, and back exactly where it was.
+pub fn nod(at: gaffer.core.state.LightState) -> Vec<Step> {
+    let raw_dip: u16 = (at.brightness.to_u16() * 60 + 50) / 100
+    let dip: u8 = std.num.max(raw_dip, FLOOR.to_u16()).to_u8()
+    if !at.on || dip >= at.brightness {
+        return []
+    }
+    let half: u8 = ((at.brightness.to_u16() * 82 + 50) / 100).to_u8()
+    let first = gaffer.core.state.LightState {
+        on: at.on,
+        brightness: dip,
+        kelvin: at.kelvin,
+        color_mode: at.color_mode,
+        hue: at.hue,
+        saturation: at.saturation
+    }
+    let steps: Vec<Step> = [Step { at_ms: 0, state: first }]
+    if half > dip && half < at.brightness {
+        let mid = gaffer.core.state.LightState {
+            on: at.on,
+            brightness: half,
+            kelvin: at.kelvin,
+            color_mode: at.color_mode,
+            hue: at.hue,
+            saturation: at.saturation
+        }
+        steps.push(Step { at_ms: 240, state: mid })
+    }
+    steps.push(Step { at_ms: 400, state: at })
+    steps
+}

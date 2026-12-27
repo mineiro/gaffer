@@ -1,0 +1,615 @@
+// A minimal Linux D-Bus session-bus adapter: SASL EXTERNAL handshake, name
+// claim, and pure binary wire-framing helpers. On macOS (or when the session
+// bus is absent/disabled) every entry point is a clean no-op.
+namespace gafferd
+
+pub const DBUS_BUS_NAME: str = "io.mineiro.gaffer"
+pub const DBUS_ENDIAN_LE: u8 = 108u8
+pub const DBUS_ENDIAN_BE: u8 = 66u8
+pub const DBUS_HEADER_FIELD_PATH: u8 = 1u8
+pub const DBUS_HEADER_FIELD_INTERFACE: u8 = 2u8
+pub const DBUS_HEADER_FIELD_MEMBER: u8 = 3u8
+pub const DBUS_HEADER_FIELD_ERROR: u8 = 4u8
+pub const DBUS_HEADER_FIELD_REPLY_SERIAL: u8 = 5u8
+pub const DBUS_HEADER_FIELD_DESTINATION: u8 = 6u8
+pub const DBUS_HEADER_FIELD_SIGNATURE: u8 = 8u8
+pub const DBUS_METHOD_CALL: u8 = 1u8
+pub const DBUS_METHOD_RETURN: u8 = 2u8
+pub const DBUS_ERROR: u8 = 3u8
+pub const DBUS_SIGNAL: u8 = 4u8
+
+@derive(Copy, Eq, Show)
+pub struct DbusMessageInfo {
+    pub msg_type: u8,
+    pub flags: u8,
+    pub version: u8,
+    pub body_len: u32,
+    pub serial: u32,
+    pub fields_len: u32,
+    pub header_len: u64,
+    pub total_len: u64
+}
+
+pub fn align_up(offset: u64, alignment: u64) -> u64 {
+    if alignment <= 1u64 {
+        return offset
+    }
+    let rem = offset % alignment
+    if rem == 0u64 {
+        offset
+    } else {
+        offset + (alignment - rem)
+    }
+}
+
+pub fn type_alignment(sig: u8) -> u64 {
+    if sig == 's' || sig == 'o' || sig == 'u' || sig == 'i' || sig == 'b' || sig == 'a' {
+        4u64
+    } else if sig == 'x' || sig == 't' || sig == 'd' {
+        8u64
+    } else {
+        1u64
+    }
+}
+
+priv fn align_bytes(mut b: std.bytes.Bytes, alignment: u64) {
+    let target = align_up(b.len(), alignment)
+    while b.len() < target {
+        b.push_byte(0u8)
+    }
+}
+
+/// Encode a D-Bus string into a body buffer: uint32 length, bytes, NUL.
+pub fn push_body_string(mut out: std.bytes.Bytes, s: str) {
+    align_bytes(mut out, 4u64)
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+pub fn push_body_u32(mut out: std.bytes.Bytes, v: u32) {
+    align_bytes(mut out, 4u64)
+    out.push_u32_le(v)
+}
+
+pub fn push_body_signature(mut out: std.bytes.Bytes, sig: str) {
+    out.push_byte(sig.len().to_u8())
+    out.push_str(sig)
+    out.push_byte(0u8)
+}
+
+priv fn push_field_header(mut out: std.bytes.Bytes, code: u8, sig: str) {
+    align_bytes(mut out, 8u64)
+    out.push_byte(code)
+    // Variant signature is type `g`.
+    out.push_byte(sig.len().to_u8())
+    out.push_str(sig)
+    out.push_byte(0u8)
+    let align = if sig.is_empty() { 1u64 } else { type_alignment(sig.byte(0u64)) }
+    align_bytes(mut out, align)
+}
+
+priv fn push_field_string(mut out: std.bytes.Bytes, code: u8, sig: str, value: str) {
+    push_field_header(mut out, code, sig)
+    out.push_u32_le(value.len().to_u32())
+    out.push_str(value)
+    out.push_byte(0u8)
+}
+
+priv fn push_field_signature(mut out: std.bytes.Bytes, code: u8, value: str) {
+    push_field_header(mut out, code, "g")
+    out.push_byte(value.len().to_u8())
+    out.push_str(value)
+    out.push_byte(0u8)
+}
+
+priv fn push_field_u32(mut out: std.bytes.Bytes, code: u8, value: u32) {
+    push_field_header(mut out, code, "u")
+    out.push_u32_le(value)
+}
+
+pub struct DbusTarget {
+    pub path: str,
+    pub interface: str,
+    pub member: str
+}
+
+priv fn encode_message(
+    msg_type: u8,
+    flags: u8,
+    serial: u32,
+    destination: Option<str>,
+    target: DbusTarget,
+    signature: str,
+    reply_serial: Option<u32>,
+    body: [u8]
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + body.len())
+    out.push_byte(DBUS_ENDIAN_LE)
+    out.push_byte(msg_type)
+    out.push_byte(flags)
+    out.push_byte(1u8) // protocol version
+    out.push_u32_le(0u32) // body length placeholder
+    out.push_u32_le(serial)
+    out.push_u32_le(0u32) // header fields array length placeholder
+
+    if !target.path.is_empty() {
+        push_field_string(mut out, DBUS_HEADER_FIELD_PATH, "o", target.path)
+    }
+    if !target.interface.is_empty() {
+        push_field_string(mut out, DBUS_HEADER_FIELD_INTERFACE, "s", target.interface)
+    }
+    if !target.member.is_empty() {
+        push_field_string(mut out, DBUS_HEADER_FIELD_MEMBER, "s", target.member)
+    }
+    match destination {
+        .Some(dest) => {
+            if !dest.is_empty() {
+                push_field_string(mut out, DBUS_HEADER_FIELD_DESTINATION, "s", dest)
+            }
+        },
+        .None => ()
+    }
+    match reply_serial {
+        .Some(rs) => push_field_u32(mut out, 5u8, rs),
+        .None => ()
+    }
+    if !signature.is_empty() {
+        push_field_signature(mut out, DBUS_HEADER_FIELD_SIGNATURE, signature)
+    }
+    let fields_len = (out.len() - 16u64).to_u32()
+    out.put_u32_le(12u64, fields_len)
+    align_bytes(mut out, 8u64)
+    out.push_bytes(body)
+    out.put_u32_le(4u64, body.len().to_u32())
+    out.into_vec()
+}
+
+pub fn encode_method_call(
+    serial: u32,
+    destination: str,
+    target: DbusTarget,
+    signature: str,
+    body: [u8]
+) -> Vec<u8> {
+    encode_message(
+        DBUS_METHOD_CALL,
+        0u8,
+        serial,
+        .Some(destination.clone()),
+        target,
+        signature,
+        .None,
+        body
+    )
+}
+
+priv fn encode_signal(
+    serial: u32,
+    target: DbusTarget,
+    signature: str,
+    body: [u8]
+) -> Vec<u8> {
+    encode_message(
+        DBUS_SIGNAL,
+        0u8,
+        serial,
+        .None,
+        target,
+        signature,
+        .None,
+        body
+    )
+}
+
+priv fn encode_method_return(serial: u32, reply_serial: u32, signature: str, body: [u8]) -> Vec<u8> {
+    encode_message(
+        DBUS_METHOD_RETURN,
+        1u8,
+        serial,
+        .None,
+        DbusTarget { path: "", interface: "", member: "" },
+        signature,
+        .Some(reply_serial),
+        body
+    )
+}
+
+pub fn hello_message(serial: u32) -> Vec<u8> {
+    encode_method_call(
+        serial,
+        "org.freedesktop.DBus",
+        DbusTarget {
+            path: "/org/freedesktop/DBus",
+            interface: "org.freedesktop.DBus",
+            member: "Hello"
+        },
+        "",
+        []
+    )
+}
+
+pub fn request_name_message(serial: u32, name: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    push_body_string(mut body, name)
+    push_body_u32(mut body, 0u32)
+    encode_method_call(
+        serial,
+        "org.freedesktop.DBus",
+        DbusTarget {
+            path: "/org/freedesktop/DBus",
+            interface: "org.freedesktop.DBus",
+            member: "RequestName"
+        },
+        "su",
+        body.view_of()
+    )
+}
+
+pub fn u32_at_le(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > bytes.len() {
+        return .None
+    }
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32()
+    let b2 = bytes[at + 2u64].to_u32()
+    let b3 = bytes[at + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+pub fn inspect_header(bytes: [u8]) -> Option<DbusMessageInfo> {
+    if bytes.len() < 16u64 {
+        return .None
+    }
+    if bytes[0u64] != DBUS_ENDIAN_LE {
+        return .None
+    }
+    let msg_type = bytes[1u64]
+    let flags = bytes[2u64]
+    let version = bytes[3u64]
+    let .Some(body_len) = u32_at_le(bytes, 4u64) else { return .None }
+    let .Some(serial) = u32_at_le(bytes, 8u64) else { return .None }
+    let .Some(fields_len) = u32_at_le(bytes, 12u64) else { return .None }
+    let header_len = align_up(16u64 + fields_len.to_u64(), 8u64)
+    let total_len = header_len + body_len.to_u64()
+    .Some(DbusMessageInfo {
+        msg_type: msg_type,
+        flags: flags,
+        version: version,
+        body_len: body_len,
+        serial: serial,
+        fields_len: fields_len,
+        header_len: header_len,
+        total_len: total_len
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SASL EXTERNAL
+// ---------------------------------------------------------------------------
+
+pub fn sasl_external_command(uid: u32) -> str {
+    let uid_text = ""
+    uid_text.push_u64(uid.to_u64())
+    let hex = "0123456789ABCDEF"
+    let encoded = ""
+    let n = uid_text.len()
+    let i = 0u64
+    while i < n {
+        let b = uid_text.byte(i)
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        std.text.push_scalar(mut encoded, hex.byte(hi).to_u32())
+        std.text.push_scalar(mut encoded, hex.byte(lo).to_u32())
+        i += 1u64
+    }
+    "AUTH EXTERNAL ${encoded}\r\n"
+}
+
+@derive(Eq, Show)
+pub enum SaslStatus {
+    Ok { guid: str },
+    Rejected { message: str },
+    Error,
+    Data { payload: str },
+    Unknown { line: str }
+}
+
+pub fn parse_sasl_line(line_in: str) -> SaslStatus {
+    let line = line_in.trim()
+    if line == "OK" {
+        return .Ok { guid: "" }
+    }
+    if line.starts_with("OK ") {
+        return .Ok { guid: line[3u64..].trim().clone() }
+    }
+    if line.starts_with("REJECTED") {
+        let rest = if line.len() > 8u64 { line[8u64..].trim().clone() } else { "" }
+        return .Rejected { message: rest }
+    }
+    if line == "ERROR" || line.starts_with("ERROR ") {
+        return .Error
+    }
+    if line.starts_with("DATA ") {
+        return .Data { payload: line[5u64..].trim().clone() }
+    }
+    .Unknown { line: line.clone() }
+}
+
+/// Extract `unix:path=...` from a D-Bus session address list, decoding %XX.
+pub fn parse_session_address(raw: str) -> Option<str> {
+    let entries = raw.split(";")
+    for entry in entries {
+        let item = entry.trim()
+        if !item.starts_with("unix:path=") {
+            continue
+        }
+        let rest = item[10u64..]
+        let path_raw = if rest.contains(",") {
+            let comma: Option<u64> = try {
+                .Some(std.text.find(rest, ",")?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match comma {
+                .Some(idx) => rest[0u64..idx].clone(),
+                .None => rest.clone()
+            }
+        } else {
+            rest.clone()
+        }
+        return .Some(percent_decode(path_raw))
+    }
+    .None
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn percent_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let hi = hex_value(raw.byte(i + 1u64))
+            let lo = hex_value(raw.byte(i + 2u64))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4u8) | l)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    let decoded: Option<str> = try {
+        .Some(std.bytes.to_str(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match decoded {
+        .Some(s) => s,
+        .None => std.text.from_utf8_lossy(out.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter
+// ---------------------------------------------------------------------------
+
+pub struct DbusLink {
+    pub raw: i32,
+    pub enabled: bool,
+    pub name: str
+}
+
+pub fn DbusLink.disabled() -> DbusLink {
+    DbusLink { raw: -1i32, enabled: false, name: "" }
+}
+
+pub fn dbus_enabled() -> bool needs { std.sys.Env } {
+    if !(std.os.target() is .Linux) {
+        return false
+    }
+    match std.sys.Env.var("GAFFER_NO_DBUS") {
+        .Some(v) => {
+            let token = v.trim()
+            if token == "1" || std.text.eq_ignore_ascii_case(token, "true") {
+                return false
+            }
+        },
+        .None => ()
+    }
+    match std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") {
+        .Some(addr) => parse_session_address(addr) is .Some(_),
+        .None => false
+    }
+}
+
+priv fn dbus_read_line(fd: std.os.Fd, mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    let scratch = std.bytes.Bytes.with_capacity(512u64)
+    let nl: u8 = '\n'
+    loop {
+        if pending.len() > 0u64 {
+            let idx = std.bytes.find_byte(pending.view_of(), 0u64, pending.len(), nl)
+            if idx < pending.len() {
+                let decoded: Option<str> = try {
+                    .Some(std.bytes.to_str(pending.view_range(0u64, idx))?)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                let line = match decoded {
+                    .Some(s) => s,
+                    .None => ""
+                }
+                pending.consume(idx + 1u64)
+                return .Some(line.trim().clone())
+            }
+        }
+        if pending.len() > 4096u64 {
+            return .None
+        }
+        scratch.clear()
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut scratch, 512u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n) = got else { return .None }
+        if n == 0u64 {
+            return .None
+        }
+        pending.push_bytes(scratch.view_of())
+    }
+}
+
+priv fn dbus_read_message(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    let total = 0u64
+    let known = false
+    while !known || buf.len() < total {
+        if buf.len() > 1_048_576u64 {
+            return .None
+        }
+        scratch.clear()
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut scratch, 4096u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n) = got else { return .None }
+        if n == 0u64 {
+            return .None
+        }
+        buf.push_bytes(scratch.view_of())
+        if !known && buf.len() >= 16u64 {
+            match inspect_header(buf.view_of()) {
+                .Some(info) => {
+                    total = info.total_len
+                    known = true
+                },
+                .None => return .None
+            }
+        }
+    }
+    .Some(buf.into_vec())
+}
+
+pub fn DbusLink.start() -> DbusLink needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix
+} {
+    if !dbus_enabled() {
+        return DbusLink.disabled()
+    }
+    let .Some(addr) = std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") else {
+        return DbusLink.disabled()
+    }
+    let .Some(path) = parse_session_address(addr) else {
+        return DbusLink.disabled()
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = fd_opt else {
+        return DbusLink.disabled()
+    }
+    let uid = std.os.current_euid() ?? 0u32
+    let pending = std.bytes.Bytes.with_capacity(256u64)
+    let auth_text = "\0${sasl_external_command(uid)}"
+    let auth_ok: bool = try {
+        std.sys.Net.send(fd, std.bytes.of_str(auth_text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !auth_ok {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    let line_opt = dbus_read_line(fd, mut pending)
+    let .Some(line) = line_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    let ok_auth = match parse_sasl_line(line) {
+        .Ok { .. } => true,
+        .Rejected { .. } => false,
+        _ => false
+    }
+    if !ok_auth {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    let begin_ok: bool = try {
+        std.sys.Net.send(fd, std.bytes.of_str("BEGIN\r\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !begin_ok {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    let hello = hello_message(1u32)
+    let request = request_name_message(2u32, DBUS_BUS_NAME)
+    let hello_ok: bool = try {
+        std.sys.Net.send(fd, hello)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !hello_ok {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    let hello_reply = dbus_read_message(fd)
+    if hello_reply is .None {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    let req_ok: bool = try {
+        std.sys.Net.send(fd, request)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !req_ok {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    let req_reply = dbus_read_message(fd)
+    if req_reply is .None {
+        std.sys.Net.close_quiet(move fd)
+        return DbusLink.disabled()
+    }
+    DbusLink {
+        raw: std.os.into_raw(move fd),
+        enabled: true,
+        name: DBUS_BUS_NAME
+    }
+}
+
+pub fn DbusLink.close(mut l: DbusLink) needs { std.sys.Net } {
+    if l.raw >= 0i32 {
+        let fd = std.os.from_raw(l.raw)
+        std.sys.Net.close_quiet(move fd)
+        l.raw = -1i32
+    }
+    l.enabled = false
+}

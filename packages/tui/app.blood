@@ -1,0 +1,285 @@
+namespace gaffer.tui
+
+// Live plumbing: command draining, terminal-event translation, background
+// subscription/command workers, and the scoped `tui.run` loop.
+
+// ---------------------------------------------------------------------------
+// Callback adapters for `tui.run` and `tui.TestApp`
+
+/// Drain queued requests into the command channel without blocking the UI.
+pub fn flush_pending(mut state: AppState, cmd_sink: std.sync.Sink<gaffer.ipc.Request>) {
+    while state.pending_cmds.len() > 0 {
+        match state.pending_cmds.try_remove(0) {
+            .Some(req) => {
+                let _ = cmd_sink.try_send(req)
+            },
+            .None => break
+        }
+    }
+}
+
+/// Reduce a widget/worker message and flush its outbound requests.
+pub fn on_msg(
+    mut state: AppState,
+    move msg: Msg,
+    cmd_sink: std.sync.Sink<gaffer.ipc.Request>,
+) -> tui.Action {
+    let action: tui.Action = reduce(mut state, move msg)
+    flush_pending(mut state, cmd_sink)
+    action
+}
+
+/// Translate a decoded terminal event into a key message; releases and non-keys are ignored.
+pub fn event_to_msg(ev: terminal.Event) -> Option<Msg> {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                .None
+            } else {
+                .Some(Msg.Key { code: code, mods: mods })
+            }
+        },
+        _ => .None
+    }
+}
+
+/// Key fallback for events that activated no widget.
+pub fn on_event(
+    mut state: AppState,
+    ev: terminal.Event,
+    cmd_sink: std.sync.Sink<gaffer.ipc.Request>,
+) -> tui.Action {
+    match event_to_msg(ev) {
+        .Some(msg) => {
+            let action: tui.Action = reduce(mut state, move msg)
+            flush_pending(mut state, cmd_sink)
+            action
+        },
+        .None => tui.Action.None
+    }
+}
+
+/// Demo-mode message handler: optimistic local updates, no outbound traffic.
+pub fn on_msg_demo(mut state: AppState, move msg: Msg) -> tui.Action {
+    let action: tui.Action = reduce(mut state, move msg)
+    state.pending_cmds.clear()
+    action
+}
+
+/// Demo-mode key fallback.
+pub fn on_event_demo(mut state: AppState, ev: terminal.Event) -> tui.Action {
+    match event_to_msg(ev) {
+        .Some(msg) => {
+            let action: tui.Action = reduce(mut state, move msg)
+            state.pending_cmds.clear()
+            action
+        },
+        .None => tui.Action.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background workers
+
+priv fn pause_ms(ms: i64) -> bool needs { std.tasks.Tasks } {
+    let ok: bool = try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false
+    }
+    ok
+}
+
+priv fn send_msg(
+    sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    move msg: Msg,
+) needs { terminal.TermWakeSys } {
+    let _ = sink.send(msg)
+    let _ = waker.wake()
+}
+
+priv enum PollOutcome {
+    Event { pub ev: gaffer.ipc.Event },
+    Empty,
+    Closed { pub reason: str }
+}
+
+priv fn poll_subscription(mut sub: gaffer.ipc.Subscription) -> PollOutcome needs { std.sys.Net } {
+    let outcome: PollOutcome = try {
+        match sub.try_next_event()? {
+            .Some(ev) => PollOutcome.Event { ev: ev },
+            .None => PollOutcome.Empty
+        }
+    } catch {
+        e => PollOutcome.Closed { reason: e.message() }
+    }
+    outcome
+}
+
+/// Reconnecting subscription pump: pushes DeskSnapshot / Connected / Disconnected into the UI.
+pub fn worker_subscription(
+    sock_path: str,
+    sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    stop_ch: std.sync.Channel<u8>,
+) needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks, terminal.TermWakeSys } {
+    let reported_down: bool = false
+    while !stop_ch.is_closed() {
+        let connected: Option<(gaffer.ipc.Subscription, gaffer.ipc.DeskSnapshot)> = try {
+            .Some(gaffer.ipc.Subscription.connect(sock_path)?)
+        } catch {
+            e => {
+                let _ = e.message()
+                .None
+            }
+        }
+        match connected {
+            .None => {
+                if !reported_down {
+                    reported_down = true
+                    send_msg(sink, waker, Msg.Disconnected {
+                        reason: "Waiting for gafferd — reconnecting…"
+                    })
+                }
+                let _ = pause_ms(300)
+            },
+            .Some(pair) => {
+                let (sub, desk) = pair
+                let nonblocking: bool = try {
+                    sub.set_nonblocking(true)?
+                    true
+                } catch {
+                    gaffer.ipc.IpcError.NotRunning { .. } => false,
+                    gaffer.ipc.IpcError.ConnectFailed { .. } => false,
+                    gaffer.ipc.IpcError.Io { .. } => false,
+                    gaffer.ipc.IpcError.Protocol { .. } => false,
+                    gaffer.ipc.IpcError.Remote { .. } => false,
+                    gaffer.ipc.IpcError.Closed => false
+                }
+                if !nonblocking {
+                    gaffer.ipc.Subscription.close(move sub)
+                    if !reported_down {
+                        reported_down = true
+                        send_msg(sink, waker, Msg.Disconnected {
+                            reason: "Waiting for gafferd — reconnecting…"
+                        })
+                    }
+                    let _ = pause_ms(300)
+                    continue
+                }
+                reported_down = false
+                send_msg(sink, waker, Msg.DeskSnapshot { desk: desk })
+                send_msg(sink, waker, Msg.Connected)
+                let live: bool = true
+                while live && !stop_ch.is_closed() {
+                    match poll_subscription(mut sub) {
+                        .Event { ev } => {
+                            match move ev {
+                                .Snapshot { desk } => {
+                                    send_msg(sink, waker, Msg.DeskSnapshot { desk: desk })
+                                },
+                                .Error { message } => {
+                                    send_msg(sink, waker, Msg.CommandFailed { text: message })
+                                },
+                                .Shutdown => {
+                                    live = false
+                                    reported_down = true
+                                    send_msg(sink, waker, Msg.Disconnected {
+                                        reason: "Daemon shut down — reconnecting…"
+                                    })
+                                }
+                            }
+                        },
+                        .Empty => {
+                            let _ = pause_ms(30)
+                        },
+                        .Closed { reason } => {
+                            live = false
+                            reported_down = true
+                            send_msg(sink, waker, Msg.Disconnected { reason: reason })
+                        }
+                    }
+                }
+                gaffer.ipc.Subscription.close(move sub)
+                if live {
+                    break
+                }
+                if !stop_ch.is_closed() {
+                    let _ = pause_ms(250)
+                }
+            }
+        }
+    }
+}
+
+priv enum CommandOutcome {
+    Done,
+    Desk { pub desk: gaffer.ipc.DeskSnapshot },
+    Failed { pub msg: str }
+}
+
+priv fn classify_payload(move payload: gaffer.ipc.ResponsePayload) -> CommandOutcome {
+    match move payload {
+        .Desk { desk } => CommandOutcome.Desk { desk: desk },
+        .Matched { desk, .. } => CommandOutcome.Desk { desk: desk },
+        .BackResult { desk, .. } => CommandOutcome.Desk { desk: desk },
+        .Subscribed { desk } => CommandOutcome.Desk { desk: desk },
+        _ => CommandOutcome.Done
+    }
+}
+
+priv fn send_request(
+    sock_path: str,
+    move req: gaffer.ipc.Request,
+) -> CommandOutcome needs { std.sys.Net, std.sys.Unix } {
+    let connect_error: str = ""
+    let connected: Option<gaffer.ipc.Client> = try {
+        .Some(gaffer.ipc.Client.connect(sock_path)?)
+    } catch {
+        e => {
+            connect_error = e.message()
+            .None
+        }
+    }
+    let .Some(client) = connected else {
+        return CommandOutcome.Failed { msg: connect_error }
+    }
+    let outcome: CommandOutcome = try {
+        let payload: gaffer.ipc.ResponsePayload = gaffer.ipc.Client.call(mut client, move req)?
+        classify_payload(move payload)
+    } catch {
+        e => CommandOutcome.Failed { msg: e.message() }
+    }
+    gaffer.ipc.Client.close(move client)
+    outcome
+}
+
+/// Request pump: one fresh IPC call per queued command, reporting errors as toasts.
+pub fn worker_commands(
+    sock_path: str,
+    cmd_ch: std.sync.Channel<gaffer.ipc.Request>,
+    sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    stop_ch: std.sync.Channel<u8>,
+) needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks, terminal.TermWakeSys } {
+    while !stop_ch.is_closed() && !cmd_ch.is_closed() {
+        let got = cmd_ch.try_recv()
+        match got {
+            .Ok(req) => {
+                match send_request(sock_path, move req) {
+                    .Desk { desk } => send_msg(sink, waker, Msg.DeskSnapshot { desk: desk }),
+                    .Failed { msg } => send_msg(sink, waker, Msg.CommandFailed { text: msg }),
+                    .Done => ()
+                }
+            },
+            .Err(err) => {
+                if err is .Closed {
+                    break
+                }
+                let _ = pause_ms(20)
+            }
+        }
+    }
+}

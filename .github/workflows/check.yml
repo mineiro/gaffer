@@ -1,0 +1,40 @@
+# Checks each push to main and each pull request on clean macOS and Linux runners.
+# Nothing is cached, so nothing can be planted there.
+name: Check
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    name: Check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang
+      - run: scripts/install-blood.sh "$RUNNER_TEMP/blood"
+      - run: echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: scripts/check
+      - name: Build universal macOS app bundle
+        if: runner.os == 'macOS'
+        run: scripts/app.sh --universal

@@ -1,0 +1,330 @@
+namespace gaffer.mcp
+
+/// Server identity advertised during the MCP handshake and modern discovery.
+pub const SERVER_NAME: str = "gaffer"
+
+/// Instructions returned during initialization and discovery.
+pub const INSTRUCTIONS: str = "gaffer controls Elgato key lights on the local desk. Use list_lights to inspect the desk and get_light_info for one light. Set lights with set_light (selector, power, brightness/kelvin/hue/saturation absolute or delta fields, hex colour, color_mode, or raw CLI tokens). Link lamps with link_lights/unlink_lights/set_link_mode/set_link_level. Manage whole-desk looks with list_scenes/save_scene/apply_scene/delete_scene, and undo the last move with undo. Toggle behaviours with get_options/set_option. Read or patch device settings with get_settings/update_settings. Rescan discovery, add or rename devices, and hide lights. Resources gaffer://desk, gaffer://scenes, and gaffer://options expose JSON snapshots. Selectors accept 'all', a light id, or a name substring."
+
+priv struct ToolSpec {
+    name: str
+    title: str
+    description: str
+    schema: str
+    read_only: bool = false
+    destructive: bool = false
+    idempotent: bool = false
+    open_world: bool = false
+}
+
+priv fn make_tool(spec: ToolSpec) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(spec.schema)?
+    let annotations = mcp.Tool.Annotations {
+        title: .Some(spec.title.clone()),
+        read_only_hint: .Some(spec.read_only),
+        destructive_hint: .Some(spec.destructive),
+        idempotent_hint: .Some(spec.idempotent),
+        open_world_hint: .Some(spec.open_world),
+    }
+    let tool = mcp.Tool.new(spec.name.clone(), spec.description.clone(), move schema)
+    let tool2 = tool.with_annotations(move annotations)
+    tool2.with_title(spec.title.clone())
+}
+
+priv const EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+priv const SELECTOR_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector: 'all', a light id, or a name substring."}},"additionalProperties":false}"#
+
+priv const GET_LIGHT_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector: 'all', a light id, or a name substring."}},"required":["selector"],"additionalProperties":false}"#
+
+priv const SET_LIGHT_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector, default 'all'."},"power":{"type":"string","enum":["on","off","toggle"]},"brightness":{"type":"integer","minimum":0,"maximum":100},"brightness_delta":{"type":"integer"},"kelvin":{"type":"integer","minimum":2900,"maximum":7000},"kelvin_delta":{"type":"integer"},"hue":{"type":"integer","minimum":0,"maximum":360},"hue_delta":{"type":"integer"},"saturation":{"type":"integer","minimum":0,"maximum":100},"saturation_delta":{"type":"integer"},"hex":{"type":"string","description":"Hex colour #RRGGBB."},"color_mode":{"type":"string","enum":["cct","hsv"]},"tokens":{"type":"array","items":{"type":"string"},"description":"Raw CLI value tokens such as on, 42%, +10%, 4200k, hue:120, sat:50%, #ff8800, cct, hsv."}},"additionalProperties":false}"#
+
+priv const SET_BRIGHTNESS_ALONE_SCHEMA: str = r#"{"type":"object","properties":{"id":{"type":"string","description":"Exact light id."},"brightness":{"type":"integer","minimum":0,"maximum":100}},"required":["id","brightness"],"additionalProperties":false}"#
+
+priv const LINK_SCHEMA: str = r#"{"type":"object","properties":{"selectors":{"type":"array","items":{"type":"string"},"minItems":2,"description":"At least two light selectors; the first is the reference."},"mirror":{"type":"boolean","description":"Mirror reference values instead of learning offsets.","default":false}},"required":["selectors"],"additionalProperties":false}"#
+
+priv const UNLINK_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector to remove from its gang."}},"required":["selector"],"additionalProperties":false}"#
+
+priv const SET_LINK_MODE_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Any member of the gang."},"mode":{"type":"string","enum":["mirror","offset"]}},"required":["selector","mode"],"additionalProperties":false}"#
+
+priv const SET_LINK_LEVEL_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Any member of the gang."},"level":{"type":"integer","description":"Gang level; members are clamped individually."}},"required":["selector","level"],"additionalProperties":false}"#
+
+priv const SCENE_NAME_SCHEMA: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":64}},"required":["name"],"additionalProperties":false}"#
+
+priv const SET_OPTION_SCHEMA: str = r#"{"type":"object","properties":{"name":{"type":"string","enum":["tungsten","fade","soft-switch","in-turn","nod"]},"on":{"type":"boolean"}},"required":["name","on"],"additionalProperties":false}"#
+
+priv const UPDATE_SETTINGS_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector, default 'all'."},"power_on_behavior":{"type":"integer","minimum":0,"maximum":255},"power_on_brightness":{"type":"integer","minimum":0,"maximum":100},"power_on_kelvin":{"type":"integer","minimum":2900,"maximum":7000},"power_on_hue":{"type":"integer","minimum":0,"maximum":360},"power_on_saturation":{"type":"integer","minimum":0,"maximum":100},"switch_on_duration_ms":{"type":"integer","minimum":0},"switch_off_duration_ms":{"type":"integer","minimum":0},"color_change_duration_ms":{"type":"integer","minimum":0},"bypass_battery":{"type":"boolean"},"energy_saving":{"type":"object","properties":{"enabled":{"type":"boolean"},"minimum_battery_level":{"type":"integer","minimum":0,"maximum":100},"disable_wifi":{"type":"boolean"},"adjust_brightness_enabled":{"type":"boolean"},"adjust_brightness":{"type":"integer","minimum":0,"maximum":100}},"additionalProperties":false},"wifi_led":{"type":"object","properties":{"brightness":{"type":"integer","minimum":0,"maximum":100},"color":{"type":"string"}},"additionalProperties":false},"fav1_led":{"type":"object","properties":{"brightness":{"type":"integer","minimum":0,"maximum":100},"color":{"type":"string"}},"additionalProperties":false},"fav2_led":{"type":"object","properties":{"brightness":{"type":"integer","minimum":0,"maximum":100},"color":{"type":"string"}},"additionalProperties":false}},"additionalProperties":false}"#
+
+priv const ADD_DEVICE_SCHEMA: str = r#"{"type":"object","properties":{"address":{"type":"string","description":"IPv4 address or hostname of the lamp."},"port":{"type":"integer","minimum":1,"maximum":65535,"default":9123},"name":{"type":"string","description":"Optional friendly name."}},"required":["address"],"additionalProperties":false}"#
+
+priv const RENAME_DEVICE_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector."},"name":{"type":"string","minLength":1}},"required":["selector","name"],"additionalProperties":false}"#
+
+priv const SET_HIDDEN_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector."},"hidden":{"type":"boolean"}},"required":["selector","hidden"],"additionalProperties":false}"#
+
+/// Validate and build the gaffer MCP catalog: 22 tools, 3 resources, and 1 prompt.
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    tools.push(make_tool(ToolSpec {
+        name: "list_lights",
+        title: "List lights",
+        description: "List every light on the desk with its state, online status, gang and capabilities. Hidden lights are included with their hidden flag.",
+        schema: EMPTY_SCHEMA,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "get_light_info",
+        title: "Get light info",
+        description: "Get full details for one light addressed by selector: identity, firmware, address, state, capabilities and settings.",
+        schema: GET_LIGHT_SCHEMA,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "set_light",
+        title: "Set light",
+        description: "Set one or more lights (selector defaults to all). Supply structured fields (power, brightness/delta, kelvin/delta, hue/delta, saturation/delta, hex, color_mode) or raw CLI tokens, not both.",
+        schema: SET_LIGHT_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "set_brightness_alone",
+        title: "Set brightness alone",
+        description: "Set one light's brightness without moving its gang partners or changing other state.",
+        schema: SET_BRIGHTNESS_ALONE_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "identify_light",
+        title: "Identify light",
+        description: "Blink (or nod) the addressed lights so they can be found physically.",
+        schema: SELECTOR_SCHEMA,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "link_lights",
+        title: "Link lights",
+        description: "Gang two or more lights so they move together. The first selector is the reference; offset mode learns current brightness differences unless mirror is true.",
+        schema: LINK_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "unlink_lights",
+        title: "Unlink lights",
+        description: "Remove a lamp from its gang; remaining members keep their values and positions.",
+        schema: UNLINK_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "set_link_mode",
+        title: "Set link mode",
+        description: "Switch a gang between mirror and offset tracking.",
+        schema: SET_LINK_MODE_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "set_link_level",
+        title: "Set link level",
+        description: "Drive a whole gang by its notional level, preserving member offsets.",
+        schema: SET_LINK_LEVEL_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "list_scenes",
+        title: "List scenes",
+        description: "List saved scene names on the desk.",
+        schema: EMPTY_SCHEMA,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "save_scene",
+        title: "Save scene",
+        description: "Capture the whole desk (gangs and values) as a named scene.",
+        schema: SCENE_NAME_SCHEMA,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "apply_scene",
+        title: "Apply scene",
+        description: "Apply a saved scene, restoring its gangs and values across present lights.",
+        schema: SCENE_NAME_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "delete_scene",
+        title: "Delete scene",
+        description: "Delete a saved scene by name.",
+        schema: SCENE_NAME_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "undo",
+        title: "Undo",
+        description: "Go back to the look the desk had before the last move.",
+        schema: EMPTY_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "get_options",
+        title: "Get behaviour options",
+        description: "Read the five behaviour switches: tungsten, fade, soft-switch, in-turn, and nod.",
+        schema: EMPTY_SCHEMA,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "set_option",
+        title: "Set behaviour option",
+        description: "Turn one behaviour switch on or off: tungsten, fade, soft-switch, in-turn, or nod.",
+        schema: SET_OPTION_SCHEMA,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "get_settings",
+        title: "Get light settings",
+        description: "Read the firmware settings snapshot for the addressed light.",
+        schema: SELECTOR_SCHEMA,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "update_settings",
+        title: "Update light settings",
+        description: "Patch firmware settings for the addressed light. Supply at least one field.",
+        schema: UPDATE_SETTINGS_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "rescan",
+        title: "Rescan mDNS",
+        description: "Restart discovery browsing and actively query known lights.",
+        schema: EMPTY_SCHEMA,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "add_device",
+        title: "Add device",
+        description: "Add a lamp by address and port (default 9123), with an optional friendly name.",
+        schema: ADD_DEVICE_SCHEMA,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: true,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "rename_device",
+        title: "Rename device",
+        description: "Give a light a friendly display name.",
+        schema: RENAME_DEVICE_SCHEMA,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "set_hidden",
+        title: "Set hidden",
+        description: "Hide or show a light in desk listings without removing it.",
+        schema: SET_HIDDEN_SCHEMA,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })?)
+
+    let resources: Vec<mcp.Resource> = [
+        mcp.Resource {
+            uri: "gaffer://desk",
+            name: "Desk",
+            title: .Some("Desk snapshot"),
+            description: .Some("Lights, gangs, scenes, options and counts as JSON."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "gaffer://scenes",
+            name: "Scenes",
+            title: .Some("Saved scenes"),
+            description: .Some("The saved scene names as a JSON array."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "gaffer://options",
+            name: "Options",
+            title: .Some("Behaviour options"),
+            description: .Some("The five behaviour switches as JSON."),
+            mime_type: .Some("application/json"),
+        },
+    ]
+
+    let prompts: Vec<mcp.Prompt> = [
+        mcp.Prompt {
+            name: "studio-lighting-setup",
+            title: .Some("Studio lighting setup"),
+            description: .Some("Guide the desk through a lighting recipe."),
+            arguments: [mcp.Prompt.Argument {
+                name: "preset",
+                description: .Some("One of camera, reading, focus, or ambient."),
+                required: .Some(false),
+            }],
+        },
+    ]
+
+    mcp.Catalog.new(
+        tools: tools,
+        resources: .Static(resources),
+        prompts: .Static(prompts),
+    )?
+}

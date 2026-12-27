@@ -1,0 +1,336 @@
+namespace gaffer.core.link
+
+// Ganging lamps so they move as one instrument.
+
+/// How linked lamps track each other.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LinkMode {
+    Mirror,
+    Offset
+}
+
+/// The wire's ink in the panel: solid for mirror, dashed for offset.
+pub fn LinkMode.as_str(m: LinkMode) -> str {
+    match m {
+        .Mirror => "mirror"
+        .Offset => "offset"
+    }
+}
+
+/// Parse a stored link mode.
+pub fn LinkMode.parse(s: str) -> Option<LinkMode> {
+    let token: str = s.trim()
+    if std.text.eq_ignore_ascii_case(token, "mirror") {
+        .Some(.Mirror)
+    } else if std.text.eq_ignore_ascii_case(token, "offset") {
+        .Some(.Offset)
+    } else {
+        .None
+    }
+}
+
+/// One member's brightness offset from the gang's level.
+@derive(Eq, Ord, Show, std.Json)
+pub struct LinkOffset {
+    pub id: str,
+    pub offset: i32
+}
+
+/// A gang of lamps that move together.
+@derive(Eq, Show, std.Json)
+pub struct Link {
+    pub mode: LinkMode,
+    pub reference: str,
+    pub offsets: Vec<LinkOffset>
+}
+
+priv fn sort_offsets(mut items: Vec<LinkOffset>) {
+    items.sort()
+}
+
+priv fn find_offset(items: [LinkOffset], id: str) -> Option<i32> {
+    for item in items {
+        if item.id == id {
+            return .Some(item.offset)
+        }
+    }
+    .None
+}
+
+/// Gang these members so they take identical values. The first named wins.
+pub fn Link.mirror(members: [str]) -> Link {
+    let offsets: Vec<LinkOffset> = []
+    let reference: str = ""
+    for i in 0..members.len() {
+        let id: str = members[i]
+        if i == 0 {
+            reference = id.clone()
+        }
+        if find_offset(offsets, id) is .None {
+            offsets.push(LinkOffset { id: id.clone(), offset: 0 })
+        }
+    }
+    sort_offsets(mut offsets)
+    Link { mode: .Mirror, reference: reference, offsets: offsets }
+}
+
+/// Gang these members, learning the brightness differences they have now.
+pub fn Link.learn(members: [(str, gaffer.core.state.LightState)]) -> Link {
+    let reference: str = ""
+    let level: i32 = 0
+    if members.len() > 0 {
+        reference = members[0].0.clone()
+        level = members[0].1.brightness.to_i32()
+    }
+    let offsets: Vec<LinkOffset> = []
+    for i in 0..members.len() {
+        let id: str = members[i].0
+        let offset: i32 = members[i].1.brightness.to_i32() - level
+        let found: bool = for j in 0..offsets.len() {
+            if offsets[j].id == id {
+                offsets[j].offset = offset
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            offsets.push(LinkOffset { id: id.clone(), offset: offset })
+        }
+    }
+    sort_offsets(mut offsets)
+    Link { mode: .Offset, reference: reference, offsets: offsets }
+}
+
+/// The member whose values win when mirrored.
+pub fn Link.reference(l: Link) -> str {
+    l.reference.clone()
+}
+
+/// Rebuild a link from stored parts; unknown references fall back to the first member.
+pub fn Link.from_parts(
+    mode: LinkMode,
+    reference: Option<str>,
+    offsets: [LinkOffset],
+) -> Link {
+    let items: Vec<LinkOffset> = []
+    for i in 0..offsets.len() {
+        let id: str = offsets[i].id.clone()
+        let off: i32 = offsets[i].offset
+        let found: bool = for j in 0..items.len() {
+            if items[j].id == id {
+                items[j].offset = off
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            items.push(LinkOffset { id: id, offset: off })
+        }
+    }
+    sort_offsets(mut items)
+
+    let chosen: Option<str> = match reference {
+        .Some(wanted) => {
+            if find_offset(items, wanted) is .Some(_) {
+                .Some(wanted.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let ref_id: str = match chosen {
+        .Some(id) => id
+        .None => {
+            if items.len() > 0 {
+                items[0].id.clone()
+            } else {
+                ""
+            }
+        }
+    }
+    Link { mode: mode, reference: ref_id, offsets: items }
+}
+
+/// Change how the gang tracks, returning member states a mirror must move to.
+pub fn Link.set_mode(
+    mut l: Link,
+    mode: LinkMode,
+    states: Map<str, gaffer.core.state.LightState>,
+) -> Option<Map<str, gaffer.core.state.LightState>> {
+    let reference: str = l.reference.clone()
+    let .Some(reference_state) = states.get_cloned_str(reference) else {
+        return .None
+    }
+    l.mode = mode
+
+    match mode {
+        .Mirror => {
+            for i in 0..l.offsets.len() {
+                l.offsets[i].offset = 0
+            }
+            .Some(Link.resolve(l, reference, reference_state))
+        }
+        .Offset => {
+            let level: i32 = reference_state.brightness.to_i32()
+            for i in 0..l.offsets.len() {
+                let id: str = l.offsets[i].id.clone()
+                if states.get_cloned_str(id) is .Some(s) {
+                    l.offsets[i].offset = s.brightness.to_i32() - level
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Members and their offsets, sorted by id for deterministic storage.
+pub fn Link.offsets(l: Link) -> Vec<LinkOffset> {
+    l.offsets.clone()
+}
+
+pub fn Link.members(l: Link) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in l.offsets {
+        out.push(item.id.clone())
+    }
+    out
+}
+
+/// Reference first, then the remaining members sorted by id.
+pub fn Link.ordered_members(l: Link) -> Vec<str> {
+    let out: Vec<str> = []
+    if !l.reference.is_empty() && l.contains(l.reference) {
+        out.push(l.reference.clone())
+    }
+    for item in l.offsets {
+        if item.id != l.reference {
+            out.push(item.id.clone())
+        }
+    }
+    out
+}
+
+pub fn Link.len(l: Link) -> u64 {
+    l.offsets.len()
+}
+
+pub fn Link.is_empty(l: Link) -> bool {
+    l.offsets.is_empty()
+}
+
+pub fn Link.contains(l: Link, member: str) -> bool {
+    find_offset(l.offsets, member).is_some()
+}
+
+/// This member's brightness offset from the link's level.
+pub fn Link.offset_of(l: Link, member: str) -> Option<i32> {
+    find_offset(l.offsets, member)
+}
+
+/// Drop a member, promoting a new reference if it was the reference.
+pub fn Link.remove(mut l: Link, member: str) {
+    let idx: Option<u64> = .None
+    for i in 0..l.offsets.len() {
+        if l.offsets[i].id == member {
+            idx = .Some(i)
+            break
+        }
+    }
+    match idx {
+        .Some(i) => {
+            let _ = l.offsets.try_remove(i)
+            if l.reference == member {
+                if l.offsets.len() > 0 {
+                    l.reference = l.offsets[0].id.clone()
+                } else {
+                    l.reference = ""
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// What every member becomes when `mover` is set to `next`.
+pub fn Link.resolve(
+    l: Link,
+    mover: str,
+    next: gaffer.core.state.LightState,
+) -> Map<str, gaffer.core.state.LightState> {
+    match l.offset_of(mover) {
+        .Some(mover_offset) => {
+            Link.resolve_from_level(l, next.brightness.to_i32() - mover_offset, next)
+        }
+        .None => Map.new()
+    }
+}
+
+/// What every member becomes when the gang is set to `level`.
+pub fn Link.resolve_from_level(
+    l: Link,
+    level: i32,
+    template: gaffer.core.state.LightState,
+) -> Map<str, gaffer.core.state.LightState> {
+    let out: Map<str, gaffer.core.state.LightState> = Map.new()
+    for item in l.offsets {
+        let raw: i64 = level.to_i64() + item.offset.to_i64()
+        let clamped: i64 = std.num.clamp(raw, 0, 100)
+        let brightness: u8 = clamped.to_u8()
+        let state = gaffer.core.state.LightState {
+            on: template.on,
+            brightness: brightness,
+            kelvin: template.kelvin,
+            color_mode: template.color_mode,
+            hue: template.hue,
+            saturation: template.saturation
+        }
+        out.insert(item.id.clone(), state)
+    }
+    out
+}
+
+/// The gang's current level, derived from any member present in `states`.
+pub fn Link.level(l: Link, states: Map<str, gaffer.core.state.LightState>) -> Option<i32> {
+    for item in l.offsets {
+        if states.get_cloned_str(item.id) is .Some(s) {
+            return .Some(s.brightness.to_i32() - item.offset)
+        }
+    }
+    .None
+}
+
+/// Re-learn one member's offset after it was adjusted on its own.
+pub fn Link.relearn(
+    mut l: Link,
+    member: str,
+    brightness: u8,
+    others: Map<str, gaffer.core.state.LightState>,
+) -> bool {
+    if !l.contains(member) {
+        return false
+    }
+
+    let level: Option<i32> = .None
+    for item in l.offsets {
+        if item.id != member {
+            if others.get_cloned_str(item.id) is .Some(s) {
+                level = .Some(s.brightness.to_i32() - item.offset)
+                break
+            }
+        }
+    }
+    let .Some(level_value) = level else {
+        return false
+    }
+
+    for i in 0..l.offsets.len() {
+        if l.offsets[i].id == member {
+            l.offsets[i].offset = brightness.to_i32() - level_value
+        }
+    }
+    l.mode = .Offset
+    true
+}

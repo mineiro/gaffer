@@ -1,0 +1,1327 @@
+/// Output formats: human tables, cards, JSON, Waybar, SketchyBar and watch lines.
+namespace gaffer.cli
+
+// ---------------------------------------------------------------------------
+// Display width (Unicode scalars, not UTF-8 bytes)
+// ---------------------------------------------------------------------------
+
+pub fn scalar_width(c: u32) -> u64 {
+    if c == 0 {
+        return 0
+    }
+    if c < 32 || (c >= 0x7F && c < 0xA0) {
+        return 0
+    }
+    if (c >= 0x0300 && c <= 0x036F)
+        || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x2060 && c <= 0x2064)
+        || c == 0xFEFF
+        || (c >= 0xFE00 && c <= 0xFE0F)
+    {
+        return 0
+    }
+    if (c >= 0x1100 && c <= 0x115F)
+        || (c >= 0x2E80 && c <= 0xA4CF && c != 0x303F)
+        || (c >= 0xAC00 && c <= 0xD7A3)
+        || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0xFE30 && c <= 0xFE4F)
+        || (c >= 0xFF00 && c <= 0xFF60)
+        || (c >= 0xFFE0 && c <= 0xFFE6)
+        || (c >= 0x1F300 && c <= 0x1FAFF)
+        || (c >= 0x20000 && c <= 0x3FFFD)
+    {
+        return 2
+    }
+    1
+}
+
+pub fn display_width(text: str) -> u64 {
+    let width: u64 = 0
+    for c: u32 in text.chars() {
+        width += scalar_width(c)
+    }
+    width
+}
+
+pub fn pad_right(text: str, width: u64) -> str {
+    let used: u64 = display_width(text)
+    if used >= width {
+        text.clone()
+    } else {
+        let spaces: str = std.text.repeat(" ", width - used)
+        "${text}${spaces}"
+    }
+}
+
+pub fn pad_left(text: str, width: u64) -> str {
+    let used: u64 = display_width(text)
+    if used >= width {
+        text.clone()
+    } else {
+        let spaces: str = std.text.repeat(" ", width - used)
+        "${spaces}${text}"
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// `1 light` / `2 lights`, used so command summaries never say `1 lights`.
+pub fn plural(count: u64, one: str, many: str) -> str {
+    if count == 1 {
+        "1 ${one}"
+    } else {
+        "${count} ${many}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TTY styling (opt-in; plain output never carries an escape byte)
+// ---------------------------------------------------------------------------
+
+pub const ANSI_RESET: str = "\u{1b}[0m"
+pub const ANSI_HEADER: str = "\u{1b}[38;5;245m"
+pub const ANSI_BRASS: str = "\u{1b}[38;5;214m"
+pub const ANSI_DIM: str = "\u{1b}[38;5;242m"
+pub const ANSI_GREEN: str = "\u{1b}[38;5;114m"
+pub const ANSI_RED: str = "\u{1b}[38;5;203m"
+
+/// Colour only on an interactive stdout, and never when `NO_COLOR` is set.
+pub fn use_color() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR").is_none()
+}
+
+priv fn paint(text: str, code: str, color: bool) -> str {
+    if !color || text.is_empty() || code.is_empty() {
+        text.clone()
+    } else {
+        "${code}${text}${ANSI_RESET}"
+    }
+}
+
+priv fn rgb_code(rgb: gaffer.core.color.Rgb) -> str {
+    "\u{1b}[38;2;${rgb.r};${rgb.g};${rgb.b}m"
+}
+
+pub fn state_color(state: gaffer.core.state.LightState) -> str {
+    match state.color_mode {
+        .Cct => rgb_code(gaffer.core.color.kelvin_to_rgb(state.kelvin)),
+        .Hsv => rgb_code(gaffer.core.color.hsv_to_rgb(state.hue, state.saturation, 100))
+    }
+}
+
+priv fn state_ansi(word: str) -> str {
+    match word {
+        "on" => ANSI_BRASS,
+        "offline" => ANSI_RED,
+        "off" => ANSI_DIM,
+        "mixed" => ANSI_BRASS,
+        _ => ""
+    }
+}
+
+priv fn paint_state(word: str, color: bool) -> str {
+    paint(word, state_ansi(word), color)
+}
+
+priv fn styled_cell(text: str, width: u64, right: bool, code: str, color: bool) -> str {
+    let padded: str = if right {
+        pad_left(text, width)
+    } else {
+        pad_right(text, width)
+    }
+    paint(padded, code, color)
+}
+
+// ---------------------------------------------------------------------------
+// Shared labels
+// ---------------------------------------------------------------------------
+
+pub fn signed(n: i32) -> str {
+    if n >= 0 {
+        "+${n}"
+    } else {
+        "${n}"
+    }
+}
+
+pub fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() {
+        ""
+    } else {
+        lines[0].clone()
+    }
+}
+
+pub fn color_label(state: gaffer.core.state.LightState) -> str {
+    match state.color_mode {
+        .Cct => "${state.kelvin}K",
+        .Hsv => {
+            let rgb = gaffer.core.color.hsv_to_rgb(state.hue, state.saturation, 100)
+            gaffer.core.color.format_hex_rgb(rgb)
+        }
+    }
+}
+
+pub fn battery_short(b: gaffer.core.settings.BatteryInfo) -> str {
+    if b.power_source == 2 {
+        "${b.level_percent()}% BAT"
+    } else {
+        "AC"
+    }
+}
+
+pub fn kind_name(k: gaffer.core.accessory.AccessoryKind) -> str {
+    match k {
+        .KeyLight => "KeyLight",
+        .KeyLightAir => "KeyLightAir",
+        .KeyLightMini => "KeyLightMini",
+        .KeyLightMk2 => "KeyLightMk2",
+        .KeyLightAirMk2 => "KeyLightAirMk2",
+        .KeyLightNeo => "KeyLightNeo",
+        .RingLight => "RingLight",
+        .RingLightAir => "RingLightAir",
+        .LightStrip => "LightStrip",
+        .LightStripPro => "LightStripPro",
+        .EveLightStrip => "EveLightStrip",
+        .Unknown => "Unknown"
+    }
+}
+
+pub fn capabilities_text(caps: gaffer.core.accessory.Capabilities) -> str {
+    let parts: Vec<str> = []
+    if caps.supports_cct {
+        parts.push("cct")
+    }
+    if caps.supports_color {
+        parts.push("color")
+    }
+    if caps.supports_battery {
+        parts.push("battery")
+    }
+    if caps.supports_scenes {
+        parts.push("scenes")
+    }
+    if caps.supports_js_scenes {
+        parts.push("js-scenes")
+    }
+    if caps.supports_remote {
+        parts.push("remote")
+    }
+    if caps.supports_wifi_led {
+        parts.push("wifi-led")
+    }
+    if caps.supports_fav_leds {
+        parts.push("fav-leds")
+    }
+    if caps.supports_power_info {
+        parts.push("power-info")
+    }
+    if parts.is_empty() {
+        "none"
+    } else {
+        std.text.join(parts, ", ")
+    }
+}
+
+priv fn gang_label(light: gaffer.ipc.LightView, gang: gaffer.ipc.GangView) -> str {
+    if gang.mode == "mirror" {
+        "⧉ =MIR"
+    } else {
+        "⧉ Δ${signed(gang.offset_of(light.id))}"
+    }
+}
+
+pub fn info_cell(light: gaffer.ipc.LightView, total: u64) -> str {
+    if light.is_group {
+        return "${light.online_count} of ${total} online"
+    }
+    let parts: Vec<str> = []
+    if !light.address.is_empty() {
+        parts.push(light.address.clone())
+    }
+    if light.gang is .Some(gang) {
+        parts.push(gang_label(light, gang))
+    }
+    if light.battery is .Some(battery) {
+        parts.push(battery_short(battery))
+    }
+    if light.wifi is .Some(wifi) {
+        parts.push("${wifi.rssi} dBm")
+    }
+    if !light.last_error.is_empty() {
+        parts.push("(${first_line(light.last_error)})")
+    }
+    std.text.join(parts, "  ")
+}
+
+// ---------------------------------------------------------------------------
+// Table, cards and summaries
+// ---------------------------------------------------------------------------
+
+/// State of the All Lights row: honest about a partially lit desk.
+pub fn group_state_word(desk: gaffer.ipc.DeskSnapshot) -> str {
+    let online: u64 = 0
+    let lit: u64 = 0
+    for light in desk.lights {
+        if light.is_group {
+            continue
+        }
+        if light.online {
+            online += 1
+            if light.state.on {
+                lit += 1
+            }
+        }
+    }
+    if online == 0 {
+        "offline"
+    } else if lit == 0 {
+        "off"
+    } else if lit == online {
+        "on"
+    } else {
+        "mixed"
+    }
+}
+
+pub fn table(desk: gaffer.ipc.DeskSnapshot) -> str {
+    table_styled(desk, false)
+}
+
+pub fn table_styled(desk: gaffer.ipc.DeskSnapshot, color: bool) -> str {
+    if desk.lights.is_empty() {
+        return "no lights found\n"
+    }
+
+    let names: Vec<str> = []
+    let states: Vec<str> = []
+    let brights: Vec<str> = []
+    let colors: Vec<str> = []
+    let infos: Vec<str> = []
+    let state_codes: Vec<str> = []
+    let color_codes: Vec<str> = []
+    let info_codes: Vec<str> = []
+    let total: u64 = desk.lights.len()
+
+    let name_w: u64 = display_width("NAME")
+    let state_w: u64 = max_u64(display_width("STATE"), 7)
+    let bright_w: u64 = display_width("BRIGHT")
+    let color_w: u64 = display_width("COLOR")
+
+    let i: u64 = 0
+    while i < desk.lights.len() {
+        let light = desk.lights[i]
+        let name: str = light.name.clone()
+        let state: str = light.state_word()
+        let bright: str = "${light.state.brightness}%"
+        let color_text: str = color_label(light.state)
+        let info: str = info_cell(light, total)
+        let state_code: str = state_ansi(state)
+        let color_code: str = state_color(light.state)
+        names.push(name.clone())
+        states.push(state.clone())
+        brights.push(bright.clone())
+        colors.push(color_text.clone())
+        infos.push(info.clone())
+        state_codes.push(state_code.clone())
+        color_codes.push(color_code.clone())
+        info_codes.push("")
+        if display_width(name) > name_w {
+            name_w = display_width(name)
+        }
+        if display_width(state) > state_w {
+            state_w = display_width(state)
+        }
+        if display_width(bright) > bright_w {
+            bright_w = display_width(bright)
+        }
+        if display_width(color_text) > color_w {
+            color_w = display_width(color_text)
+        }
+        i += 1
+    }
+
+    let group_name: str = if desk.group.name.is_empty() {
+        "All Lights"
+    } else {
+        desk.group.name.clone()
+    }
+    let group_state: str = group_state_word(desk)
+    let group_bright: str = "${desk.group.state.brightness}%"
+    let group_color: str = color_label(desk.group.state)
+    let group_info: str = info_cell(desk.group, total)
+    let group_state_code: str = state_ansi(group_state)
+    let group_color_code: str = state_color(desk.group.state)
+    let group_info_code: str = if desk.group.online_count > 0 {
+        ANSI_GREEN
+    } else {
+        ANSI_RED
+    }
+    names.push(group_name.clone())
+    states.push(group_state.clone())
+    brights.push(group_bright.clone())
+    colors.push(group_color.clone())
+    infos.push(group_info.clone())
+    state_codes.push(group_state_code.clone())
+    color_codes.push(group_color_code.clone())
+    info_codes.push(group_info_code.clone())
+    if display_width(group_name) > name_w {
+        name_w = display_width(group_name)
+    }
+    if display_width(group_state) > state_w {
+        state_w = display_width(group_state)
+    }
+    if display_width(group_bright) > bright_w {
+        bright_w = display_width(group_bright)
+    }
+    if display_width(group_color) > color_w {
+        color_w = display_width(group_color)
+    }
+
+    let header: str = ""
+    header.push(pad_right("NAME", name_w))
+    header.push("  ")
+    header.push(pad_right("STATE", state_w))
+    header.push("  ")
+    header.push(pad_left("BRIGHT", bright_w))
+    header.push("  ")
+    header.push(pad_left("COLOR", color_w))
+    header.push("  INFO")
+
+    let out: str = ""
+    out.push(paint(header, ANSI_HEADER, color))
+    out.push("\n")
+
+    for row in 0..names.len() {
+        out.push(pad_right(names[row], name_w))
+        out.push("  ")
+        out.push(styled_cell(states[row], state_w, false, state_codes[row], color))
+        out.push("  ")
+        out.push(pad_left(brights[row], bright_w))
+        out.push("  ")
+        out.push(styled_cell(colors[row], color_w, true, color_codes[row], color))
+        out.push("  ")
+        out.push(paint(infos[row], info_codes[row], color))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn settings_card(s: gaffer.core.settings.LightSettings) -> str {
+    settings_card_styled(s, false)
+}
+
+pub fn settings_card_styled(s: gaffer.core.settings.LightSettings, color: bool) -> str {
+    let out: str = ""
+    let behavior: str = if s.power_on_behavior == 1 { "last" } else { "defaults" }
+    out.push("Power on: ${behavior}\n")
+    out.push("Default brightness: ${s.power_on_brightness}%\n")
+    out.push("Default colour: ${s.power_on_kelvin}K\n")
+    let studio: str = paint_state(if s.bypass_battery { "on" } else { "off" }, color)
+    let energy: str = paint_state(if s.energy_saving.enabled { "on" } else { "off" }, color)
+    let disable_wifi: str = paint_state(
+        if s.energy_saving.disable_wifi { "on" } else { "off" },
+        color
+    )
+    out.push("Studio mode: ${studio}\n")
+    out.push("Energy saving: ${energy}\n")
+    out.push("Minimum battery: ${s.energy_saving.minimum_battery_level}%\n")
+    out.push("Disable Wi-Fi on low: ${disable_wifi}\n")
+    match s.wifi_led {
+        .Some(led) => out.push("Wi-Fi LED: ${led.brightness}% ${led.color}\n"),
+        .None => out.push("Wi-Fi LED: —\n")
+    }
+    out
+}
+
+pub fn settings_text(settings: gaffer.core.settings.LightSettings) -> str {
+    settings_text_styled(settings, false)
+}
+
+pub fn settings_text_styled(settings: gaffer.core.settings.LightSettings, color: bool) -> str {
+    settings_card_styled(settings, color)
+}
+
+pub fn info_text(light: gaffer.ipc.LightView) -> str {
+    info_text_styled(light, false)
+}
+
+pub fn info_text_styled(light: gaffer.ipc.LightView, color: bool) -> str {
+    let out: str = ""
+    out.push("Name: ${light.name}\n")
+    out.push("ID: ${light.id}\n")
+    out.push("Model: ${light.model}\n")
+    out.push("Kind: ${gaffer.core.accessory.kind_label(light.kind)} (board ${light.board_type})\n")
+    out.push("Serial: ${light.serial_number}\n")
+    out.push("Firmware: ${light.firmware} (build ${light.firmware_build})\n")
+    out.push("Address: ${light.address}\n")
+    out.push("Capabilities: ${capabilities_text(light.capabilities)}\n")
+    let state_word: str = paint_state(light.state_word(), color)
+    let state_color_text: str = paint(
+        color_label(light.state),
+        state_color(light.state),
+        color
+    )
+    out.push(
+        "State: ${state_word} ${light.state.brightness}% ${state_color_text}\n"
+    )
+    if light.wifi is .Some(wifi) {
+        let ssid: str = if wifi.ssid.is_empty() { "unknown" } else { wifi.ssid.clone() }
+        out.push("Wi-Fi: ${ssid} ${wifi.frequency_mhz} MHz ${wifi.rssi} dBm\n")
+    } else {
+        out.push("Wi-Fi: —\n")
+    }
+    if light.battery is .Some(battery) {
+        out.push(
+            "Battery: ${battery_short(battery)} (${battery.level_percent()}%, status ${battery.status}, ${battery.current_battery_voltage_mv} mV, input ${battery.input_charge_voltage_mv} mV / ${battery.input_charge_current_ma} mA)\n"
+        )
+    } else {
+        out.push("Battery: —\n")
+    }
+    if light.power_info is .Some(power) {
+        out.push(
+            "Power Info: mode ${power.operation_mode}, max brightness ${power.maximum_brightness}%, max ${power.maximum_lumen} lm\n"
+        )
+    } else {
+        out.push("Power Info: —\n")
+    }
+    if light.remote_info is .Some(remote) {
+        let paired: str = if remote.paired { "yes" } else { "no" }
+        out.push(
+            "Remote Info: paired ${paired}, status ${remote.pairing_status}, broadcast ${remote.broadcast_mode}\n"
+        )
+    } else {
+        out.push("Remote Info: —\n")
+    }
+    if light.settings is .Some(settings) {
+        out.push("Settings:\n")
+        for line in settings_card(settings).lines() {
+            out.push("  ${line}\n")
+        }
+    } else {
+        out.push("Settings: —\n")
+    }
+    out
+}
+
+pub fn links_text(desk: gaffer.ipc.DeskSnapshot) -> str {
+    links_text_styled(desk, false)
+}
+
+pub fn links_text_styled(desk: gaffer.ipc.DeskSnapshot, color: bool) -> str {
+    if desk.links.is_empty() {
+        return "no gangs\n"
+    }
+    let out: str = ""
+    for gang in desk.links {
+        let reference: str = light_name(desk, gang.reference)
+        let marker: str = if gang.mode == "mirror" { "⧉ =MIR" } else { "⧉ Δ" }
+        out.push(paint(marker, ANSI_HEADER, color))
+        out.push("  ref ${reference}  ")
+        let first: bool = true
+        let ordered: Vec<gaffer.core.link.LinkOffset> = []
+        for member in gang.members {
+            if member.id == gang.reference {
+                ordered.push(member.clone())
+            }
+        }
+        for member in gang.members {
+            if member.id != gang.reference {
+                ordered.push(member.clone())
+            }
+        }
+        for member in ordered {
+            if !first {
+                out.push(", ")
+            }
+            first = false
+            let name: str = light_name(desk, member.id)
+            if gang.mode == "mirror" {
+                out.push(name)
+            } else {
+                out.push("${name} (Δ${signed(member.offset)})")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn light_name(desk: gaffer.ipc.DeskSnapshot, id: str) -> str {
+    for light in desk.lights {
+        if light.id == id {
+            return light.name.clone()
+        }
+    }
+    id.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Scene cue table
+// ---------------------------------------------------------------------------
+
+priv struct SceneRow {
+    name: str
+    marker: str
+    marker_code: str
+    lamps: str
+    bright: str
+    look: str
+    look_code: str
+}
+
+priv struct PreviewSummary {
+    ganged: u64
+    loose: u64
+    total: u64
+    sum_bright: u64
+    cct: u64
+    hsv: u64
+    sum_kelvin: u64
+    sum_r: u64
+    sum_g: u64
+    sum_b: u64
+}
+
+priv fn summarize_preview(preview: gaffer.ipc.ScenePreview) -> PreviewSummary {
+    let s = PreviewSummary {
+        ganged: 0,
+        loose: 0,
+        total: 0,
+        sum_bright: 0,
+        cct: 0,
+        hsv: 0,
+        sum_kelvin: 0,
+        sum_r: 0,
+        sum_g: 0,
+        sum_b: 0
+    }
+    for swatch in preview.swatches {
+        s.total += 1
+        s.sum_bright += swatch.brightness.to_u64()
+        if swatch.gang_group >= 0 {
+            s.ganged += 1
+        } else {
+            s.loose += 1
+        }
+        let rgb: gaffer.core.color.Rgb = if swatch.color_mode is .Cct {
+            s.cct += 1
+            s.sum_kelvin += swatch.kelvin.to_u64()
+            gaffer.core.color.kelvin_to_rgb(swatch.kelvin)
+        } else {
+            s.hsv += 1
+            gaffer.core.color.hsv_to_rgb(swatch.hue, swatch.saturation, 100)
+        }
+        s.sum_r += rgb.r.to_u64()
+        s.sum_g += rgb.g.to_u64()
+        s.sum_b += rgb.b.to_u64()
+    }
+    s
+}
+
+priv fn preview_avg_rgb(s: PreviewSummary) -> gaffer.core.color.Rgb {
+    if s.total == 0 {
+        return gaffer.core.color.Rgb { r: 0, g: 0, b: 0 }
+    }
+    gaffer.core.color.Rgb {
+        r: (s.sum_r / s.total).to_u8(),
+        g: (s.sum_g / s.total).to_u8(),
+        b: (s.sum_b / s.total).to_u8()
+    }
+}
+
+priv fn preview_lamps(s: PreviewSummary) -> str {
+    if s.total == 0 {
+        "no lights"
+    } else if s.total == 1 {
+        "1 light"
+    } else if s.ganged == 0 {
+        "${s.loose} loose"
+    } else if s.loose == 0 {
+        "${s.ganged} ganged"
+    } else {
+        "${s.ganged} ganged · ${s.loose} loose"
+    }
+}
+
+priv fn preview_look(s: PreviewSummary) -> str {
+    if s.total == 0 {
+        "—"
+    } else if s.hsv == 0 {
+        "cct ${s.sum_kelvin / s.cct}K"
+    } else if s.cct == 0 {
+        "hsv ${gaffer.core.color.format_hex_rgb(preview_avg_rgb(s))}"
+    } else {
+        "cct+hsv"
+    }
+}
+
+priv fn scene_row(preview: gaffer.ipc.ScenePreview) -> SceneRow {
+    let marker: str = if !preview.active {
+        "—"
+    } else if preview.drifted {
+        "● active (drifted)"
+    } else {
+        "● active"
+    }
+    let marker_code: str = if !preview.active {
+        ANSI_DIM
+    } else if preview.drifted {
+        ANSI_BRASS
+    } else {
+        ANSI_GREEN
+    }
+    let s = summarize_preview(preview)
+    let lamps: str = preview_lamps(s)
+    let bright: str = if s.total == 0 {
+        "—"
+    } else {
+        "${s.sum_bright / s.total}%"
+    }
+    let look: str = preview_look(s)
+    let look_code: str = if s.total == 0 {
+        ""
+    } else {
+        rgb_code(preview_avg_rgb(s))
+    }
+    SceneRow {
+        name: preview.name.clone(),
+        marker: marker,
+        marker_code: marker_code,
+        lamps: lamps,
+        bright: bright,
+        look: look,
+        look_code: look_code
+    }
+}
+
+pub fn scenes_text(desk: gaffer.ipc.DeskSnapshot) -> str {
+    scenes_text_styled(desk, false)
+}
+
+pub fn scenes_text_styled(desk: gaffer.ipc.DeskSnapshot, color: bool) -> str {
+    if desk.scenes.is_empty() && desk.scene_previews.is_empty() {
+        return ""
+    }
+    let rows: Vec<SceneRow> = []
+    if desk.scenes.is_empty() {
+        let pidx: u64 = 0
+        while pidx < desk.scene_previews.len() {
+            rows.push(scene_row(desk.scene_previews[pidx].clone()))
+            pidx += 1
+        }
+    } else {
+        let idx: u64 = 0
+        while idx < desk.scenes.len() {
+            let name: str = desk.scenes[idx].clone()
+            let found: Option<gaffer.ipc.ScenePreview> = .None
+            let p: u64 = 0
+            while p < desk.scene_previews.len() {
+                if desk.scene_previews[p].name == name {
+                    found = .Some(desk.scene_previews[p].clone())
+                }
+                p += 1
+            }
+            match found {
+                .Some(preview) => rows.push(scene_row(preview)),
+                .None => rows.push(scene_row(gaffer.ipc.ScenePreview {
+                    name: name.clone(),
+                    swatches: [],
+                    active: false,
+                    drifted: false
+                }))
+            }
+            idx += 1
+        }
+    }
+
+    let name_w: u64 = display_width("SCENE")
+    let marker_w: u64 = display_width("STATE")
+    let lamps_w: u64 = display_width("LAMPS")
+    let bright_w: u64 = display_width("BRIGHT")
+    let look_w: u64 = display_width("COLOR")
+    let r: u64 = 0
+    while r < rows.len() {
+        let row = rows[r]
+        if display_width(row.name) > name_w {
+            name_w = display_width(row.name)
+        }
+        if display_width(row.marker) > marker_w {
+            marker_w = display_width(row.marker)
+        }
+        if display_width(row.lamps) > lamps_w {
+            lamps_w = display_width(row.lamps)
+        }
+        if display_width(row.bright) > bright_w {
+            bright_w = display_width(row.bright)
+        }
+        if display_width(row.look) > look_w {
+            look_w = display_width(row.look)
+        }
+        r += 1
+    }
+
+    let header: str = ""
+    header.push(pad_right("SCENE", name_w))
+    header.push("  ")
+    header.push(pad_right("STATE", marker_w))
+    header.push("  ")
+    header.push(pad_right("LAMPS", lamps_w))
+    header.push("  ")
+    header.push(pad_left("BRIGHT", bright_w))
+    header.push("  ")
+    header.push(pad_right("COLOR", look_w))
+
+    let out: str = ""
+    out.push(paint(header, ANSI_HEADER, color))
+    out.push("\n")
+    let j: u64 = 0
+    while j < rows.len() {
+        let row = rows[j]
+        out.push(pad_right(row.name, name_w))
+        out.push("  ")
+        out.push(styled_cell(row.marker, marker_w, false, row.marker_code, color))
+        out.push("  ")
+        out.push(pad_right(row.lamps, lamps_w))
+        out.push("  ")
+        out.push(pad_left(row.bright, bright_w))
+        out.push("  ")
+        out.push(styled_cell(row.look, look_w, false, row.look_code, color))
+        out.push("\n")
+        j += 1
+    }
+    out
+}
+
+pub fn scene_listing_json(desk: gaffer.ipc.DeskSnapshot) -> str {
+    let w = jo()
+    j_begin_obj(mut w)
+    j_key(mut w, "scenes")
+    j_begin_arr(mut w)
+    for name in desk.scenes {
+        j_str(mut w, name)
+    }
+    j_end_arr(mut w)
+    j_key(mut w, "previews")
+    j_raw(mut w, std.json.encode(desk.scene_previews))
+    j_end_obj(mut w)
+    pretty(j_finish(move w))
+}
+
+pub fn options_text(options: gaffer.core.hand.Options) -> str {
+    options_text_styled(options, false)
+}
+
+pub fn options_text_styled(options: gaffer.core.hand.Options, color: bool) -> str {
+    let out: str = ""
+    for name in gaffer.core.hand.Options.names() {
+        let value: bool = options.get(name) ?? false
+        let what: str = gaffer.core.hand.Options.describe(name) ?? ""
+        let word: str = if value { "on" } else { "off" }
+        out.push(
+            "${pad_right(name, 12)} ${styled_cell(word, 4, false, state_ansi(word), color)} ${what}\n"
+        )
+    }
+    out
+}
+
+pub fn version_text(
+    cli_version: str,
+    info: gaffer.ipc.VersionInfo,
+    socket: str,
+) -> str {
+    let out: str = ""
+    out.push("gaffer   ${cli_version}\n")
+    out.push("gafferd  ${info.version} (${info.build_id})\n")
+    out.push("protocol ${info.protocol_version}\n")
+    out.push("pid      ${info.pid}\n")
+    out.push("platform ${info.platform}\n")
+    out.push("socket   ${socket}\n")
+    out
+}
+
+pub fn daemon_text(info: gaffer.ipc.VersionInfo, socket: str) -> str {
+    let out: str = ""
+    out.push("gafferd running\n")
+    out.push("version  ${info.version}\n")
+    out.push("build    ${info.build_id}\n")
+    out.push("protocol ${info.protocol_version}\n")
+    out.push("pid      ${info.pid}\n")
+    out.push("platform ${info.platform}\n")
+    out.push("socket   ${socket}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Watch formats
+// ---------------------------------------------------------------------------
+
+pub fn line(desk: gaffer.ipc.DeskSnapshot) -> str {
+    let parts: Vec<str> = []
+    for light in desk.lights {
+        if light.is_group {
+            continue
+        }
+        if light.online {
+            parts.push(
+                "${light.name} ${light.state_word()} ${light.state.brightness}% ${color_label(light.state)}"
+            )
+        } else {
+            parts.push("${light.name} offline")
+        }
+    }
+    if parts.is_empty() {
+        "no lights"
+    } else {
+        std.text.join(parts, "  |  ")
+    }
+}
+
+priv struct PanelState {
+    text: str
+    class: str
+    percentage: u32
+    alt: str
+}
+
+priv fn panel_state(desk: gaffer.ipc.DeskSnapshot) -> PanelState {
+    if desk.lights.is_empty() {
+        return PanelState {
+            text: "no lights",
+            class: "empty",
+            percentage: 0,
+            alt: "empty"
+        }
+    }
+    let group = desk.group.clone()
+    if group.online_count == 0 {
+        PanelState { text: "offline", class: "offline", percentage: 0, alt: "offline" }
+    } else if !group.state.on {
+        PanelState { text: "off", class: "off", percentage: 0, alt: "off" }
+    } else {
+        PanelState {
+            text: "${group.state.brightness}%",
+            class: "on",
+            percentage: group.state.brightness.to_u32(),
+            alt: "on"
+        }
+    }
+}
+
+priv fn tooltip(desk: gaffer.ipc.DeskSnapshot) -> str {
+    if desk.lights.is_empty() {
+        return "no lights discovered"
+    }
+    let lines: Vec<str> = []
+    for light in desk.lights {
+        if light.is_group {
+            continue
+        }
+        if light.online {
+            lines.push(
+                "${light.name}: ${light.state_word()} ${light.state.brightness}% ${color_label(light.state)}"
+            )
+        } else {
+            lines.push("${light.name}: offline")
+        }
+    }
+    if lines.is_empty() {
+        "no lights discovered"
+    } else {
+        std.text.join(lines, "\n")
+    }
+}
+
+pub fn waybar(desk: gaffer.ipc.DeskSnapshot) -> str {
+    let state = panel_state(desk)
+    let w = jo()
+    j_begin_obj(mut w)
+    j_field_str(mut w, "text", state.text)
+    j_field_str(mut w, "class", state.class)
+    j_field_u64(mut w, "percentage", state.percentage.to_u64())
+    j_field_str(mut w, "alt", state.alt)
+    j_field_str(mut w, "tooltip", tooltip(desk))
+    j_end_obj(mut w)
+    j_finish(move w)
+}
+
+pub fn sketchybar(desk: gaffer.ipc.DeskSnapshot) -> str {
+    let state = panel_state(desk)
+    let icon: str = match state.class {
+        "on" => "●",
+        "off" => "○",
+        "offline" => "◌",
+        _ => "·"
+    }
+    let color: str = match state.class {
+        "on" => "#a6e3a1",
+        "off" => "#6c7086",
+        "offline" => "#f38ba8",
+        _ => "#45475a"
+    }
+    let w = jo()
+    j_begin_obj(mut w)
+    j_field_str(mut w, "label", state.text)
+    j_field_str(mut w, "icon", icon)
+    j_field_str(mut w, "background.color", color)
+    j_field_str(mut w, "class", state.class)
+    j_field_u64(mut w, "percentage", state.percentage.to_u64())
+    j_field_str(mut w, "tooltip", tooltip(desk))
+    j_end_obj(mut w)
+    j_finish(move w)
+}
+
+// ---------------------------------------------------------------------------
+// JSON output
+// ---------------------------------------------------------------------------
+
+priv struct JOut {
+    buf: std.bytes.Bytes
+    comma: bool
+}
+
+priv fn jo() -> JOut {
+    JOut { buf: std.bytes.Bytes.with_capacity(512), comma: false }
+}
+
+priv fn j_sep(mut w: JOut) {
+    if w.comma {
+        w.buf.push_byte(',')
+    }
+    w.comma = false
+}
+
+priv fn j_key(mut w: JOut, key: str) {
+    j_sep(mut w)
+    std.json.push_str(mut w.buf, key)
+    w.buf.push_byte(':')
+}
+
+priv fn j_str(mut w: JOut, value: str) {
+    j_sep(mut w)
+    std.json.push_str(mut w.buf, value)
+    w.comma = true
+}
+
+priv fn j_u64(mut w: JOut, value: u64) {
+    j_sep(mut w)
+    w.buf.push_u64(value)
+    w.comma = true
+}
+
+priv fn j_i64(mut w: JOut, value: i64) {
+    j_sep(mut w)
+    w.buf.push_i64(value)
+    w.comma = true
+}
+
+priv fn j_bool(mut w: JOut, value: bool) {
+    j_sep(mut w)
+    w.buf.push_str(if value { "true" } else { "false" })
+    w.comma = true
+}
+
+priv fn j_null(mut w: JOut) {
+    j_sep(mut w)
+    w.buf.push_str("null")
+    w.comma = true
+}
+
+priv fn j_raw(mut w: JOut, value: str) {
+    j_sep(mut w)
+    w.buf.push_str(value)
+    w.comma = true
+}
+
+priv fn j_begin_obj(mut w: JOut) {
+    j_sep(mut w)
+    w.buf.push_byte('{')
+    w.comma = false
+}
+
+priv fn j_end_obj(mut w: JOut) {
+    w.buf.push_byte('}')
+    w.comma = true
+}
+
+priv fn j_begin_arr(mut w: JOut) {
+    j_sep(mut w)
+    w.buf.push_byte('[')
+    w.comma = false
+}
+
+priv fn j_end_arr(mut w: JOut) {
+    w.buf.push_byte(']')
+    w.comma = true
+}
+
+priv fn j_field_str(mut w: JOut, key: str, value: str) {
+    j_key(mut w, key)
+    j_str(mut w, value)
+}
+
+priv fn j_field_u64(mut w: JOut, key: str, value: u64) {
+    j_key(mut w, key)
+    j_u64(mut w, value)
+}
+
+priv fn j_field_i64(mut w: JOut, key: str, value: i64) {
+    j_key(mut w, key)
+    j_i64(mut w, value)
+}
+
+priv fn j_field_bool(mut w: JOut, key: str, value: bool) {
+    j_key(mut w, key)
+    j_bool(mut w, value)
+}
+
+priv fn j_field_raw(mut w: JOut, key: str, value: str) {
+    j_key(mut w, key)
+    j_raw(mut w, value)
+}
+
+priv fn j_field_null(mut w: JOut, key: str) {
+    j_key(mut w, key)
+    j_null(mut w)
+}
+
+priv fn j_finish(move w: JOut) -> str {
+    w.buf.to_str() catch {
+        std.Malformed { .. } => "null"
+    }
+}
+
+priv fn pretty(compact: str) -> str {
+    try { std.json.format_pretty(compact)? } catch {
+        std.json.Bad { .. } => compact.clone()
+    }
+}
+
+priv fn write_caps(mut w: JOut, caps: gaffer.core.accessory.Capabilities) {
+    j_begin_obj(mut w)
+    j_field_str(mut w, "kind", kind_name(caps.kind))
+    j_field_u64(mut w, "boardType", caps.board_type.to_u64())
+    j_field_str(mut w, "modelName", caps.model_name)
+    j_field_u64(mut w, "minBrightness", caps.min_brightness.to_u64())
+    j_field_bool(mut w, "supportsCct", caps.supports_cct)
+    j_field_bool(mut w, "supportsColor", caps.supports_color)
+    j_field_bool(mut w, "supportsBattery", caps.supports_battery)
+    j_field_bool(mut w, "supportsScenes", caps.supports_scenes)
+    j_field_bool(mut w, "supportsJsScenes", caps.supports_js_scenes)
+    j_field_bool(mut w, "supportsRemote", caps.supports_remote)
+    j_field_bool(mut w, "supportsWifiLed", caps.supports_wifi_led)
+    j_field_bool(mut w, "supportsFavLeds", caps.supports_fav_leds)
+    j_field_bool(mut w, "supportsPowerInfo", caps.supports_power_info)
+    j_end_obj(mut w)
+}
+
+priv fn write_gang(mut w: JOut, light: gaffer.ipc.LightView, gang: gaffer.ipc.GangView) {
+    j_begin_obj(mut w)
+    j_field_str(mut w, "mode", gang.mode)
+    j_field_str(mut w, "reference", gang.reference)
+    j_field_i64(mut w, "offset", gang.offset_of(light.id).to_i64())
+    j_key(mut w, "members")
+    j_begin_arr(mut w)
+    for member in gang.members {
+        j_str(mut w, member.id)
+    }
+    j_end_arr(mut w)
+    j_key(mut w, "offsets")
+    j_begin_arr(mut w)
+    for member in gang.members {
+        j_begin_obj(mut w)
+        j_field_str(mut w, "id", member.id)
+        j_field_i64(mut w, "offset", member.offset.to_i64())
+        j_end_obj(mut w)
+    }
+    j_end_arr(mut w)
+    j_end_obj(mut w)
+}
+
+priv fn write_light(mut w: JOut, light: gaffer.ipc.LightView) {
+    j_begin_obj(mut w)
+    j_field_str(mut w, "id", light.id)
+    j_field_str(mut w, "name", light.name)
+    j_field_str(mut w, "deviceName", light.device_name)
+    j_field_str(mut w, "model", light.model)
+    j_field_str(mut w, "firmware", light.firmware)
+    j_field_u64(mut w, "firmwareBuild", light.firmware_build.to_u64())
+    j_field_str(mut w, "serialNumber", light.serial_number)
+    j_field_str(mut w, "address", light.address)
+    j_field_u64(mut w, "boardType", light.board_type.to_u64())
+    j_field_str(mut w, "kind", kind_name(light.kind))
+    j_field_str(mut w, "kindLabel", gaffer.core.accessory.kind_label(light.kind))
+    j_field_bool(mut w, "online", light.online)
+    j_field_u64(mut w, "onlineCount", light.online_count.to_u64())
+    j_field_bool(mut w, "on", light.state.on)
+    j_field_u64(mut w, "brightness", light.state.brightness.to_u64())
+    j_field_u64(mut w, "kelvin", light.state.kelvin.to_u64())
+    j_field_str(mut w, "colorMode", match light.state.color_mode {
+        .Cct => "cct",
+        .Hsv => "hsv"
+    })
+    j_field_u64(mut w, "hue", light.state.hue.to_u64())
+    j_field_u64(mut w, "saturation", light.state.saturation.to_u64())
+    j_field_bool(mut w, "group", light.is_group)
+    j_field_bool(mut w, "hidden", light.hidden)
+    j_field_str(mut w, "lastError", light.last_error)
+
+    j_key(mut w, "capabilities")
+    write_caps(mut w, light.capabilities)
+
+    j_key(mut w, "gang")
+    match light.gang {
+        .Some(gang) => write_gang(mut w, light, gang),
+        .None => j_null(mut w)
+    }
+
+    j_key(mut w, "battery")
+    match light.battery {
+        .Some(battery) => {
+            j_begin_obj(mut w)
+            j_field_u64(mut w, "powerSource", battery.power_source.to_u64())
+            j_field_u64(mut w, "level", battery.level_percent().to_u64())
+            j_field_u64(mut w, "levelHundredths", battery.level_hundredths.to_u64())
+            j_field_u64(mut w, "status", battery.status.to_u64())
+            j_field_u64(
+                mut w,
+                "currentBatteryVoltageMv",
+                battery.current_battery_voltage_mv.to_u64()
+            )
+            j_field_u64(
+                mut w,
+                "inputChargeVoltageMv",
+                battery.input_charge_voltage_mv.to_u64()
+            )
+            j_field_u64(
+                mut w,
+                "inputChargeCurrentMa",
+                battery.input_charge_current_ma.to_u64()
+            )
+            j_end_obj(mut w)
+        },
+        .None => j_null(mut w)
+    }
+
+    j_key(mut w, "wifi")
+    match light.wifi {
+        .Some(wifi) => {
+            j_begin_obj(mut w)
+            j_field_str(mut w, "ssid", wifi.ssid)
+            j_field_u64(mut w, "frequencyMhz", wifi.frequency_mhz.to_u64())
+            j_field_i64(mut w, "rssi", wifi.rssi.to_i64())
+            j_end_obj(mut w)
+        },
+        .None => j_null(mut w)
+    }
+
+    j_key(mut w, "powerInfo")
+    match light.power_info {
+        .Some(power) => {
+            j_begin_obj(mut w)
+            j_field_u64(mut w, "operationMode", power.operation_mode.to_u64())
+            j_field_u64(mut w, "maximumBrightness", power.maximum_brightness.to_u64())
+            j_field_u64(mut w, "maximumLumen", power.maximum_lumen.to_u64())
+            j_end_obj(mut w)
+        },
+        .None => j_null(mut w)
+    }
+
+    j_key(mut w, "remoteInfo")
+    match light.remote_info {
+        .Some(remote) => {
+            j_begin_obj(mut w)
+            j_field_bool(mut w, "paired", remote.paired)
+            j_field_u64(mut w, "pairingStatus", remote.pairing_status.to_u64())
+            j_field_u64(mut w, "broadcastMode", remote.broadcast_mode.to_u64())
+            j_end_obj(mut w)
+        },
+        .None => j_null(mut w)
+    }
+
+    j_key(mut w, "settings")
+    match light.settings {
+        .Some(settings) => j_raw(mut w, std.json.encode(settings)),
+        .None => j_null(mut w)
+    }
+    j_end_obj(mut w)
+}
+
+pub fn lights_json_items_compact(lights: [gaffer.ipc.LightView]) -> str {
+    let w = jo()
+    j_begin_arr(mut w)
+    for light in lights {
+        write_light(mut w, light)
+    }
+    j_end_arr(mut w)
+    j_finish(move w)
+}
+
+pub fn lights_json_compact(desk: gaffer.ipc.DeskSnapshot) -> str {
+    if desk.lights.is_empty() {
+        return "[]"
+    }
+    let w = jo()
+    j_begin_arr(mut w)
+    for light in desk.lights {
+        write_light(mut w, light)
+    }
+    write_light(mut w, desk.group)
+    j_end_arr(mut w)
+    j_finish(move w)
+}
+
+pub fn lights_json(desk: gaffer.ipc.DeskSnapshot) -> str {
+    if desk.lights.is_empty() {
+        return "[]"
+    }
+    pretty(lights_json_compact(desk))
+}
+
+pub fn info_json(lights: [gaffer.ipc.LightView]) -> str {
+    pretty(lights_json_items_compact(lights))
+}
+
+pub fn settings_json(settings: gaffer.core.settings.LightSettings) -> str {
+    pretty(std.json.encode(settings))
+}
+
+pub fn settings_json_compact(settings: gaffer.core.settings.LightSettings) -> str {
+    std.json.encode(settings)
+}
+
+pub fn scenes_json(names: [str]) -> str {
+    let w = jo()
+    j_begin_arr(mut w)
+    for name in names {
+        j_str(mut w, name)
+    }
+    j_end_arr(mut w)
+    pretty(j_finish(move w))
+}
+
+pub fn options_json(options: gaffer.core.hand.Options) -> str {
+    let w = jo()
+    j_begin_obj(mut w)
+    for name in gaffer.core.hand.Options.names() {
+        j_field_bool(mut w, name, options.get(name) ?? false)
+    }
+    j_end_obj(mut w)
+    pretty(j_finish(move w))
+}
+
+pub fn version_json(cli_version: str, info: gaffer.ipc.VersionInfo) -> str {
+    let w = jo()
+    j_begin_obj(mut w)
+    j_field_str(mut w, "cli", cli_version)
+    j_field_str(mut w, "version", info.version)
+    j_field_str(mut w, "buildId", info.build_id)
+    j_field_u64(mut w, "protocolVersion", info.protocol_version.to_u64())
+    j_field_i64(mut w, "pid", info.pid.to_i64())
+    j_field_str(mut w, "platform", info.platform)
+    j_end_obj(mut w)
+    pretty(j_finish(move w))
+}

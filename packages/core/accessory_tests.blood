@@ -1,0 +1,186 @@
+namespace gaffer.core.accessory
+
+test "key light board 53 has classic cct capabilities" {
+    let c: Capabilities = capabilities_for_board(53)
+    assert c.kind == .KeyLight
+    assert c.board_type == 53
+    assert c.model_name == "Key Light"
+    assert c.min_brightness == 3
+    assert c.supports_cct
+    assert !c.supports_color
+    assert !c.supports_battery
+    assert !c.supports_scenes
+    assert !c.supports_js_scenes
+    assert !c.supports_remote
+    assert !c.supports_wifi_led
+    assert !c.supports_fav_leds
+    assert !c.supports_power_info
+}
+
+test "light strip boards 54 57 and 70 support colour and scenes" {
+    let eve: Capabilities = capabilities_for_board(54)
+    assert eve.kind == .EveLightStrip
+    assert eve.board_type == 54
+    assert eve.model_name == "Eve Light Strip"
+    assert eve.min_brightness == 0
+    assert eve.supports_cct
+    assert eve.supports_color
+    assert eve.supports_scenes
+    assert !eve.supports_js_scenes
+    assert !eve.supports_battery
+
+    let strip57: Capabilities = capabilities_for_board(57)
+    assert strip57.kind == .LightStrip
+    assert strip57.board_type == 57
+    assert strip57.model_name == "Light Strip"
+    assert strip57.min_brightness == 0
+    assert strip57.supports_cct && strip57.supports_color && strip57.supports_scenes
+    assert !strip57.supports_js_scenes
+
+    let strip70: Capabilities = capabilities_for_board(70)
+    assert strip70.kind == .LightStrip
+    assert strip70.board_type == 70
+    assert strip70.model_name == "Light Strip"
+    assert strip70.min_brightness == 0
+    assert strip70.supports_color && strip70.supports_scenes
+}
+
+test "key light air board 200 is cct only" {
+    let c: Capabilities = capabilities_for_board(200)
+    assert c.kind == .KeyLightAir
+    assert c.board_type == 200
+    assert c.model_name == "Key Light Air"
+    assert c.min_brightness == 3
+    assert c.supports_cct
+    assert !c.supports_color
+    assert !c.supports_battery
+    assert !c.supports_remote
+}
+
+test "ring light board 201 is cct only" {
+    let c: Capabilities = capabilities_for_board(201)
+    assert c.kind == .RingLight
+    assert c.board_type == 201
+    assert c.model_name == "Ring Light"
+    assert c.min_brightness == 3
+    assert c.supports_cct
+    assert !c.supports_color
+    assert !c.supports_battery
+}
+
+test "battery boards 202 and 204 report battery support" {
+    let mini: Capabilities = capabilities_for_board(202)
+    assert mini.kind == .KeyLightMini
+    assert mini.board_type == 202
+    assert mini.model_name == "Key Light Mini"
+    assert mini.min_brightness == 3
+    assert mini.supports_cct && mini.supports_battery
+    assert !mini.supports_color && !mini.supports_scenes
+
+    let ring: Capabilities = capabilities_for_board(204)
+    assert ring.kind == .RingLightAir
+    assert ring.board_type == 204
+    assert ring.model_name == "Ring Light Air"
+    assert ring.min_brightness == 3
+    assert ring.supports_cct && ring.supports_battery
+}
+
+test "key light mk2 board 205 supports remote" {
+    let c: Capabilities = capabilities_for_board(205)
+    assert c.kind == .KeyLightMk2
+    assert c.board_type == 205
+    assert c.model_name == "Key Light MK.2"
+    assert c.min_brightness == 3
+    assert c.supports_cct && c.supports_remote
+    assert !c.supports_wifi_led && !c.supports_power_info
+}
+
+test "light strip pro board 206 supports colour js scenes and scenes" {
+    let c: Capabilities = capabilities_for_board(206)
+    assert c.kind == .LightStripPro
+    assert c.board_type == 206
+    assert c.model_name == "Light Strip Pro"
+    assert c.min_brightness == 0
+    assert c.supports_cct
+    assert c.supports_color
+    assert c.supports_scenes
+    assert c.supports_js_scenes
+    assert !c.supports_remote
+}
+
+test "key light neo board 210 supports remote wifi led and power info" {
+    let c: Capabilities = capabilities_for_board(210)
+    assert c.kind == .KeyLightNeo
+    assert c.board_type == 210
+    assert c.model_name == "Key Light Neo"
+    assert c.min_brightness == 3
+    assert c.supports_cct
+    assert c.supports_remote
+    assert c.supports_wifi_led
+    assert c.supports_power_info
+    assert !c.supports_fav_leds
+    assert !c.supports_color
+}
+
+test "key light air mk2 board 214 supports wifi led fav leds and power info" {
+    let c: Capabilities = capabilities_for_board(214)
+    assert c.kind == .KeyLightAirMk2
+    assert c.board_type == 214
+    assert c.model_name == "Key Light Air MK.2"
+    assert c.min_brightness == 3
+    assert c.supports_cct
+    assert c.supports_wifi_led
+    assert c.supports_fav_leds
+    assert c.supports_power_info
+    assert !c.supports_remote
+}
+
+test "unknown board falls back gracefully to cct key light behaviour" {
+    let c: Capabilities = capabilities_for_board(999)
+    assert c.kind == .Unknown
+    assert c.board_type == 999
+    assert c.model_name == "Unknown"
+    assert c.min_brightness == 3
+    assert c.supports_cct
+    assert !c.supports_color
+    assert !c.supports_battery
+    assert !c.supports_scenes
+    assert !c.supports_js_scenes
+    assert !c.supports_remote
+    assert !c.supports_wifi_led
+    assert !c.supports_fav_leds
+    assert !c.supports_power_info
+}
+
+test "kind labels and short labels are present" {
+    assert kind_label(.KeyLight) == "Key Light"
+    assert kind_label(.KeyLightAir) == "Key Light Air"
+    assert kind_label(.KeyLightMini) == "Key Light Mini"
+    assert kind_label(.KeyLightMk2) == "Key Light MK.2"
+    assert kind_label(.KeyLightAirMk2) == "Key Light Air MK.2"
+    assert kind_label(.KeyLightNeo) == "Key Light Neo"
+    assert kind_label(.RingLight) == "Ring Light"
+    assert kind_label(.RingLightAir) == "Ring Light Air"
+    assert kind_label(.LightStrip) == "Light Strip"
+    assert kind_label(.LightStripPro) == "Light Strip Pro"
+    assert kind_label(.EveLightStrip) == "Eve Light Strip"
+    assert kind_label(.Unknown) == "Unknown"
+
+    for k in [
+        AccessoryKind.KeyLight,
+        AccessoryKind.KeyLightAir,
+        AccessoryKind.KeyLightMini,
+        AccessoryKind.KeyLightMk2,
+        AccessoryKind.KeyLightAirMk2,
+        AccessoryKind.KeyLightNeo,
+        AccessoryKind.RingLight,
+        AccessoryKind.RingLightAir,
+        AccessoryKind.LightStrip,
+        AccessoryKind.LightStripPro,
+        AccessoryKind.EveLightStrip,
+        AccessoryKind.Unknown
+    ] {
+        assert !kind_label(k).is_empty()
+        assert !kind_short(k).is_empty()
+    }
+}

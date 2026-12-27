@@ -1,0 +1,6 @@
+# Tools for scripts/audit.sh. `mise install` gets these exact versions.
+[tools]
+actionlint = "1.7.12"
+gitleaks = "8.30.1"
+shellcheck = "0.12.0"
+zizmor = "1.33.1"

@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "packages/core"
+        "packages/ipc"
+        "packages/sim"
+        "packages/daemon"
+        "packages/cli"
+        "packages/tui"
+        "packages/gui"
+        "packages/mcp"
+    ]
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+    toolchain: "0.0.25"
+}

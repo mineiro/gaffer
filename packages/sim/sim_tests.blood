@@ -1,0 +1,549 @@
+namespace gaffer.sim
+
+priv fn bytes_have(haystack: [u8], needle: [u8]) -> bool {
+    std.bytes.find(haystack, 0, haystack.len(), needle) != haystack.len()
+}
+
+priv fn valid_json(text: str) -> bool {
+    try {
+        let _ = std.json.Doc.parse(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "http parsing reads method path headers and body" {
+    let body = r#"{"numberOfLights":1,"lights":[{"on":1}]}"#
+    let raw = "PUT /elgato/lights?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-length: ${body.len()}\r\n\r\n$body"
+    let bytes = std.bytes.of_str(raw)
+    match parse_http(bytes) {
+        .Complete { request, consumed } => {
+            assert request.method == "PUT"
+            assert request.path == "/elgato/lights?x=1"
+            assert request.content_length == body.len()
+            assert request.body == body
+            assert consumed == raw.len()
+        },
+        _ => assert false,
+    }
+}
+
+test "http parsing distinguishes incomplete and invalid requests" {
+    let partial = std.bytes.of_str("GET /elgato/lights HTTP/1.1\r\nHost: x")
+    assert parse_http(partial) is .Incomplete
+    let short = std.bytes.of_str("GET /elgato/lights HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert parse_http(short) is .Complete { .. }
+    let bad = std.bytes.of_str("GET /elgato/lights HTTP/1.1\r\nNoColonHere\r\n\r\n")
+    assert parse_http(bad) is .Invalid
+    let badlen = std.bytes.of_str("PUT /x HTTP/1.1\r\nContent-Length: nope\r\n\r\n")
+    assert parse_http(badlen) is .Invalid
+    let truncated = std.bytes.of_str("PUT /x HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")
+    assert parse_http(truncated) is .Incomplete
+}
+
+test "accessory-info json matches every accessory model" {
+    let devs = build_devices(.Desk, 19123)
+    assert devs.len() == 5
+    let left = accessory_info_json(devs[0])
+    assert left.contains("\"productName\":\"Elgato Key Light MK.2\"")
+    assert left.contains("\"hardwareBoardType\":205")
+    assert left.contains("\"firmwareBuildNumber\":199")
+    assert left.contains("\"firmwareVersion\":\"1.0.4\"")
+    assert left.contains("\"displayName\":\"Elgato Key Light Left\"")
+    assert left.contains("\"rssi\":-48")
+    assert left.contains("\"bt-info\"")
+    assert left.contains("\"ledCount\":1")
+    assert !left.contains("\"power-info\"")
+
+    let right = accessory_info_json(devs[1])
+    assert right.contains("\"rssi\":-54")
+
+    let mini = accessory_info_json(devs[2])
+    assert mini.contains("\"productName\":\"Elgato Key Light Mini\"")
+    assert mini.contains("\"hardwareBoardType\":202")
+    assert mini.contains("\"firmwareBuildNumber\":195")
+    assert mini.contains("\"firmwareVersion\":\"1.0.3\"")
+    assert !mini.contains("\"bt-info\"")
+
+    let strip = accessory_info_json(devs[3])
+    assert strip.contains("\"productName\":\"Elgato Light Strip Pro\"")
+    assert strip.contains("\"hardwareBoardType\":206")
+    assert strip.contains("\"firmwareBuildNumber\":190")
+    assert strip.contains("\"firmwareVersion\":\"1.0.2\"")
+    assert strip.contains("\"ledCount\":150")
+    assert strip.contains("\"rssi\":-61")
+
+    let neo = accessory_info_json(devs[4])
+    assert neo.contains("\"productName\":\"Elgato Key Light Neo\"")
+    assert neo.contains("\"hardwareBoardType\":210")
+    assert neo.contains("\"firmwareBuildNumber\":182")
+    assert neo.contains("\"firmwareVersion\":\"1.0.1\"")
+    assert neo.contains("\"bt-info\"")
+    assert neo.contains("\"power-info\"")
+    assert neo.contains("\"operationMode\":1")
+    assert neo.contains("\"maximumBrightness\":100")
+}
+
+test "lights json encodes cct and strip hsv modes" {
+    let devs = build_devices(.Desk, 19123)
+    let lamp = devs[0].clone()
+    let cct = lights_json(lamp)
+    assert cct.contains("\"numberOfLights\":1")
+    assert cct.contains("\"on\":1")
+    assert cct.contains("\"brightness\":40")
+    assert cct.contains("\"temperature\":230")
+    assert !cct.contains("\"hue\"")
+
+    let strip = devs[3].clone()
+    let before = lights_json(strip)
+    assert before.contains("\"temperature\":230")
+    let applied = apply_lights_json(mut strip, r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":55,"hue":120,"saturation":80}]}"#)
+    assert applied is .Accepted
+    let hsv = lights_json(strip)
+    assert hsv.contains("\"brightness\":55")
+    assert hsv.contains("\"hue\":120")
+    assert hsv.contains("\"saturation\":80")
+    assert !hsv.contains("\"temperature\"")
+    let back = apply_lights_json(mut strip, r#"{"lights":[{"temperature":200,"brightness":22}]}"#)
+    assert back is .Accepted
+    let cct2 = lights_json(strip)
+    assert cct2.contains("\"temperature\":200")
+    assert cct2.contains("\"brightness\":22")
+    assert !cct2.contains("\"hue\"")
+}
+
+test "lights validation clamps and rejects malformed json" {
+    let devs = build_devices(.Minimal, 19123)
+    let lamp = devs[0].clone()
+    assert apply_lights_json(mut lamp, r#"{"lights":[{"brightness":250,"temperature":10,"on":0}]}"#) is .Accepted
+    let json = lights_json(lamp)
+    assert json.contains("\"on\":0")
+    assert json.contains("\"brightness\":100")
+    assert json.contains("\"temperature\":143")
+    assert apply_lights_json(mut lamp, "not json") is .Invalid
+}
+
+test "mini battery-info and studio mode bypass behave realistically" {
+    let devs = build_devices(.Desk, 19123)
+    let mini = devs[2].clone()
+    let info = battery_info_json(mini)
+    assert info.contains("\"powerSource\":1")
+    assert info.contains("\"level\":78.5")
+    assert info.contains("\"status\":1")
+    assert info.contains("\"currentBatteryVoltage\":3980")
+    assert info.contains("\"inputChargeVoltage\":5000")
+    assert info.contains("\"inputChargeCurrent\":0")
+
+    let settings = settings_json(mini)
+    assert settings.contains("\"battery\"")
+    assert settings.contains("\"energySaving\":false")
+    assert settings.contains("\"bypass\":false")
+    assert !settings.contains("\"ledIndicator\"")
+
+    assert apply_settings_json(mut mini, r#"{"battery":{"bypass":true,"energySaving":true},"powerOnBrightness":35}"#) is .Accepted
+    let s2 = settings_json(mini)
+    assert s2.contains("\"bypass\":true")
+    assert s2.contains("\"energySaving\":true")
+    assert s2.contains("\"powerOnBrightness\":35")
+
+    assert apply_battery_json(mut mini, r#"{"powerSource":2,"level":42.5,"status":0}"#)
+    let b2 = battery_info_json(mini)
+    assert b2.contains("\"powerSource\":2")
+    assert b2.contains("\"level\":42.5")
+    assert apply_settings_json(mut mini, r#"{"battery":{"bypass":true}}"#) is .Rejected
+    assert apply_battery_json(mut mini, r#"{"powerSource":1}"#)
+    assert apply_settings_json(mut mini, r#"{"battery":{"bypass":true}}"#) is .Accepted
+    assert apply_settings_json(mut mini, "{bad") is .Invalid
+}
+
+test "neo and mk2 settings carry model-specific sections" {
+    let devs = build_devices(.Desk, 19123)
+    let mk2 = devs[0].clone()
+    let mk2_settings = settings_json(mk2)
+    assert mk2_settings.contains("\"powerOnBehavior\":1")
+    assert mk2_settings.contains("\"remoteControl\"")
+    assert mk2_settings.contains("\"enabled\":true")
+    assert !mk2_settings.contains("\"battery\"")
+    assert !mk2_settings.contains("\"ledIndicator\"")
+
+    let neo = devs[4].clone()
+    let neo_settings = settings_json(neo)
+    assert neo_settings.contains("\"ledIndicator\"")
+    assert neo_settings.contains("\"wifi\"")
+    assert neo_settings.contains("\"brightness\":100")
+    assert neo_settings.contains("\"remoteControl\"")
+    assert apply_settings_json(mut neo, r#"{"ledIndicator":{"wifi":{"brightness":42}},"remoteControl":{"enabled":false}}"#) is .Accepted
+    let s2 = settings_json(neo)
+    assert s2.contains("\"brightness\":42")
+    assert s2.contains("\"enabled\":false")
+}
+
+test "stats json reports counters and manifest lists endpoints" {
+    let config = default_config()
+    let devs = build_devices(.Desk, 19123)
+    let lamp = devs[0].clone()
+    lamp.reads = 3
+    lamp.writes = 2
+    lamp.identifies = 1
+    lamp.online = false
+    let st = stats_json(lamp)
+    assert st.contains("\"reads\":3")
+    assert st.contains("\"writes\":2")
+    assert st.contains("\"identifies\":1")
+    assert st.contains("\"online\":false")
+
+    let manifest = manifest_json(config, devs)
+    assert manifest.contains("\"id\":\"00:00:5E:00:53:01\"")
+    assert manifest.contains("\"name\":\"Elgato Key Light Left\"")
+    assert manifest.contains("\"board_type\":205")
+    assert manifest.contains("\"addr\":\"127.0.0.1\"")
+    assert manifest.contains("\"port\":19123")
+    assert manifest.contains("\"port\":19127")
+    assert manifest.contains("\"kind\":\"light_strip_pro\"")
+}
+
+test "every json response is well formed" {
+    let devs = build_devices(.Desk, 19123)
+    for dev in devs {
+        assert valid_json(accessory_info_json(dev))
+        assert valid_json(lights_json(dev))
+        assert valid_json(settings_json(dev))
+        assert valid_json(stats_json(dev))
+        if dev.kind is .KeyLightMini {
+            assert valid_json(battery_info_json(dev))
+        }
+    }
+    assert valid_json(error_json("offline"))
+    assert valid_json(online_json(true))
+    assert valid_json(errors_json("battery.bypass", "requires AC"))
+    assert valid_json(manifest_json(default_config(), devs))
+}
+
+test "argument parsing understands all flags and rejects junk" {
+    let args: Vec<str> = ["--base-port", "20100", "--preset", "full", "--latency-ms", "0", "--log", "/tmp/x.jsonl", "--mdns-port", "15353", "--multicast", "--manifest", "/tmp/m.json", "--json"]
+    let parsed = parse_args(args)
+    assert parsed.error.is_empty()
+    assert parsed.config.base_port == 20100
+    assert parsed.config.preset is .Full
+    assert parsed.config.latency_ms == 0
+    assert parsed.config.log_path == "/tmp/x.jsonl"
+    assert parsed.config.mdns_port == 15353
+    assert parsed.config.multicast
+    assert parsed.config.manifest_path == "/tmp/m.json"
+    assert parsed.config.json_stdout
+    let bad = parse_args(["--preset", "giant"])
+    assert !bad.error.is_empty()
+    let bad2 = parse_args(["--base-port"])
+    assert !bad2.error.is_empty()
+    let bad3 = parse_args(["--nope"])
+    assert !bad3.error.is_empty()
+}
+
+test "mdns txt records and announcements encode dns wire format" {
+    let devs = build_devices(.Desk, 19123)
+    let txt = build_txt_rdata("Elgato Key Light MK.2 20GAK9902", 205, "00:00:5E:00:53:01")
+    assert txt.len() > 20
+    assert txt[0] == 9 && txt[1] == 'm'
+    assert bytes_have(txt, b"mf=Elgato")
+    assert bytes_have(txt, b"dt=205")
+    assert bytes_have(txt, b"id=00:00:5E:00:53:01")
+    assert bytes_have(txt, b"md=Elgato Key Light MK.2 20GAK9902")
+    assert bytes_have(txt, b"pv=1.0")
+
+    let packet = mdns_announcement(devs)
+    assert packet.len() > 100
+    assert packet[0] == 0 && packet[1] == 0
+    assert packet[2] == 0x84 && packet[3] == 0
+    let ancount = packet[6].to_u64() * 256 + packet[7].to_u64()
+    assert ancount == 20
+    assert bytes_have(packet, b"\x04_elg\x04_tcp\x05local\x00")
+    assert bytes_have(packet, b"Elgato Key Light Left")
+    assert bytes_have(packet, b"gaffer-sim-00005e005301")
+    assert bytes_have(packet, b"local")
+    assert bytes_have(packet, b"00:00:5E:00:53:01")
+    assert bytes_have(packet, b"pv=1.0")
+    let port_bytes: [u8; 2] = [0x4A, 0xB3]
+    assert bytes_have(packet, port_bytes)
+}
+
+test "mdns query detection accepts elg queries and ignores responses" {
+    let q = std.bytes.Bytes.with_capacity(64)
+    q.push_u16_be(0u16)
+    q.push_u16_be(0u16)
+    q.push_u16_be(1u16)
+    q.push_u16_be(0u16)
+    q.push_u16_be(0u16)
+    q.push_u16_be(0u16)
+    dns_push_name(mut q, "_elg._tcp.local")
+    q.push_u16_be(12u16)
+    q.push_u16_be(1u16)
+    assert is_elg_query(q.view_of())
+
+    let other = std.bytes.Bytes.with_capacity(64)
+    other.push_u16_be(0u16)
+    other.push_u16_be(0u16)
+    other.push_u16_be(1u16)
+    other.push_u16_be(0u16)
+    other.push_u16_be(0u16)
+    other.push_u16_be(0u16)
+    dns_push_name(mut other, "_http._tcp.local")
+    other.push_u16_be(12u16)
+    other.push_u16_be(1u16)
+    assert !is_elg_query(other.view_of())
+
+    let devs = build_devices(.Desk, 19123)
+    let response = mdns_announcement(devs)
+    assert !is_elg_query(response)
+}
+
+priv struct LiveReply {
+    status: u16
+    body: str
+}
+
+priv fn test_close_net(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn test_open_listener() -> (i32, u16) needs { std.sys.Net } {
+    let l_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(l) = l_opt else { return (-1, 0) }
+    let p_opt: Option<u16> = try {
+        .Some(std.sys.Net.local_port(l)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(p) = p_opt else {
+        std.sys.Net.close_quiet(move l)
+        return (-1, 0)
+    }
+    (std.os.into_raw(move l), p)
+}
+
+priv fn test_content_length(header: str) -> u64 {
+    let lines = header.split("\r\n")
+    let i = 1
+    while i < lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        let pair_opt: Option<std.text.Pair> = try {
+            .Some(line.split_once(":")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if pair_opt is .Some(pair) {
+            if std.text.eq_ignore_ascii_case(pair.before.trim(), "content-length") {
+                return std.num.parse_u64(pair.after.trim()) ?? 0
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn live_exchange(
+    listener_raw: i32,
+    port: u16,
+    mut state: SimState,
+    device_index: u64,
+    method: str,
+    path: str,
+    body: str,
+) -> LiveReply needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move cli)
+    let req = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let tx = std.bytes.of_str(req)
+    std.sys.Net.send(cli, tx)?
+
+    let l = std.os.from_raw(listener_raw)
+    let srv_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(l)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move l)
+    let .Some(srv) = srv_opt else { return LiveReply { status: 0, body: "" } }
+    defer std.sys.Net.close_quiet(move srv)
+
+    let inbox = std.bytes.Bytes.with_capacity(2048)
+    let done = false
+    while !done {
+        let n = std.sys.Net.recv_upto(srv, mut inbox, 4096)?
+        if n == 0 {
+            break
+        }
+        match parse_http(inbox.view_of()) {
+            .Complete { request: req2, consumed: _ } => {
+                let r = handle_request(mut state, device_index, req2)
+                let wire = build_http_response(r.status, r.body)
+                let out = std.bytes.of_str(wire)
+                std.sys.Net.send(srv, out)?
+                done = true
+            },
+            .Incomplete => (),
+            .Invalid => {
+                let wire = build_http_response(400, error_json("bad_request"))
+                let out = std.bytes.of_str(wire)
+                std.sys.Net.send(srv, out)?
+                done = true
+            },
+        }
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let got_status = 0u16
+    let got_body = ""
+    let got = false
+    while !got {
+        let n = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0 {
+            break
+        }
+        let view = rx.view_of()
+        let marker = std.bytes.find(view, 0, view.len(), b"\r\n\r\n")
+        if marker != view.len() {
+            let header = std.text.from_utf8_slice(view[0..marker]) ?? ""
+            let first = header.split("\r\n")[0]
+            let parts = first.split_whitespace()
+            if parts.len() >= 2 {
+                got_status = (std.num.parse_u64(parts[1]) ?? 0).to_u16()
+            }
+            let cl = test_content_length(header)
+            let body_start = marker + 4
+            if view.len() >= body_start + cl {
+                got_body = std.text.from_utf8_slice(view[body_start..body_start + cl]) ?? ""
+                break
+            }
+        }
+    }
+    LiveReply { status: got_status, body: got_body }
+}
+
+test "live loopback server serves every endpoint and recovers from offline" {
+    provide { std.sys.Host, std.os.Libc } {
+        let devs = build_devices(.Desk, 19123)
+        let state = SimState {
+            devices: devs,
+            log_path: "",
+            start_ns: std.sys.Clock.now(),
+            latency_ms: 0,
+        }
+        let (lraw, port) = test_open_listener()
+        assert lraw >= 0 && port != 0
+        defer test_close_net(lraw)
+
+        // Key Light Mini is device index 2.
+        let r1 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/accessory-info", "")?
+        assert r1.status == 200
+        assert r1.body.contains("\"productName\":\"Elgato Key Light Mini\"")
+        assert r1.body.contains("\"hardwareBoardType\":202")
+
+        let r2 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/lights", "")?
+        assert r2.status == 200
+        assert r2.body.contains("\"numberOfLights\":1")
+        assert r2.body.contains("\"brightness\":40")
+
+        let r3 = live_exchange(lraw, port, mut state, 2, "PUT", "/elgato/lights", r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":65,"temperature":250}]}"#)?
+        assert r3.status == 200
+        assert r3.body.contains("\"brightness\":65")
+        assert r3.body.contains("\"temperature\":250")
+
+        let r4 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/lights", "")?
+        assert r4.status == 200
+        assert r4.body.contains("\"brightness\":65")
+
+        let r5 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/lights/settings", "")?
+        assert r5.status == 200
+        assert r5.body.contains("\"battery\"")
+        assert r5.body.contains("\"energySaving\":false")
+
+        let r6 = live_exchange(lraw, port, mut state, 2, "PUT", "/elgato/lights/settings", r#"{"battery":{"bypass":true},"powerOnBrightness":30}"#)?
+        assert r6.status == 200
+        assert r6.body.contains("\"bypass\":true")
+        assert r6.body.contains("\"powerOnBrightness\":30")
+
+        let r7 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/battery-info", "")?
+        assert r7.status == 200
+        assert r7.body.contains("\"level\":78.5")
+        assert r7.body.contains("\"currentBatteryVoltage\":3980")
+
+        let r8 = live_exchange(lraw, port, mut state, 2, "PUT", "/_sim/battery", r#"{"powerSource":2,"level":42.5,"status":0}"#)?
+        assert r8.status == 200
+        assert r8.body.contains("\"powerSource\":2")
+        assert r8.body.contains("\"level\":42.5")
+
+        let r9 = live_exchange(lraw, port, mut state, 2, "PUT", "/elgato/lights/settings", r#"{"battery":{"bypass":true}}"#)?
+        assert r9.status == 400
+        assert r9.body.contains("\"errors\"")
+
+        let r10 = live_exchange(lraw, port, mut state, 2, "PUT", "/_sim/battery", r#"{"powerSource":1}"#)?
+        assert r10.status == 200
+
+        let r11 = live_exchange(lraw, port, mut state, 2, "POST", "/elgato/identify", "")?
+        assert r11.status == 200
+        assert r11.body == "{}"
+
+        let r12 = live_exchange(lraw, port, mut state, 2, "PUT", "/_sim/external", r#"{"lights":[{"on":0,"brightness":12,"temperature":300}]}"#)?
+        assert r12.status == 200
+        assert r12.body.contains("\"on\":0")
+        assert r12.body.contains("\"brightness\":12")
+
+        let r13 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/lights", "")?
+        assert r13.status == 200
+        assert r13.body.contains("\"on\":0")
+        assert r13.body.contains("\"temperature\":300")
+
+        let r14 = live_exchange(lraw, port, mut state, 2, "GET", "/_sim/stats", "")?
+        assert r14.status == 200
+        assert r14.body.contains("\"reads\":3")
+        assert r14.body.contains("\"writes\":1")
+        assert r14.body.contains("\"identifies\":1")
+        assert r14.body.contains("\"online\":true")
+
+        let r15 = live_exchange(lraw, port, mut state, 2, "POST", "/_sim/offline", "")?
+        assert r15.status == 200
+        assert r15.body.contains("\"online\":false")
+
+        let r16 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/lights", "")?
+        assert r16.status == 503
+        assert r16.body.contains("offline")
+
+        let r17 = live_exchange(lraw, port, mut state, 2, "GET", "/_sim/stats", "")?
+        assert r17.status == 200
+        assert r17.body.contains("\"online\":false")
+
+        let r18 = live_exchange(lraw, port, mut state, 2, "POST", "/_sim/online", "")?
+        assert r18.status == 200
+        assert r18.body.contains("\"online\":true")
+
+        let r19 = live_exchange(lraw, port, mut state, 2, "GET", "/elgato/lights", "")?
+        assert r19.status == 200
+        assert r19.body.contains("\"brightness\":12")
+
+        // Light Strip Pro is device index 3: battery-info is 404 and HSV works live.
+        let r20 = live_exchange(lraw, port, mut state, 3, "GET", "/elgato/battery-info", "")?
+        assert r20.status == 404
+        let r21 = live_exchange(lraw, port, mut state, 3, "PUT", "/elgato/lights", r#"{"lights":[{"brightness":55,"hue":120,"saturation":80}]}"#)?
+        assert r21.status == 200
+        assert r21.body.contains("\"hue\":120")
+        assert r21.body.contains("\"saturation\":80")
+        assert !r21.body.contains("\"temperature\"")
+        let r22 = live_exchange(lraw, port, mut state, 3, "GET", "/elgato/lights", "")?
+        assert r22.status == 200
+        assert r22.body.contains("\"hue\":120")
+        let r23 = live_exchange(lraw, port, mut state, 3, "PUT", "/elgato/lights", r#"{"lights":[{"temperature":210}]}"#)?
+        assert r23.status == 200
+        assert r23.body.contains("\"temperature\":210")
+        assert !r23.body.contains("\"hue\"")
+    }
+}

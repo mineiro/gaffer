@@ -1,0 +1,146 @@
+namespace gaffer.core.settings
+
+test "battery level helpers convert hundredths of a percent" {
+    let b = BatteryInfo {
+        power_source: 1,
+        level_hundredths: 8500,
+        status: 2,
+        current_battery_voltage_mv: 4000,
+        input_charge_voltage_mv: 5000,
+        input_charge_current_ma: 900
+    }
+    assert b.level_percent() == 85
+    assert b.level_percent_f64() == 85.0
+    assert b.level_fraction() == 0.85
+
+    let zero = BatteryInfo { level_hundredths: 0 }
+    assert zero.level_percent() == 0
+    assert zero.level_percent_f64() == 0.0
+    assert zero.level_fraction() == 0.0
+
+    let full = BatteryInfo { level_hundredths: 10000 }
+    assert full.level_percent() == 100
+    assert full.level_percent_f64() == 100.0
+    assert full.level_fraction() == 1.0
+
+    let over = BatteryInfo { level_hundredths: 12000 }
+    assert over.level_percent() == 100
+    assert over.level_percent_f64() == 100.0
+    assert over.level_fraction() == 1.0
+
+    let round_up = BatteryInfo { level_hundredths: 8950 }
+    assert round_up.level_percent() == 90
+    let round_down = BatteryInfo { level_hundredths: 8949 }
+    assert round_down.level_percent() == 89
+}
+
+test "settings patch updates only named fields" {
+    let base = LightSettings {
+        power_on_behavior: 1,
+        power_on_brightness: 70,
+        power_on_kelvin: 4000,
+        power_on_hue: 10,
+        power_on_saturation: 20,
+        switch_on_duration_ms: 100,
+        switch_off_duration_ms: 200,
+        color_change_duration_ms: 300,
+        bypass_battery: false,
+        energy_saving: EnergySavingSettings {
+            enabled: false,
+            minimum_battery_level: 10,
+            disable_wifi: false,
+            adjust_brightness_enabled: false,
+            adjust_brightness: 0
+        },
+        wifi_led: .Some(LedIndicator { brightness: 10, color: "#ffffff" }),
+        fav1_led: .None,
+        fav2_led: .None
+    }
+
+    let patch = SettingsPatch {
+        power_on_brightness: .Some(80),
+        power_on_kelvin: .Some(4200),
+        bypass_battery: .Some(true),
+        fav1_led: .Some(LedIndicator { brightness: 60, color: "#00ff00" })
+    }
+    let patched = apply_settings_patch(base, patch)
+    assert patched.power_on_behavior == 1
+    assert patched.power_on_brightness == 80
+    assert patched.power_on_kelvin == 4200
+    assert patched.power_on_hue == 10
+    assert patched.power_on_saturation == 20
+    assert patched.switch_on_duration_ms == 100
+    assert patched.switch_off_duration_ms == 200
+    assert patched.color_change_duration_ms == 300
+    assert patched.bypass_battery
+    assert patched.wifi_led == .Some(LedIndicator { brightness: 10, color: "#ffffff" })
+    assert patched.fav1_led == .Some(LedIndicator { brightness: 60, color: "#00ff00" })
+    assert patched.fav2_led.is_none()
+    assert patched.energy_saving.minimum_battery_level == 10
+}
+
+test "empty settings patch changes nothing" {
+    let base = LightSettings {
+        power_on_behavior: 2,
+        power_on_brightness: 55,
+        power_on_kelvin: 3700,
+        power_on_hue: 33,
+        power_on_saturation: 44,
+        switch_on_duration_ms: 111,
+        switch_off_duration_ms: 222,
+        color_change_duration_ms: 333,
+        bypass_battery: true,
+        energy_saving: EnergySavingSettings.default(),
+        wifi_led: .Some(LedIndicator { brightness: 25, color: "#123456" }),
+        fav1_led: .None,
+        fav2_led: .Some(LedIndicator { brightness: 75, color: "#abcdef" })
+    }
+    let patch = SettingsPatch.empty()
+    assert patch.is_empty()
+    assert apply_settings_patch(base, patch) == base
+}
+
+test "energy saving can be replaced wholesale" {
+    let base = LightSettings.default()
+    let replacement = EnergySavingSettings {
+        enabled: true,
+        minimum_battery_level: 30,
+        disable_wifi: true,
+        adjust_brightness_enabled: true,
+        adjust_brightness: 20
+    }
+    let patch = SettingsPatch { energy_saving: .Some(replacement) }
+    let patched = apply_settings_patch(base, patch)
+    assert patched.energy_saving.enabled
+    assert patched.energy_saving.minimum_battery_level == 30
+    assert patched.energy_saving.disable_wifi
+    assert patched.energy_saving.adjust_brightness_enabled
+    assert patched.energy_saving.adjust_brightness == 20
+}
+
+test "settings json round trips" {
+    let base = LightSettings {
+        power_on_behavior: 1,
+        power_on_brightness: 80,
+        power_on_kelvin: 4200,
+        power_on_hue: 120,
+        power_on_saturation: 60,
+        switch_on_duration_ms: 100,
+        switch_off_duration_ms: 200,
+        color_change_duration_ms: 300,
+        bypass_battery: true,
+        energy_saving: EnergySavingSettings {
+            enabled: true,
+            minimum_battery_level: 15,
+            disable_wifi: true,
+            adjust_brightness_enabled: true,
+            adjust_brightness: 25
+        },
+        wifi_led: .Some(LedIndicator { brightness: 40, color: "#ff8800" }),
+        fav1_led: .None,
+        fav2_led: .Some(LedIndicator { brightness: 90, color: "#0000ff" })
+    }
+    let encoded: str = std.json.encode(base)
+    let decoded: LightSettings = std.json.decode(encoded)?
+    assert decoded == base
+}

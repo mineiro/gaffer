@@ -1,0 +1,213 @@
+namespace gaffer.core.settings
+
+// Device settings payloads carried over JSON.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BatteryInfo {
+    pub power_source: u8 = 0,
+    pub level_hundredths: u16 = 0,
+    pub status: u8 = 0,
+    pub current_battery_voltage_mv: u32 = 0,
+    pub input_charge_voltage_mv: u32 = 0,
+    pub input_charge_current_ma: u32 = 0
+}
+
+/// Battery percentage rounded half-up into 0..=100.
+pub fn BatteryInfo.level_percent(b: BatteryInfo) -> u8 {
+    let level: u32 = std.num.min(b.level_hundredths, 10000).to_u32()
+    std.num.min((level + 50) / 100, 100).to_u8()
+}
+
+/// Battery percentage as a fractional value (0.0..=100.0).
+pub fn BatteryInfo.level_percent_f64(b: BatteryInfo) -> f64 {
+    std.num.min(b.level_hundredths, 10000).to_f64() / 100.0
+}
+
+/// Battery level as a fraction of full (0.0..=1.0).
+pub fn BatteryInfo.level_fraction(b: BatteryInfo) -> f64 {
+    std.num.min(b.level_hundredths, 10000).to_f64() / 10000.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WifiInfo {
+    pub ssid: str = "",
+    pub frequency_mhz: u32 = 0,
+    pub rssi: i32 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PowerInfo {
+    pub operation_mode: u8 = 0,
+    pub maximum_brightness: u8 = 0,
+    pub maximum_lumen: u32 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RemoteInfo {
+    pub paired: bool = false,
+    pub pairing_status: u8 = 0,
+    pub broadcast_mode: u8 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct EnergySavingSettings {
+    pub enabled: bool = false,
+    pub minimum_battery_level: u8 = 0,
+    pub disable_wifi: bool = false,
+    pub adjust_brightness_enabled: bool = false,
+    pub adjust_brightness: u8 = 0
+}
+
+pub fn EnergySavingSettings.default() -> EnergySavingSettings {
+    EnergySavingSettings {
+        enabled: false,
+        minimum_battery_level: 0,
+        disable_wifi: false,
+        adjust_brightness_enabled: false,
+        adjust_brightness: 0
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LedIndicator {
+    pub brightness: u8 = 0,
+    pub color: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LightSettings {
+    pub power_on_behavior: u8 = 0,
+    pub power_on_brightness: u8 = 0,
+    pub power_on_kelvin: u16 = 0,
+    pub power_on_hue: u16 = 0,
+    pub power_on_saturation: u8 = 0,
+    pub switch_on_duration_ms: u32 = 0,
+    pub switch_off_duration_ms: u32 = 0,
+    pub color_change_duration_ms: u32 = 0,
+    pub bypass_battery: bool = false,
+    pub energy_saving: EnergySavingSettings = .{
+        enabled: false,
+        minimum_battery_level: 0,
+        disable_wifi: false,
+        adjust_brightness_enabled: false,
+        adjust_brightness: 0
+    },
+    pub wifi_led: Option<LedIndicator> = .None,
+    pub fav1_led: Option<LedIndicator> = .None,
+    pub fav2_led: Option<LedIndicator> = .None
+}
+
+pub fn LightSettings.default() -> LightSettings {
+    LightSettings {
+        power_on_behavior: 0,
+        power_on_brightness: 0,
+        power_on_kelvin: 0,
+        power_on_hue: 0,
+        power_on_saturation: 0,
+        switch_on_duration_ms: 0,
+        switch_off_duration_ms: 0,
+        color_change_duration_ms: 0,
+        bypass_battery: false,
+        energy_saving: EnergySavingSettings.default(),
+        wifi_led: .None,
+        fav1_led: .None,
+        fav2_led: .None
+    }
+}
+
+/// A partial update to `LightSettings`; every field may be absent.
+@derive(Eq, Show, std.Json)
+pub struct SettingsPatch {
+    pub power_on_behavior: Option<u8> = .None,
+    pub power_on_brightness: Option<u8> = .None,
+    pub power_on_kelvin: Option<u16> = .None,
+    pub power_on_hue: Option<u16> = .None,
+    pub power_on_saturation: Option<u8> = .None,
+    pub switch_on_duration_ms: Option<u32> = .None,
+    pub switch_off_duration_ms: Option<u32> = .None,
+    pub color_change_duration_ms: Option<u32> = .None,
+    pub bypass_battery: Option<bool> = .None,
+    pub energy_saving: Option<EnergySavingSettings> = .None,
+    pub wifi_led: Option<LedIndicator> = .None,
+    pub fav1_led: Option<LedIndicator> = .None,
+    pub fav2_led: Option<LedIndicator> = .None
+}
+
+pub fn SettingsPatch.empty() -> SettingsPatch {
+    SettingsPatch {
+        power_on_behavior: .None,
+        power_on_brightness: .None,
+        power_on_kelvin: .None,
+        power_on_hue: .None,
+        power_on_saturation: .None,
+        switch_on_duration_ms: .None,
+        switch_off_duration_ms: .None,
+        color_change_duration_ms: .None,
+        bypass_battery: .None,
+        energy_saving: .None,
+        wifi_led: .None,
+        fav1_led: .None,
+        fav2_led: .None
+    }
+}
+
+pub fn SettingsPatch.is_empty(p: SettingsPatch) -> bool {
+    p.power_on_behavior.is_none()
+        && p.power_on_brightness.is_none()
+        && p.power_on_kelvin.is_none()
+        && p.power_on_hue.is_none()
+        && p.power_on_saturation.is_none()
+        && p.switch_on_duration_ms.is_none()
+        && p.switch_off_duration_ms.is_none()
+        && p.color_change_duration_ms.is_none()
+        && p.bypass_battery.is_none()
+        && p.energy_saving.is_none()
+        && p.wifi_led.is_none()
+        && p.fav1_led.is_none()
+        && p.fav2_led.is_none()
+}
+
+/// Apply a partial settings update on top of a full snapshot.
+pub fn apply_settings_patch(base: LightSettings, patch: SettingsPatch) -> LightSettings {
+    let out: LightSettings = base.clone()
+    if patch.power_on_behavior is .Some(v) {
+        out.power_on_behavior = v
+    }
+    if patch.power_on_brightness is .Some(v) {
+        out.power_on_brightness = v
+    }
+    if patch.power_on_kelvin is .Some(v) {
+        out.power_on_kelvin = v
+    }
+    if patch.power_on_hue is .Some(v) {
+        out.power_on_hue = v
+    }
+    if patch.power_on_saturation is .Some(v) {
+        out.power_on_saturation = v
+    }
+    if patch.switch_on_duration_ms is .Some(v) {
+        out.switch_on_duration_ms = v
+    }
+    if patch.switch_off_duration_ms is .Some(v) {
+        out.switch_off_duration_ms = v
+    }
+    if patch.color_change_duration_ms is .Some(v) {
+        out.color_change_duration_ms = v
+    }
+    if patch.bypass_battery is .Some(v) {
+        out.bypass_battery = v
+    }
+    if patch.energy_saving is .Some(v) {
+        out.energy_saving = v
+    }
+    if patch.wifi_led is .Some(v) {
+        out.wifi_led = .Some(v.clone())
+    }
+    if patch.fav1_led is .Some(v) {
+        out.fav1_led = .Some(v.clone())
+    }
+    if patch.fav2_led is .Some(v) {
+        out.fav2_led = .Some(v.clone())
+    }
+    out
+}

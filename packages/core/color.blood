@@ -1,0 +1,243 @@
+namespace gaffer.core.color
+
+// Conversions between Kelvin and the Elgato "mired" wire unit, plus the HSV/RGB
+// helpers used by the CLI and panels for colour previews.
+
+pub const MIN_KELVIN: u16 = 2900
+pub const MAX_KELVIN: u16 = 7000
+pub const MIN_MIRED: u16 = 143
+pub const MAX_MIRED: u16 = 344
+
+/// Clamp an arbitrary Kelvin value into the hardware's supported range.
+pub fn clamp_kelvin(kelvin: u16) -> u16 {
+    if kelvin < MIN_KELVIN {
+        MIN_KELVIN
+    } else if kelvin > MAX_KELVIN {
+        MAX_KELVIN
+    } else {
+        kelvin
+    }
+}
+
+/// Kelvin (2900..=7000) to Elgato mired (143..=344).
+pub fn kelvin_to_mired(kelvin: u16) -> u16 {
+    let k: u32 = clamp_kelvin(kelvin).to_u32()
+    let mired: u32 = (1_000_000 + k / 2) / k
+    std.num.clamp(mired, MIN_MIRED.to_u32(), MAX_MIRED.to_u32()).to_u16()
+}
+
+/// Do two Kelvin values land on the same mired, i.e. the same hardware setting?
+pub fn same_mired(a: u16, b: u16) -> bool {
+    kelvin_to_mired(a) == kelvin_to_mired(b)
+}
+
+/// Elgato mired (143..=344) to Kelvin (2900..=7000).
+pub fn mired_to_kelvin(mired: u16) -> u16 {
+    let m: u32 = std.num.max(mired, 1).to_u32()
+    let kelvin: u32 = (1_000_000 + m / 2) / m
+    std.num.clamp(kelvin, MIN_KELVIN.to_u32(), MAX_KELVIN.to_u32()).to_u16()
+}
+
+/// A 24-bit colour preview.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Hue in degrees (0..360), saturation and brightness in percent (0..100).
+@derive(Copy, Eq, Show, std.Json)
+pub struct Hsv {
+    pub hue: u16
+    pub saturation: u8
+    pub brightness: u8
+}
+
+/// Wrap any signed hue into 0..360.
+pub fn normalize_hue(h: i32) -> u16 {
+    let r: i32 = h % 360
+    let wrapped: i32 = if r < 0 { r + 360 } else { r }
+    wrapped.to_u16()
+}
+
+/// Clamp a hue already in unsigned form into 0..=360.
+pub fn clamp_hue(h: u16) -> u16 {
+    std.num.min(h, 360)
+}
+
+/// Clamp saturation into 0..=100.
+pub fn clamp_saturation(s: u8) -> u8 {
+    std.num.min(s, 100)
+}
+
+priv fn clamp_byte(x: f64) -> u8 {
+    std.f64.clamp(std.f64.round(x), 0.0, 255.0).to_u8()
+}
+
+/// Hue/saturation/brightness to RGB.
+pub fn hsv_to_rgb(hue: u16, saturation: u8, brightness: u8) -> Rgb {
+    let h: f64 = normalize_hue(hue.to_i32()).to_f64() / 60.0
+    let s: f64 = clamp_saturation(saturation).to_f64() / 100.0
+    let v: f64 = std.num.min(brightness, 100).to_f64() / 100.0
+    let c: f64 = v * s
+    let phase: f64 = std.f64.rem_euclid(h, 2.0)
+    let x: f64 = c * (1.0 - std.f64.abs(phase - 1.0))
+    let m: f64 = v - c
+
+    let r1: f64 = if h < 1.0 {
+        c
+    } else if h < 2.0 {
+        x
+    } else if h < 3.0 {
+        0.0
+    } else if h < 4.0 {
+        0.0
+    } else if h < 5.0 {
+        x
+    } else {
+        c
+    }
+    let g1: f64 = if h < 1.0 {
+        x
+    } else if h < 2.0 {
+        c
+    } else if h < 3.0 {
+        c
+    } else if h < 4.0 {
+        x
+    } else if h < 5.0 {
+        0.0
+    } else {
+        0.0
+    }
+    let b1: f64 = if h < 1.0 {
+        0.0
+    } else if h < 2.0 {
+        0.0
+    } else if h < 3.0 {
+        x
+    } else if h < 4.0 {
+        c
+    } else if h < 5.0 {
+        c
+    } else {
+        x
+    }
+
+    Rgb {
+        r: clamp_byte((r1 + m) * 255.0)
+        g: clamp_byte((g1 + m) * 255.0)
+        b: clamp_byte((b1 + m) * 255.0)
+    }
+}
+
+/// RGB to HSV.
+pub fn rgb_to_hsv(rgb: Rgb) -> Hsv {
+    let r: f64 = rgb.r.to_f64() / 255.0
+    let g: f64 = rgb.g.to_f64() / 255.0
+    let b: f64 = rgb.b.to_f64() / 255.0
+    let max: f64 = std.f64.max(r, std.f64.max(g, b))
+    let min: f64 = std.f64.min(r, std.f64.min(g, b))
+    let delta: f64 = max - min
+
+    let saturation: f64 = if max == 0.0 { 0.0 } else { delta / max }
+    let hue_deg: f64 = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * std.f64.rem_euclid((g - b) / delta, 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    }
+    let hue: u16 = normalize_hue(std.f64.round(hue_deg).to_i32())
+
+    Hsv {
+        hue: hue
+        saturation: std.f64.clamp(std.f64.round(saturation * 100.0), 0.0, 100.0).to_u8()
+        brightness: std.f64.clamp(std.f64.round(max * 100.0), 0.0, 100.0).to_u8()
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Parse `#RRGGBB` or `RRGGBB`.
+pub fn parse_hex_rgb(raw: str) -> Option<Rgb> {
+    let s: str = raw.trim()
+    let start: u64 = if s.starts_with("#") { 1 } else { 0 }
+    if s.len() != start + 6 {
+        return .None
+    }
+    let .Some(r_hi) = hex_nibble(s.byte(start)) else { return .None }
+    let .Some(r_lo) = hex_nibble(s.byte(start + 1)) else { return .None }
+    let .Some(g_hi) = hex_nibble(s.byte(start + 2)) else { return .None }
+    let .Some(g_lo) = hex_nibble(s.byte(start + 3)) else { return .None }
+    let .Some(b_hi) = hex_nibble(s.byte(start + 4)) else { return .None }
+    let .Some(b_lo) = hex_nibble(s.byte(start + 5)) else { return .None }
+    .Some(Rgb {
+        r: r_hi * 16 + r_lo
+        g: g_hi * 16 + g_lo
+        b: b_hi * 16 + b_lo
+    })
+}
+
+priv fn hex_digit(n: u8) -> u32 {
+    let c: u8 = if n < 10 {
+        let base: u8 = '0'
+        base + n
+    } else {
+        let base: u8 = 'a'
+        base - 10 + n
+    }
+    c.to_u32()
+}
+
+priv fn push_hex_byte(mut out: str, value: u8) {
+    let hi: u8 = value / 16
+    let lo: u8 = value % 16
+    std.text.push_scalar(mut out, hex_digit(hi))
+    std.text.push_scalar(mut out, hex_digit(lo))
+}
+
+/// Format a colour as `#rrggbb` lowercase.
+pub fn format_hex_rgb(rgb: Rgb) -> str {
+    let out: str = "#"
+    push_hex_byte(mut out, rgb.r)
+    push_hex_byte(mut out, rgb.g)
+    push_hex_byte(mut out, rgb.b)
+    out
+}
+
+/// A smooth warm-amber (2900K) to crisp-daylight (7000K) RGB preview.
+pub fn kelvin_to_rgb(kelvin: u16) -> Rgb {
+    let t: f64 = clamp_kelvin(kelvin).to_f64() / 100.0
+    let r: f64 = if t <= 66.0 {
+        255.0
+    } else {
+        329.698727446 * std.f64.pow(t - 60.0, -0.1332047592)
+    }
+    let g: f64 = if t <= 66.0 {
+        99.4708025861 * std.f64.ln(t) - 161.1195681661
+    } else {
+        288.1221695283 * std.f64.pow(t - 60.0, -0.0755148492)
+    }
+    let b: f64 = if t >= 66.0 {
+        255.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        138.5177312231 * std.f64.ln(t - 10.0) - 305.0447927307
+    }
+    Rgb { r: clamp_byte(r), g: clamp_byte(g), b: clamp_byte(b) }
+}

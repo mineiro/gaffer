@@ -1,0 +1,7 @@
+namespace gaffer.sim
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        run_main()
+    }
+}

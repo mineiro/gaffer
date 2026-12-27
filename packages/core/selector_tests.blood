@@ -1,0 +1,51 @@
+namespace gaffer.core.selector
+
+const LEFT_ID: str = "00:00:5E:00:53:01"
+const LEFT_NAME: str = "Elgato Key Light Left"
+const RIGHT_ID: str = "00:00:5E:00:53:02"
+const RIGHT_NAME: str = "Elgato Key Light Right"
+
+test "all is spelled several ways" {
+    assert Selector.parse("all") == .All
+    assert Selector.parse("ALL") == .All
+    assert Selector.parse("*") == .All
+    assert Selector.parse("  all  ") == .All
+    assert Selector.parse("all").matches(LEFT_ID, LEFT_NAME)
+}
+
+test "a name substring matches case insensitively" {
+    let left = Selector.parse("left")
+    assert left.matches(LEFT_ID, LEFT_NAME)
+    assert !left.matches(RIGHT_ID, RIGHT_NAME)
+    assert Selector.parse("LEFT").matches(LEFT_ID, LEFT_NAME)
+    assert Selector.parse("key light").matches(LEFT_ID, LEFT_NAME)
+}
+
+test "a substring may legitimately match several lights" {
+    let both = Selector.parse("elgato")
+    assert both.matches(LEFT_ID, LEFT_NAME)
+    assert both.matches(RIGHT_ID, RIGHT_NAME)
+}
+
+test "ids match with or without separators" {
+    assert Selector.parse(LEFT_ID).matches(LEFT_ID, LEFT_NAME)
+    assert Selector.parse("00005e005301").matches(LEFT_ID, LEFT_NAME)
+    assert Selector.parse("00005E005301").matches(LEFT_ID, LEFT_NAME)
+    assert !Selector.parse("00005e005301").matches(RIGHT_ID, RIGHT_NAME)
+}
+
+test "an id must match whole not as a prefix" {
+    assert !Selector.parse("00005e").matches(LEFT_ID, LEFT_NAME)
+}
+
+test "an empty pattern matches nothing" {
+    assert !Selector.parse("").matches(LEFT_ID, LEFT_NAME)
+    assert !Selector.parse("   ").matches(LEFT_ID, LEFT_NAME)
+}
+
+test "selector display round trips" {
+    assert Selector.display(Selector.parse("all")) == "all"
+    assert Selector.display(Selector.parse(" LEFT ")) == "LEFT"
+    assert Selector.parse("  left  ") == .Pattern { text: "left" }
+    assert Selector.display(.Pattern { text: "key light" }) == "key light"
+}

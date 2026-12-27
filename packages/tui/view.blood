@@ -1,0 +1,1962 @@
+namespace gaffer.tui
+
+// Declarative rendering for the studio lighting desk. `draw` is a pure function of `AppState`.
+
+// ---------------------------------------------------------------------------
+// Studio palette and layout budget
+
+priv fn col_canvas() -> tui.Color { tui.Color.hex(0x0D0F12u32) }
+priv fn col_deck() -> tui.Color { tui.Color.hex(0x15181Eu32) }
+priv fn col_well() -> tui.Color { tui.Color.hex(0x0A0C0Fu32) }
+priv fn col_inset() -> tui.Color { tui.Color.hex(0x1B1F27u32) }
+priv fn col_hairline() -> tui.Color { tui.Color.hex(0x252A34u32) }
+priv fn col_ink() -> tui.Color { tui.Color.hex(0xF2F4F8u32) }
+priv fn col_muted() -> tui.Color { tui.Color.hex(0x9AA3B2u32) }
+priv fn col_faint() -> tui.Color { tui.Color.hex(0x6C7485u32) }
+priv fn col_brass() -> tui.Color { tui.Color.hex(0xE5A23Cu32) }
+priv fn col_brass_hover() -> tui.Color { tui.Color.hex(0xF0B454u32) }
+priv fn col_on_brass() -> tui.Color { tui.Color.hex(0x120D05u32) }
+priv fn col_ok() -> tui.Color { tui.Color.hex(0x4CC38Au32) }
+priv fn col_link() -> tui.Color { tui.Color.hex(0x6CB6FFu32) }
+priv fn col_warn() -> tui.Color { tui.Color.hex(0xF08C4Bu32) }
+priv fn col_danger() -> tui.Color { tui.Color.hex(0xE5534Bu32) }
+priv fn col_white() -> tui.Color { tui.Color.hex(0xFFFFFFu32) }
+
+/// Resolve the unified studio palette over any semantic terminal theme.
+pub fn studio_theme(base: tui.Theme) -> tui.Theme {
+    tui.Theme {
+        sunken: col_well(),
+        base: col_canvas(),
+        raised: col_deck(),
+        overlay: col_deck(),
+        selected: tui.Color.hex(0x232935u32),
+        text: tui.InkPen { foreground: col_ink(), attributes: base.text.attributes },
+        title: tui.InkPen { foreground: col_ink(), attributes: base.title.attributes },
+        quiet: tui.InkPen { foreground: col_muted(), attributes: base.quiet.attributes },
+        faint: tui.InkPen { foreground: col_faint(), attributes: base.faint.attributes },
+        accent: tui.InkPen { foreground: col_brass(), attributes: base.accent.attributes },
+        link: tui.InkPen { foreground: col_link(), attributes: base.link.attributes },
+        ok: tui.InkPen { foreground: col_ok(), attributes: base.ok.attributes },
+        warn: tui.InkPen { foreground: col_warn(), attributes: base.warn.attributes },
+        danger: tui.InkPen { foreground: col_danger(), attributes: base.danger.attributes },
+        border: col_hairline(),
+        border_focus: col_brass(),
+        depth: base.depth,
+        mode: base.mode
+    }
+}
+
+/// Whole-cell layout budget for one frame.
+@derive(Copy)
+pub struct Plan {
+    pub cols: u16,
+    pub rows: u16,
+    pub too_small: bool,
+    pub wide: bool,
+    pub show_rail: bool,
+    pub spelled_hand: bool,
+    pub fader_cells: u64,
+    pub cue_rows: u16,
+    pub view_rows: u64
+}
+
+/// Minimum console size: the friendly guard triggers below this.
+pub const MIN_COLS: u16 = 72
+pub const MIN_ROWS: u16 = 20
+
+pub fn Plan.of(cols: u16, rows: u16) -> Plan {
+    let cols_u: u64 = cols.to_u64()
+    let rows_u: u64 = rows.to_u64()
+    let too_small: bool = cols < MIN_COLS || rows < MIN_ROWS
+    let wide: bool = cols >= 100
+    let base_fader: u64 = if cols_u > 40u64 { cols_u - 40u64 } else { 0u64 }
+    let fader_cells: u64 = std.num.clamp(base_fader / 5u64, 16u64, 24u64)
+    let reserve: u64 = 7u64
+    let avail_h: u64 = if rows_u > reserve { rows_u - reserve } else { 2u64 }
+    let view_rows: u64 = std.num.max(1u64, avail_h / 2u64)
+    Plan {
+        cols: cols,
+        rows: rows,
+        too_small: too_small,
+        wide: wide,
+        show_rail: wide,
+        spelled_hand: wide,
+        fader_cells: fader_cells,
+        cue_rows: 1u16,
+        view_rows: view_rows
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small presentation helpers
+
+priv fn status_label(status: ConnStatus) -> str {
+    match status {
+        .Connected => "CONNECTED",
+        .Demo => "DEMO",
+        .Reconnecting => "RECONNECTING"
+    }
+}
+
+priv fn status_pen(status: ConnStatus, th: tui.Theme) -> tui.InkPen {
+    match status {
+        .Connected => th.ok,
+        .Demo => th.accent,
+        .Reconnecting => th.warn
+    }
+}
+
+priv fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn repeat_scalar(scalar: u32, count: u64) -> str {
+    let out: str = std.text.with_capacity(count + 1)
+    let i: u64 = 0
+    while i < count {
+        std.text.push_scalar(mut out, scalar)
+        i += 1
+    }
+    out
+}
+
+priv fn glyph_for(online: bool, on: bool) -> str {
+    if !online {
+        "✕"
+    } else if on {
+        "●"
+    } else {
+        "○"
+    }
+}
+
+priv fn glyph_color(online: bool, on: bool, th: tui.Theme) -> tui.Color {
+    if !online {
+        col_danger()
+    } else if on {
+        col_ok()
+    } else {
+        th.quiet.foreground
+    }
+}
+
+priv fn state_word(online: bool, on: bool) -> str {
+    if !online {
+        "offline"
+    } else if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+priv fn kind_badge(kind: gaffer.core.accessory.AccessoryKind) -> str {
+    match kind {
+        .KeyLightMk2 => "MK.2",
+        .KeyLightAirMk2 => "Air2",
+        .KeyLightMini => "Mini",
+        .KeyLightNeo => "Neo",
+        .KeyLight => "Key",
+        .KeyLightAir => "Air",
+        .RingLight | .RingLightAir => "Ring",
+        .LightStrip | .LightStripPro | .EveLightStrip => "Strip",
+        .Unknown => "?"
+    }
+}
+
+priv fn color_label(st: gaffer.core.state.LightState) -> str {
+    match st.color_mode {
+        .Cct => "${st.kelvin}K",
+        .Hsv => {
+            let rgb: gaffer.core.color.Rgb = gaffer.core.color.hsv_to_rgb(st.hue, st.saturation, 100)
+            let hex: str = gaffer.core.color.format_hex_rgb(rgb)
+            "${hex} H${st.hue} S${st.saturation}"
+        }
+    }
+}
+
+priv fn tint_for(st: gaffer.core.state.LightState, th: tui.Theme) -> tui.Color {
+    if !st.on {
+        return th.faint.foreground
+    }
+    match st.color_mode {
+        .Cct => {
+            let rgb: gaffer.core.color.Rgb = gaffer.core.color.kelvin_to_rgb(st.kelvin)
+            tui.Color.rgb(rgb.r, rgb.g, rgb.b)
+        },
+        .Hsv => {
+            let rgb: gaffer.core.color.Rgb = gaffer.core.color.hsv_to_rgb(st.hue, st.saturation, 100)
+            tui.Color.rgb(rgb.r, rgb.g, rgb.b)
+        }
+    }
+}
+
+priv fn offset_delta(offset: i32) -> str {
+    if offset >= 0 {
+        "Δ+${offset}"
+    } else {
+        "Δ${offset}"
+    }
+}
+
+priv fn gang_mode_tag(mode: str) -> str {
+    if std.text.eq_ignore_ascii_case(mode, "mirror") {
+        "=MIR"
+    } else {
+        "Δ"
+    }
+}
+
+priv fn gang_mode_name(mode: str) -> str {
+    if std.text.eq_ignore_ascii_case(mode, "mirror") {
+        "=MIR"
+    } else {
+        "Δ offset"
+    }
+}
+
+priv fn gang_badge(light: gaffer.ipc.LightView) -> str {
+    match light.gang {
+        .Some(gang) => {
+            if std.text.eq_ignore_ascii_case(gang.mode, "mirror") {
+                "⧉ =MIR"
+            } else {
+                let offset: i32 = gaffer.ipc.GangView.offset_of(gang, light.id)
+                "⧉ ${offset_delta(offset)}"
+            }
+        },
+        .None => ""
+    }
+}
+
+priv fn battery_badge(light: gaffer.ipc.LightView) -> str {
+    match light.battery {
+        .Some(battery) => {
+            if battery.power_source == 1 {
+                " AC"
+            } else {
+                " ${battery.level_percent()}% BAT"
+            }
+        },
+        .None => ""
+    }
+}
+
+priv fn wifi_badge(light: gaffer.ipc.LightView) -> str {
+    match light.wifi {
+        .Some(wifi) => " ${wifi.rssi}dB",
+        .None => ""
+    }
+}
+
+priv fn battery_detail(light: gaffer.ipc.LightView) -> str {
+    match light.battery {
+        .Some(battery) => {
+            let mv: u32 = battery.current_battery_voltage_mv
+            if battery.power_source == 1 {
+                "AC · ${mv} mV"
+            } else {
+                "${battery.level_percent()}% BAT · ${mv} mV"
+            }
+        },
+        .None => "wired"
+    }
+}
+
+priv fn wifi_detail(light: gaffer.ipc.LightView) -> str {
+    match light.wifi {
+        .Some(wifi) => "${wifi.ssid} ${wifi.rssi} dBm",
+        .None => "—"
+    }
+}
+
+priv fn gang_detail(light: gaffer.ipc.LightView) -> str {
+    match light.gang {
+        .Some(gang) => {
+            let offset: i32 = gaffer.ipc.GangView.offset_of(gang, light.id)
+            let level: i32 = light.state.brightness.to_i32() - offset
+            let m: str = if std.text.eq_ignore_ascii_case(gang.mode, "mirror") { "mirror" } else { "offset" }
+            "${m} · ${offset_delta(offset)} · L${level}"
+        },
+        .None => "loose"
+    }
+}
+
+priv fn studio_detail(light: gaffer.ipc.LightView) -> str {
+    let on: bool = match light.settings {
+        .Some(settings) => settings.bypass_battery,
+        .None => false
+    }
+    if on { "on" } else { "off" }
+}
+
+priv fn hand_summary(options: gaffer.core.hand.Options) -> str {
+    let out: str = ""
+    let names: Vec<str> = gaffer.core.hand.Options.names()
+    for i in 0..names.len() {
+        let on: bool = match options.get(names[i]) {
+            .Some(v) => v,
+            .None => false
+        }
+        if on {
+            if !out.is_empty() {
+                std.text.push(mut out, " ")
+            }
+            std.text.push(mut out, HAND_TITLES[i])
+        }
+    }
+    if out.is_empty() {
+        "all off"
+    } else {
+        out
+    }
+}
+
+priv fn fit_w(vw: u16, want: u16) -> u16 {
+    let max_w: u16 = if vw > 4 { vw - 4 } else { vw }
+    if want > max_w { max_w } else { want }
+}
+
+priv fn fit_h(vh: u16, want: u16) -> u16 {
+    let max_h: u16 = if vh > 2 { vh - 2 } else { vh }
+    if want > max_h { max_h } else { want }
+}
+
+priv fn first_visible_row(total: u64, selected: u64, view_rows: u64) -> u64 {
+    if total <= view_rows {
+        return 0
+    }
+    let first: u64 = if selected >= view_rows { selected - view_rows + 1 } else { 0 }
+    let max_first: u64 = total - view_rows
+    if first > max_first { max_first } else { first }
+}
+
+// ---------------------------------------------------------------------------
+// Clickable pieces
+
+priv fn draw_btn(
+    mut v: tui.View<Msg>,
+    key: str,
+    label: str,
+    move msg: Msg,
+    primary: bool,
+    th: tui.Theme,
+) {
+    let fg: tui.Color = if primary { col_on_brass() } else { th.text.foreground }
+    let bg: tui.Color = if primary { col_brass() } else { col_inset() }
+    let hov: tui.Color = if primary { col_brass_hover() } else { th.selected }
+    v.box_keyed(
+        key,
+        width: .Hug,
+        height: .fixed(1),
+        padding: .x(1),
+        background: bg,
+        hover_background: hov,
+    ) { v =>
+        v.text(label, foreground: fg, attributes: th.text.attributes, bold: primary)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_danger_btn(
+    mut v: tui.View<Msg>,
+    key: str,
+    label: str,
+    move msg: Msg,
+    th: tui.Theme,
+) {
+    let _ = th
+    v.box_keyed(
+        key,
+        width: .Hug,
+        height: .fixed(1),
+        padding: .x(1),
+        background: col_danger(),
+        hover_background: tui.Color.hex(0xF06A62u32),
+    ) { v =>
+        v.text(label, foreground: col_white(), bold: true)
+    }
+    v.on_click(move msg)
+}
+
+// ---------------------------------------------------------------------------
+// Header, cue strip, footer
+
+priv fn draw_hand_pill(
+    mut v: tui.View<Msg>,
+    index: u64,
+    label: str,
+    on: bool,
+    clickable: bool,
+    th: tui.Theme,
+) {
+    let bg: tui.Color = if on { col_brass() } else { tui.Color {} }
+    let hov: tui.Color = if on { col_brass_hover() } else { th.raised }
+    let fg: tui.Color = if on { col_on_brass() } else { th.quiet.foreground }
+    v.box_keyed(
+        "hand_pill_${index}",
+        width: .Hug,
+        height: .fixed(1),
+        padding: .x(1),
+        background: bg,
+        hover_background: hov,
+    ) { v =>
+        v.text(label, foreground: fg, bold: on)
+    }
+    if clickable {
+        v.on_click(Msg.OptionToggle { index: index })
+    }
+}
+
+priv fn draw_header(mut v: tui.View<Msg>, state: AppState, th: tui.Theme) {
+    let label: str = status_label(state.status)
+    let pen: tui.InkPen = status_pen(state.status, th)
+    let badge_style: tui.Style = .{
+        foreground: pen.foreground,
+        background: th.selected,
+        attributes: pen.attributes,
+        bold: true
+    }
+    v.row_keyed(
+        "header",
+        width: .Fill,
+        height: .fixed(1),
+        gap: 1,
+        background: col_deck(),
+        padding: .x(1),
+    ) { v =>
+        v.text("GAFFER", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+        v.badge(label, badge_style)
+        let online: u32 = state.desk.online_count
+        let total: u32 = state.desk.light_count
+        v.text("online ${online}/${total}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        if state.solo_trim {
+            let st: tui.Style = .{
+                foreground: col_on_brass(),
+                background: col_brass(),
+                bold: true
+            }
+            v.badge("SOLO TRIM", st)
+        }
+        if state.blackout_active {
+            let st: tui.Style = .{
+                foreground: col_white(),
+                background: col_danger(),
+                bold: true
+            }
+            v.badge("BLACKOUT", st)
+        }
+        if state.toast.is_empty() {
+            v.spacer(.Fill, .fixed(1))
+        } else {
+            let toast_fg: tui.Color = if state.toast_error { col_danger() } else { th.text.foreground }
+            v.text_untrusted(
+                state.toast,
+                width: .Fill,
+                foreground: toast_fg,
+                attributes: th.text.attributes,
+                cut: .Right,
+            )
+        }
+    }
+}
+
+priv fn scene_preview_for(desk: gaffer.ipc.DeskSnapshot, name: str) -> Option<gaffer.ipc.ScenePreview> {
+    for i in 0..desk.scene_previews.len() {
+        if desk.scene_previews[i].name == name {
+            return .Some(desk.scene_previews[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn swatch_glyph(on: bool, brightness: u8) -> str {
+    if !on {
+        return "░"
+    }
+    let idx: u64 = std.num.clamp((brightness.to_u64() * 7 + 50) / 100, 0u64, 7u64)
+    match idx {
+        0 => "▁",
+        1 => "▂",
+        2 => "▃",
+        3 => "▄",
+        4 => "▅",
+        5 => "▆",
+        6 => "▇",
+        _ => "█"
+    }
+}
+
+priv fn swatch_color(sw: gaffer.ipc.SceneSwatch) -> tui.Color {
+    if sw.color_mode is .Hsv {
+        let rgb: gaffer.core.color.Rgb = gaffer.core.color.hsv_to_rgb(sw.hue, sw.saturation, 100)
+        tui.Color.rgb(rgb.r, rgb.g, rgb.b)
+    } else {
+        let rgb: gaffer.core.color.Rgb = gaffer.core.color.kelvin_to_rgb(sw.kelvin)
+        tui.Color.rgb(rgb.r, rgb.g, rgb.b)
+    }
+}
+
+priv fn draw_cue_strip(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan) {
+    let inner: u64 = if plan.cols > 2 { plan.cols.to_u64() - 2 } else { 0 }
+    v.box_keyed(
+        "cue_strip",
+        width: .Fill,
+        height: .fixed(1),
+        background: col_well(),
+        padding: .x(1),
+    ) { v =>
+        v.rich(width: .Fill, height: .fixed(1)) { v =>
+            let used: u64 = 0
+            let count: u64 = std.num.min(state.desk.scenes.len(), 9u64)
+            let quiet_st: tui.Style = .{ foreground: th.quiet.foreground }
+            let key_st: tui.Style = .{
+                foreground: th.accent.foreground,
+                attributes: th.accent.attributes,
+                bold: true
+            }
+            let text_st: tui.Style = .{ foreground: th.text.foreground }
+            let active_st: tui.Style = .{
+                foreground: th.accent.foreground,
+                attributes: th.accent.attributes,
+                bold: true
+            }
+            let warn_st: tui.Style = .{ foreground: th.warn.foreground, bold: true }
+            let mut_stop: bool = false
+            for i in 0..count {
+                if mut_stop {
+                    break
+                }
+                let name: str = state.desk.scenes[i].clone()
+                let preview: Option<gaffer.ipc.ScenePreview> = scene_preview_for(state.desk, name)
+                let active: bool = match preview {
+                    .Some(p) => p.active,
+                    .None => false
+                }
+                let drifted: bool = match preview {
+                    .Some(p) => p.drifted,
+                    .None => false
+                }
+                let sw_n: u64 = match preview {
+                    .Some(p) => p.swatches.len(),
+                    .None => 0
+                }
+                let key: str = "[F${i + 1}]"
+                let cue_w: u64 = cells(key) + 1 + sw_n + 1 + cells(name)
+                    + (if active { 2 } else { 0 }) + (if drifted { 2 } else { 0 })
+                let sep_w: u64 = if used > 0 { 2 } else { 0 }
+                if used + sep_w + cue_w > inner {
+                    mut_stop = true
+                    break
+                }
+                if used > 0 {
+                    v.span("  ", quiet_st)
+                }
+                v.span(key, key_st)
+                v.span(" ", quiet_st)
+                match preview {
+                    .Some(p) => {
+                        for j in 0..p.swatches.len() {
+                            let sw: gaffer.ipc.SceneSwatch = p.swatches[j]
+                            let glyph: str = swatch_glyph(sw.on, sw.brightness)
+                            let col: tui.Color = if sw.on { swatch_color(sw) } else { th.faint.foreground }
+                            let sw_st: tui.Style = .{ foreground: col, bold: sw.on }
+                            v.span(glyph, sw_st)
+                        }
+                    },
+                    .None => ()
+                }
+                v.span(" ", quiet_st)
+                v.span(name, if active { active_st } else { text_st })
+                if active {
+                    v.span(" ●", active_st)
+                }
+                if drifted {
+                    v.span(" ~", warn_st)
+                }
+                used += sep_w + cue_w
+            }
+            let manage: str = "[s] Manage"
+            let mw: u64 = cells(manage)
+            let sep: u64 = if used > 0 { 2 } else { 0 }
+            if used + sep + mw <= inner {
+                if used > 0 {
+                    v.span("  ", quiet_st)
+                }
+                v.span("[s]", key_st)
+                v.span(" Manage", quiet_st)
+            }
+        }
+    }
+}
+
+priv fn draw_footer(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan) {
+    let inner: u64 = if plan.cols > 2 { plan.cols.to_u64() - 2 } else { 0 }
+    let labels: Vec<str> = []
+    for i in 0..5 {
+        if plan.spelled_hand {
+            labels.push(HAND_TITLES[i].clone())
+        } else {
+            labels.push(match i {
+                0 => "T",
+                1 => "F",
+                2 => "S",
+                3 => "I",
+                _ => "N"
+            })
+        }
+    }
+    let hand_w: u64 = 0
+    for i in 0..labels.len() {
+        hand_w += cells(labels[i]) + 2
+    }
+    let all: Vec<tui.kit.KeyHint> = [
+        tui.kit.KeyHint { key: "↑↓", label: "Move" },
+        tui.kit.KeyHint { key: "Space", label: "Power" },
+        tui.kit.KeyHint { key: "←→", label: "Bright" },
+        tui.kit.KeyHint { key: "F1", label: "Cue" },
+        tui.kit.KeyHint { key: "?", label: "Help" },
+        tui.kit.KeyHint { key: "q", label: "Quit" },
+        tui.kit.KeyHint { key: "Tab", label: "Inspect" },
+        tui.kit.KeyHint { key: "B", label: "Blackout" },
+        tui.kit.KeyHint { key: "c", label: "CCT/HSV" },
+        tui.kit.KeyHint { key: "i", label: "Identify" },
+        tui.kit.KeyHint { key: "u", label: "Undo" },
+        tui.kit.KeyHint { key: "o", label: "Hand" },
+        tui.kit.KeyHint { key: "g", label: "Gang" },
+        tui.kit.KeyHint { key: "/", label: "Filter" },
+        tui.kit.KeyHint { key: "s", label: "Scenes" }
+    ]
+    let available: u64 = if inner > hand_w + 1 { inner - hand_w - 1 } else { 0 }
+    let hints: Vec<tui.kit.KeyHint> = []
+    let used: u64 = 0
+    for i in 0..all.len() {
+        let hw: u64 = cells(all[i].key) + 1 + cells(all[i].label)
+        let need: u64 = hw + (if hints.len() > 0 { 2 } else { 0 })
+        if used + need <= available {
+            hints.push(tui.kit.KeyHint {
+                key: all[i].key.clone(),
+                label: all[i].label.clone()
+            })
+            used += need
+        }
+    }
+    v.row_keyed(
+        "footer",
+        width: .Fill,
+        height: .fixed(1),
+        gap: 0,
+        background: col_deck(),
+        padding: .x(1),
+    ) { v =>
+        if hints.len() > 0 {
+            v.row_keyed("footer_hints", width: .Hug, height: .fixed(1), gap: 2) { v =>
+                let key_st: tui.Style = .{
+                    foreground: th.accent.foreground,
+                    attributes: th.accent.attributes,
+                    bold: true
+                }
+                let lbl_st: tui.Style = .{
+                    foreground: th.quiet.foreground,
+                    attributes: th.quiet.attributes
+                }
+                for i in 0..hints.len() {
+                    v.rich { v =>
+                        v.span(hints[i].key, key_st)
+                        v.span(" ", lbl_st)
+                        v.span(hints[i].label, lbl_st)
+                    }
+                }
+            }
+        }
+        v.spacer(.Fill, .fixed(1))
+        v.row_keyed("hand_pills", width: .Hug, height: .fixed(1), gap: 0) { v =>
+            let names: Vec<str> = gaffer.core.hand.Options.names()
+            for i in 0..5 {
+                let on: bool = match state.desk.options.get(names[i]) {
+                    .Some(value) => value,
+                    .None => false
+                }
+                let label: str = labels[i].clone()
+                draw_hand_pill(mut v, i, label, on, state.modal is Modal.None, th)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desk pane
+
+priv fn rem_glyph(rem: u64) -> u32 {
+    match rem {
+        1 => 0x258Fu32,
+        2 => 0x258Eu32,
+        3 => 0x258Du32,
+        4 => 0x258Cu32,
+        5 => 0x258Bu32,
+        6 => 0x258Au32,
+        7 => 0x2589u32,
+        _ => 0x2588u32
+    }
+}
+
+priv fn draw_fader(
+    mut v: tui.View<Msg>,
+    st: gaffer.core.state.LightState,
+    th: tui.Theme,
+    bar_w: u64,
+    ghost: Option<u8>,
+) {
+    let pct: u64 = st.brightness.to_u64()
+    let units: u64 = std.num.min((pct * bar_w * 8 + 50) / 100, bar_w * 8)
+    let full: u64 = units / 8
+    let rem: u64 = units % 8
+    let fill: str = std.text.with_capacity(bar_w + 2)
+    for _i in 0..full {
+        std.text.push_scalar(mut fill, 0x2588u32)
+    }
+    let used_cells: u64 = full + (if rem > 0 { 1 } else { 0 })
+    if rem > 0 {
+        std.text.push_scalar(mut fill, rem_glyph(rem))
+    }
+    let empty_w: u64 = if used_cells < bar_w { bar_w - used_cells } else { 0 }
+    let empty: str = repeat_scalar(0x20u32, empty_w)
+    let tint: tui.Color = tint_for(st, th)
+    let fill_style: tui.Style = .{ foreground: tint, background: col_inset(), bold: true }
+    let empty_style: tui.Style = .{ foreground: th.faint.foreground, background: col_inset() }
+    let pct_style: tui.Style = .{ foreground: th.text.foreground, attributes: th.text.attributes }
+    let space_style: tui.Style = .{
+        foreground: th.text.foreground,
+        background: col_canvas(),
+        attributes: th.text.attributes
+    }
+    let ghost_text: str = match ghost {
+        .Some(g) => if g != st.brightness { " ┆${g}%" } else { "" },
+        .None => ""
+    }
+    let ghost_w: u64 = if ghost_text.is_empty() { 0 } else { cells(ghost_text) }
+    let width: u16 = (bar_w + 6 + ghost_w).to_u16()
+    v.rich(width: .fixed(width), height: .fixed(1)) { v =>
+        v.span(" ", space_style)
+        v.span(fill, fill_style)
+        v.span(empty, empty_style)
+        v.span(" ${st.brightness}%", pct_style)
+        if !ghost_text.is_empty() {
+            let gs: tui.Style = .{
+                foreground: th.faint.foreground,
+                attributes: th.faint.attributes,
+                dim: true
+            }
+            v.span(ghost_text, gs)
+        }
+    }
+}
+
+priv fn draw_kelvin_rail(mut v: tui.View<Msg>, st: gaffer.core.state.LightState, th: tui.Theme) {
+    let track: u64 = 6
+    let k: u16 = gaffer.core.color.clamp_kelvin(st.kelvin)
+    let off: u64 = k.to_u64() - 2900u64
+    let col: u64 = (off * (track - 1) + 2050u64) / 4100u64
+    let warm_rgb: gaffer.core.color.Rgb = gaffer.core.color.kelvin_to_rgb(2900)
+    let cool_rgb: gaffer.core.color.Rgb = gaffer.core.color.kelvin_to_rgb(7000)
+    let warm: tui.Color = tui.Color.rgb(warm_rgb.r, warm_rgb.g, warm_rgb.b)
+    let cool: tui.Color = tui.Color.rgb(cool_rgb.r, cool_rgb.g, cool_rgb.b)
+    let label_st: tui.Style = .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    let warm_st: tui.Style = .{ foreground: warm, attributes: th.quiet.attributes }
+    let cool_st: tui.Style = .{ foreground: cool, attributes: th.quiet.attributes }
+    let mark_st: tui.Style = .{ foreground: tint_for(st, th), bold: true }
+    v.rich(width: .fixed(16), height: .fixed(1)) { v =>
+        v.span("2900K", warm_st)
+        for i in 0..track {
+            if i == col {
+                v.span("◆", mark_st)
+            } else {
+                let kk: u16 = (2900u64 + (4100u64 * i) / (track - 1)).to_u16()
+                let rgb: gaffer.core.color.Rgb = gaffer.core.color.kelvin_to_rgb(kk)
+                let st_char: tui.Style = .{
+                    foreground: tui.Color.rgb(rgb.r, rgb.g, rgb.b),
+                    attributes: th.quiet.attributes
+                }
+                v.span("─", st_char)
+            }
+        }
+        v.span("7000K", cool_st)
+    }
+    let _ = label_st
+}
+
+priv fn draw_hsv_rail(mut v: tui.View<Msg>, st: gaffer.core.state.LightState) {
+    let rgb: gaffer.core.color.Rgb = gaffer.core.color.hsv_to_rgb(st.hue, st.saturation, 100)
+    let hex: str = gaffer.core.color.format_hex_rgb(rgb)
+    let tint: tui.Color = tui.Color.rgb(rgb.r, rgb.g, rgb.b)
+    let sw_st: tui.Style = .{ foreground: tint, bold: true }
+    let hex_st: tui.Style = .{ foreground: tint }
+    v.rich(width: .fixed(10), height: .fixed(1)) { v =>
+        v.span("██", sw_st)
+        v.span(" ${hex}", hex_st)
+    }
+}
+
+priv fn draw_optical_rail(mut v: tui.View<Msg>, st: gaffer.core.state.LightState, th: tui.Theme) {
+    if st.color_mode is .Hsv {
+        draw_hsv_rail(mut v, st)
+    } else {
+        draw_kelvin_rail(mut v, st, th)
+    }
+}
+
+priv fn gang_contains(g: gaffer.ipc.GangView, id: str) -> bool {
+    for i in 0..g.members.len() {
+        if g.members[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn same_gang(a: gaffer.ipc.LightView, b: gaffer.ipc.LightView) -> bool {
+    match a.gang {
+        .Some(ga) => {
+            if gang_contains(ga, b.id) {
+                return true
+            }
+            match b.gang {
+                .Some(gb) => {
+                    if gang_contains(gb, a.id) {
+                        return true
+                    }
+                    if !ga.reference.is_empty() && ga.reference == gb.reference {
+                        return true
+                    }
+                },
+                .None => ()
+            }
+            false
+        },
+        .None => false
+    }
+}
+
+priv fn desk_bracket(
+    state: AppState,
+    display: Vec<u64>,
+    pos: u64,
+    light: gaffer.ipc.LightView,
+) -> (str, str) {
+    match light.gang {
+        .Some(_) => {
+            let first: bool = true
+            let last: bool = true
+            for j in 0..display.len() {
+                if j == pos {
+                    continue
+                }
+                let other: gaffer.ipc.LightView = state.desk.lights[display[j]].clone()
+                if same_gang(light, other) {
+                    if j < pos {
+                        first = false
+                    }
+                    if j > pos {
+                        last = false
+                    }
+                }
+            }
+            (
+                if first { "┌" } else { "│" },
+                if last { "└" } else { "│" }
+            )
+        },
+        .None => (" ", " ")
+    }
+}
+
+priv fn draw_desk_light_row(
+    mut v: tui.View<Msg>,
+    state: AppState,
+    th: tui.Theme,
+    row: u64,
+    desk_index: u64,
+    plan: Plan,
+    btop: str,
+    bbot: str,
+) {
+    let light: gaffer.ipc.LightView = state.desk.lights[desk_index].clone()
+    let selected: bool = row == state.selected
+    let row_bg: tui.Color = if selected { th.selected } else { tui.Color {} }
+    let hover_bg: tui.Color = if selected { th.selected } else { th.raised }
+    let online: bool = light.online
+    let on: bool = online && light.state.on
+    let glyph: str = glyph_for(online, on)
+    let gcol: tui.Color = glyph_color(online, on, th)
+    let name_col: tui.Color = if online { th.text.foreground } else { th.quiet.foreground }
+    let name_attr: u16 = if online { th.text.attributes } else { th.quiet.attributes }
+    let temp_label: str = color_label(light.state)
+    let temp_col: tui.Color = tint_for(light.state, th)
+    let bracket_on: bool = light.gang is .Some(_)
+    let bracket_fg: tui.Color = if bracket_on { th.accent.foreground } else { th.quiet.foreground }
+    let ghost: Option<u8> = confirmed_brightness(state, light.id)
+
+    let sc = v.push_index(row)
+    defer v.pop_scope(move sc)
+
+    v.col_keyed(
+        "light",
+        width: .Fill,
+        height: .fixed(2),
+        background: row_bg,
+        hover_background: hover_bg,
+    ) { v =>
+        v.row_keyed("l1", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            let b_st: tui.Style = .{ foreground: bracket_fg, bold: bracket_on }
+            let a_st: tui.Style = .{ foreground: th.accent.foreground, bold: true }
+            let g_st: tui.Style = .{ foreground: gcol, bold: true }
+            v.rich(width: .fixed(3), height: .fixed(1)) { v =>
+                v.span(btop, b_st)
+                v.span(if selected { "▸" } else { " " }, a_st)
+                v.span(glyph, g_st)
+            }
+            v.text(
+                kind_badge(light.kind),
+                width: .fixed(5),
+                foreground: th.accent.foreground,
+                attributes: th.accent.attributes,
+                cut: .Right,
+            )
+            v.text_untrusted(
+                light.name,
+                width: .Fill,
+                foreground: name_col,
+                attributes: name_attr,
+                bold: selected && online,
+                cut: .Right,
+            )
+            v.text(temp_label, foreground: temp_col, attributes: th.text.attributes, cut: .Right)
+        }
+        v.row_keyed("l2", width: .Fill, height: .fixed(1), gap: 0) { v =>
+            v.text(bbot, width: .fixed(1), foreground: bracket_fg, bold: bracket_on)
+            v.spacer(.fixed(1), .fixed(1))
+            draw_fader(mut v, light.state, th, plan.fader_cells, ghost)
+            if plan.show_rail {
+                v.spacer(.fixed(1), .fixed(1))
+                draw_optical_rail(mut v, light.state, th)
+                v.spacer(.fixed(1), .fixed(1))
+            }
+            v.spacer(.Fill, .fixed(1))
+            let gang_text: str = gang_badge(light)
+            if !gang_text.is_empty() {
+                v.text(gang_text, foreground: th.accent.foreground, attributes: th.accent.attributes)
+            }
+            let battery_text: str = battery_badge(light)
+            if !battery_text.is_empty() {
+                v.text(battery_text, foreground: th.warn.foreground, attributes: th.warn.attributes)
+            }
+            let wifi_text: str = wifi_badge(light)
+            let show_wifi: bool = !wifi_text.is_empty() && (plan.wide || battery_text.is_empty())
+            if show_wifi {
+                v.text(wifi_text, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            }
+        }
+    }
+    v.on_click(Msg.SelectRow { row: row })
+}
+
+priv fn draw_desk_group_row(
+    mut v: tui.View<Msg>,
+    state: AppState,
+    th: tui.Theme,
+    row: u64,
+    plan: Plan,
+) {
+    let g: gaffer.ipc.LightView = state.desk.group.clone()
+    let selected: bool = row == state.selected
+    let row_bg: tui.Color = if selected { th.selected } else { tui.Color {} }
+    let hover_bg: tui.Color = if selected { th.selected } else { th.raised }
+    let online: bool = g.online
+    let on: bool = online && g.state.on
+    let glyph: str = glyph_for(online, on)
+    let gcol: tui.Color = glyph_color(online, on, th)
+    let temp_label: str = color_label(g.state)
+    let temp_col: tui.Color = tint_for(g.state, th)
+    let counts: str = "${state.desk.online_count}/${state.desk.light_count} online"
+
+    let sc = v.push_index(row)
+    defer v.pop_scope(move sc)
+
+    v.col_keyed(
+        "light",
+        width: .Fill,
+        height: .fixed(2),
+        background: row_bg,
+        hover_background: hover_bg,
+    ) { v =>
+        v.row_keyed("l1", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            let a_st: tui.Style = .{ foreground: th.accent.foreground, bold: true }
+            let g_st: tui.Style = .{ foreground: gcol, bold: true }
+            v.rich(width: .fixed(3), height: .fixed(1)) { v =>
+                v.span(" ", a_st)
+                v.span(if selected { "▸" } else { " " }, a_st)
+                v.span(glyph, g_st)
+            }
+            v.text(
+                "ALL",
+                width: .fixed(5),
+                foreground: th.accent.foreground,
+                attributes: th.accent.attributes,
+                bold: true,
+                cut: .Right,
+            )
+            v.text(
+                g.name,
+                width: .Fill,
+                foreground: th.title.foreground,
+                attributes: th.title.attributes,
+                bold: selected,
+                cut: .Right,
+            )
+            v.text(temp_label, foreground: temp_col, attributes: th.text.attributes, cut: .Right)
+        }
+        v.row_keyed("l2", width: .Fill, height: .fixed(1), gap: 0) { v =>
+            v.text(" ", width: .fixed(1), foreground: th.quiet.foreground)
+            v.spacer(.fixed(1), .fixed(1))
+            draw_fader(mut v, g.state, th, plan.fader_cells, .None)
+            if plan.show_rail {
+                v.spacer(.fixed(1), .fixed(1))
+                draw_optical_rail(mut v, g.state, th)
+                v.spacer(.fixed(1), .fixed(1))
+            }
+            v.spacer(.Fill, .fixed(1))
+            v.text(counts, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
+    }
+    v.on_click(Msg.SelectRow { row: row })
+}
+
+priv fn draw_desk_pane(
+    mut v: tui.View<Msg>,
+    state: AppState,
+    th: tui.Theme,
+    weight: u8,
+    plan: Plan,
+    view_rows: u64,
+) {
+    let width: tui.Sizing = if weight == 0 { .Fill } else { .FillWeight(weight) }
+    tui.kit.panel(
+        mut v,
+        "desk_panel",
+        "DESK",
+        width: width,
+        height: .Fill,
+        border: .Rounded,
+        background: th.sunken,
+        padding: .x(1),
+    ) { v =>
+        if state.filter_editing {
+            let fi: tui.TextInputState = state.filter_input.clone()
+            tui.text_input_themed(
+                mut v,
+                "filter_input",
+                mut fi,
+                "Filter lights...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.base,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+        } else if !state.filter.is_empty() {
+            let label: str = " / ${state.filter}  (Esc clears)"
+            v.row_keyed(
+                "filter_bar",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.base,
+                padding: .x(1),
+            ) { v =>
+                v.text_untrusted(
+                    label,
+                    width: .Fill,
+                    foreground: th.accent.foreground,
+                    attributes: th.accent.attributes,
+                    cut: .Right,
+                )
+            }
+        }
+        let visible: Vec<u64> = visible_display_indices(state.desk.lights, state.filter)
+        let total_rows: u64 = 1 + visible.len()
+        let first: u64 = first_visible_row(total_rows, state.selected, view_rows)
+        v.scroll("desk_scroll", width: .Fill, height: .Fill, scrollbar: false) { v =>
+            v.col_keyed("desk_rows", width: .Fill, height: .Hug, gap: 0) { v =>
+                let i: u64 = first
+                while i < total_rows {
+                    if i == 0 {
+                        draw_desk_group_row(mut v, state, th, i, plan)
+                    } else {
+                        let pos: u64 = i - 1
+                        let light: gaffer.ipc.LightView = state.desk.lights[visible[pos]].clone()
+                        let brackets: (str, str) = desk_bracket(state, visible, pos, light)
+                        draw_desk_light_row(mut v, state, th, i, visible[pos], plan, brackets.0, brackets.1)
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inspector pane
+
+priv fn draw_meta(
+    mut v: tui.View<Msg>,
+    key: str,
+    th: tui.Theme,
+    label: str,
+    value: str,
+) {
+    v.row_keyed(key, width: .Fill, height: .fixed(1), gap: 0) { v =>
+        v.text(
+            label,
+            width: .fixed(9),
+            foreground: th.quiet.foreground,
+            attributes: th.quiet.attributes,
+            cut: .Right,
+        )
+        v.text_untrusted(
+            value,
+            width: .Fill,
+            foreground: th.text.foreground,
+            attributes: th.text.attributes,
+            cut: .Right,
+        )
+    }
+}
+
+priv fn draw_quick_gels(mut v: tui.View<Msg>, th: tui.Theme) {
+    v.row_keyed("buttons_gels", width: .Fill, height: .fixed(1), gap: 1) { v =>
+        draw_btn(mut v, "btn_gel_2900", "2900K", Msg.SetKelvin { kelvin: 2900 }, false, th)
+        draw_btn(mut v, "btn_gel_4200", "4200K", Msg.SetKelvin { kelvin: 4200 }, false, th)
+        draw_btn(mut v, "btn_gel_5600", "5600K", Msg.SetKelvin { kelvin: 5600 }, false, th)
+    }
+}
+
+priv fn draw_inspector_body(mut v: tui.View<Msg>, state: AppState, th: tui.Theme) {
+    let group_selected: bool = selected_light_index(state) is .None
+    let st: gaffer.core.state.LightState = target_state(state)
+    let mode_label: str = if st.color_mode is .Hsv { "Mode: HSV" } else { "Mode: CCT" }
+    if group_selected {
+        let g: gaffer.ipc.LightView = state.desk.group.clone()
+        let glyph: str = glyph_for(g.online, g.online && g.state.on)
+        let gcol: tui.Color = glyph_color(g.online, g.online && g.state.on, th)
+        v.row_keyed("sel_header", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text(glyph, width: .fixed(1), foreground: gcol, bold: true)
+            v.text(
+                g.name,
+                width: .Fill,
+                foreground: th.title.foreground,
+                attributes: th.title.attributes,
+                bold: true,
+                cut: .Right,
+            )
+            v.text(
+                state_word(g.online, g.online && g.state.on),
+                foreground: th.quiet.foreground,
+                attributes: th.quiet.attributes,
+            )
+        }
+        v.row_keyed("buttons_1", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            draw_btn(mut v, "btn_power", "Power", Msg.TogglePower, true, th)
+            draw_btn(mut v, "btn_identify", "Identify", Msg.Identify, false, th)
+        }
+        draw_quick_gels(mut v, th)
+        v.row_keyed("buttons_2", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            draw_btn(mut v, "btn_bright_down", "-10%", Msg.AdjustBrightness { delta: -10 }, false, th)
+            draw_btn(mut v, "btn_bright_up", "+10%", Msg.AdjustBrightness { delta: 10 }, false, th)
+            draw_btn(mut v, "btn_temp_down", "-200K", Msg.AdjustTemp { delta: -200 }, false, th)
+            draw_btn(mut v, "btn_temp_up", "+200K", Msg.AdjustTemp { delta: 200 }, false, th)
+        }
+        v.row_keyed("buttons_3", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            draw_btn(mut v, "btn_mode", mode_label, Msg.ToggleMode, false, th)
+        }
+        v.divider(foreground: th.border, border: .Single)
+        draw_meta(mut v, "meta_lights", th, "LIGHTS", "${state.desk.online_count}/${state.desk.light_count} online")
+        draw_meta(mut v, "meta_bright", th, "BRIGHT", "${g.state.brightness}%")
+        draw_meta(mut v, "meta_color", th, "COLOR", color_label(g.state))
+        draw_meta(mut v, "meta_gangs", th, "GANGS", "${state.desk.links.len()} active")
+        draw_meta(mut v, "meta_scenes", th, "SCENES", "${state.desk.scenes.len()} saved")
+        draw_meta(mut v, "meta_hand", th, "HAND", hand_summary(state.desk.options))
+    } else {
+        let index: u64 = match selected_light_index(state) {
+            .Some(i) => i,
+            .None => 0
+        }
+        let light: gaffer.ipc.LightView = state.desk.lights[index].clone()
+        let online: bool = light.online
+        let on: bool = online && light.state.on
+        let glyph: str = glyph_for(online, on)
+        let gcol: tui.Color = glyph_color(online, on, th)
+        let gang_mode_label: str = match selected_gang(state) {
+            .Some(gang) => "Gang ${gang_mode_tag(gang.mode)}",
+            .None => "Gang"
+        }
+        let studio_supported: bool = light.capabilities.supports_battery
+        v.row_keyed("sel_header", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text(glyph, width: .fixed(1), foreground: gcol, bold: true)
+            v.text_untrusted(
+                light.name,
+                width: .Fill,
+                foreground: th.title.foreground,
+                attributes: th.title.attributes,
+                bold: true,
+                cut: .Right,
+            )
+            v.text(state_word(online, on), foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
+        v.row_keyed("buttons_1", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            draw_btn(mut v, "btn_power", "Power", Msg.TogglePower, true, th)
+            draw_btn(mut v, "btn_identify", "Identify", Msg.Identify, false, th)
+        }
+        draw_quick_gels(mut v, th)
+        v.row_keyed("buttons_2", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            draw_btn(mut v, "btn_bright_down", "-10%", Msg.AdjustBrightness { delta: -10 }, false, th)
+            draw_btn(mut v, "btn_bright_up", "+10%", Msg.AdjustBrightness { delta: 10 }, false, th)
+            draw_btn(mut v, "btn_temp_down", "-200K", Msg.AdjustTemp { delta: -200 }, false, th)
+            draw_btn(mut v, "btn_temp_up", "+200K", Msg.AdjustTemp { delta: 200 }, false, th)
+        }
+        v.row_keyed("buttons_3", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            draw_btn(mut v, "btn_mode", mode_label, Msg.ToggleMode, false, th)
+            draw_btn(mut v, "btn_gang_mode", gang_mode_label, Msg.ToggleLinkMode, false, th)
+            draw_btn(mut v, "btn_unlink", "Unlink", Msg.Unlink, false, th)
+        }
+        if studio_supported {
+            let studio_label: str = if studio_detail(light) == "on" {
+                "Studio: ON"
+            } else {
+                "Studio: OFF"
+            }
+            v.row_keyed("buttons_4", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                draw_btn(mut v, "btn_studio", studio_label, Msg.ToggleStudio, false, th)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        draw_meta(mut v, "meta_bright", th, "BRIGHT", "${light.state.brightness}%")
+        draw_meta(mut v, "meta_color", th, "COLOR", color_label(light.state))
+        draw_meta(mut v, "meta_gang", th, "GANG", gang_detail(light))
+        draw_meta(mut v, "meta_model", th, "MODEL", light.model)
+        draw_meta(mut v, "meta_ip", th, "IP", light.address)
+        draw_meta(mut v, "meta_fw", th, "FIRMWARE", light.firmware)
+        draw_meta(mut v, "meta_wifi", th, "WI-FI", wifi_detail(light))
+        draw_meta(mut v, "meta_battery", th, "BATTERY", battery_detail(light))
+        draw_meta(mut v, "meta_serial", th, "SERIAL", light.serial_number)
+    }
+}
+
+priv fn draw_inspector(
+    mut v: tui.View<Msg>,
+    state: AppState,
+    th: tui.Theme,
+    weight: u8,
+) {
+    tui.kit.panel(
+        mut v,
+        "inspector_panel",
+        "INSPECTOR",
+        width: .FillWeight(weight),
+        height: .Fill,
+        border: .Rounded,
+        background: th.sunken,
+        padding: .x(1),
+    ) { v =>
+        v.scroll("inspector_scroll", width: .Fill, height: .Fill, scrollbar: false) { v =>
+            v.col_keyed("inspector_body", width: .Fill, height: .Hug, gap: 0) { v =>
+                draw_inspector_body(mut v, state, th)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modal overlays
+
+priv fn draw_scenes_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, vw: u16, vh: u16) {
+    let w: u16 = fit_w(vw, 60)
+    let h: u16 = fit_h(vh, 18)
+    tui.kit.modal(
+        mut v,
+        "modal_scenes",
+        "Scenes",
+        width: .fixed(w),
+        height: .fixed(h),
+        border: .Rounded,
+        padding: .xy(1, 1),
+        background: th.overlay,
+    ) { v =>
+        v.on_backdrop_click(Msg.CloseModal)
+        v.col_keyed("scenes_body", width: .Fill, height: .Fill, gap: 1) { v =>
+            let count: u64 = state.desk.scenes.len()
+            let first: u64 = if state.modal_cursor >= 5 { state.modal_cursor - 4 } else { 0 }
+            v.col_keyed("scene_list", width: .Fill, height: .fixed(5), gap: 0) { v =>
+                if count == 0 {
+                    v.text(
+                        "No scenes yet — name one below and press Save.",
+                        foreground: th.quiet.foreground,
+                        attributes: th.quiet.attributes,
+                        width: .Fill,
+                        cut: .Right,
+                    )
+                } else {
+                    let i: u64 = first
+                    while i < count && i < first + 5 {
+                        let selected: bool = i == state.modal_cursor
+                        let bg: tui.Color = if selected { th.selected } else { tui.Color {} }
+                        let hov: tui.Color = if selected { th.selected } else { th.raised }
+                        v.indexed(i) { v =>
+                            v.row_keyed(
+                                "scene_row",
+                                width: .Fill,
+                                height: .fixed(1),
+                                gap: 1,
+                                background: bg,
+                                hover_background: hov,
+                            ) { v =>
+                                v.text(
+                                    if selected { "▸" } else { " " },
+                                    width: .fixed(1),
+                                    foreground: th.accent.foreground,
+                                    bold: true,
+                                )
+                                v.text(
+                                    "[F${i + 1}]",
+                                    foreground: th.accent.foreground,
+                                    attributes: th.accent.attributes,
+                                )
+                                v.text_untrusted(
+                                    state.desk.scenes[i],
+                                    width: .Fill,
+                                    foreground: if selected { th.title.foreground } else { th.text.foreground },
+                                    attributes: th.text.attributes,
+                                    cut: .Right,
+                                )
+                            }
+                            v.on_click(Msg.SceneSelect { index: i })
+                        }
+                        i += 1
+                    }
+                }
+            }
+            v.text("SAVE AS", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            let si: tui.TextInputState = state.scene_input.clone()
+            tui.text_input_themed(
+                mut v,
+                "scene_input",
+                mut si,
+                "Scene name...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.base,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+            v.row_keyed("scene_buttons", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                draw_btn(mut v, "btn_scene_apply", "Apply", Msg.SceneApply, true, th)
+                draw_btn(mut v, "btn_scene_save", "Save", Msg.SceneSave, false, th)
+                draw_danger_btn(mut v, "btn_scene_delete", "Delete", Msg.SceneDelete, th)
+                draw_btn(mut v, "btn_scene_close", "Close", Msg.CloseModal, false, th)
+            }
+        }
+    }
+}
+
+priv fn sample_steps(
+    from_b: u8,
+    steps: Vec<gaffer.core.hand.Step>,
+    total_ms: u32,
+    cols: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in 0..cols {
+        let t: u32 = if cols <= 1 {
+            0
+        } else {
+            ((total_ms.to_u64() * c) / (cols - 1)).to_u32()
+        }
+        let val: u8 = from_b
+        for i in 0..steps.len() {
+            if steps[i].at_ms <= t {
+                val = if steps[i].state.on { steps[i].state.brightness } else { 0 }
+            }
+        }
+        out.push(val)
+    }
+    out
+}
+
+priv fn plot_curve(values: Vec<u8>) -> Vec<str> {
+    let rows: Vec<str> = []
+    for row in 0..3 {
+        let line: str = std.text.with_capacity(values.len() + 1)
+        for c in 0..values.len() {
+            let v: u8 = values[c]
+            let mark: bool = if row == 0 {
+                v >= 67
+            } else if row == 1 {
+                v >= 34
+            } else {
+                v > 0
+            }
+            if mark {
+                std.text.push_scalar(mut line, 0x28FFu32)
+            } else {
+                std.text.push(mut line, "·")
+            }
+        }
+        rows.push(line)
+    }
+    rows
+}
+
+priv fn hand_preview_rows(index: u64) -> Vec<str> {
+    let cols: u64 = 30
+    if index == 3 {
+        let moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState)] = [
+            (
+                gaffer.core.state.LightState.cct(false, 0, 2900),
+                gaffer.core.state.LightState.cct(true, 80, 5600)
+            ),
+            (
+                gaffer.core.state.LightState.cct(false, 0, 4300),
+                gaffer.core.state.LightState.cct(true, 60, 4300)
+            ),
+            (
+                gaffer.core.state.LightState.cct(false, 0, 2900),
+                gaffer.core.state.LightState.cct(true, 40, 2900)
+            )
+        ]
+        let waits: Vec<u32> = gaffer.core.hand.in_turn(moves)
+        let max_wait: u64 = if waits.len() > 0 { waits[waits.len() - 1].to_u64() } else { 0u64 }
+        let total: u64 = if max_wait > 0 { max_wait + 360u64 } else { 360u64 }
+        let rows: Vec<str> = []
+        for i in 0..waits.len() {
+            let start: u64 = (waits[i].to_u64() * (cols - 4)) / total
+            let line: str = "L${i + 1} "
+            let mark_at: u64 = std.num.min(start, cols - 4)
+            let k: u64 = 0
+            while k < cols - 4 {
+                if k == mark_at {
+                    std.text.push(mut line, "◆")
+                } else if k > mark_at && k < mark_at + 6 {
+                    std.text.push(mut line, "━")
+                } else {
+                    std.text.push(mut line, "─")
+                }
+                k += 1
+            }
+            rows.push(line)
+        }
+        return rows
+    }
+    let opts: gaffer.core.hand.Options = gaffer.core.hand.Options.default()
+    let mut_from_b: u8 = 80
+    let steps: Vec<gaffer.core.hand.Step> = []
+    if index == 0 {
+        opts.tungsten = true
+        let from_t = gaffer.core.state.LightState.cct(true, 90, 4300)
+        let to_t = gaffer.core.state.LightState.cct(true, 20, 4300)
+        let s = gaffer.core.hand.travel(from_t, to_t, opts, false)
+        let vals: Vec<u8> = []
+        for i in 0..s.len() {
+            let k: u64 = gaffer.core.color.clamp_kelvin(s[i].state.kelvin).to_u64()
+            vals.push(((k - 2900u64) * 100u64 / 4100u64).to_u8())
+        }
+        if vals.len() < 2 {
+            let fallback: Vec<str> = []
+            fallback.push("tungsten")
+            fallback.push("warming")
+            fallback.push("curve")
+            return fallback
+        }
+        return plot_curve(vals)
+    } else if index == 1 {
+        opts.fade = true
+        let from_f = gaffer.core.state.LightState.cct(true, 20, 4300)
+        let to_f = gaffer.core.state.LightState.cct(true, 85, 4300)
+        steps = gaffer.core.hand.travel(from_f, to_f, opts, false)
+        mut_from_b = 20
+    } else if index == 2 {
+        opts.soft_switch = true
+        let from_s = gaffer.core.state.LightState.cct(true, 80, 4300)
+        let to_s = gaffer.core.state.LightState.cct(false, 80, 4300)
+        steps = gaffer.core.hand.travel(from_s, to_s, opts, false)
+        mut_from_b = 80
+    } else {
+        let at = gaffer.core.state.LightState.cct(true, 80, 4300)
+        steps = gaffer.core.hand.nod(at)
+        mut_from_b = 80
+    }
+    let total_ms: u32 = if steps.len() > 0 {
+        let last: u32 = steps[steps.len() - 1].at_ms
+        if last > 0 { last } else { 400u32 }
+    } else {
+        400u32
+    }
+    let vals: Vec<u8> = sample_steps(mut_from_b, steps, total_ms, cols)
+    plot_curve(vals)
+}
+
+priv fn hand_preview_caption(index: u64) -> str {
+    if index == 0 {
+        "tungsten · travel() · warms as it dims"
+    } else if index == 1 {
+        "fade · travel() · settles slowly"
+    } else if index == 2 {
+        "soft-switch · travel() · ember 150ms → out 750ms"
+    } else if index == 3 {
+        "in-turn · in_turn() · 180ms stagger"
+    } else {
+        "nod · nod() · 400ms dip and return"
+    }
+}
+
+priv fn draw_hand_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, vw: u16, vh: u16) {
+    let w: u16 = fit_w(vw, 64)
+    let h: u16 = fit_h(vh, 22)
+    let names: Vec<str> = gaffer.core.hand.Options.names()
+    tui.kit.modal(
+        mut v,
+        "modal_hand",
+        "The Hand",
+        width: .fixed(w),
+        height: .fixed(h),
+        border: .Rounded,
+        padding: .xy(1, 1),
+        background: th.overlay,
+    ) { v =>
+        v.on_backdrop_click(Msg.CloseModal)
+        v.col_keyed("hand_body", width: .Fill, height: .Fill, gap: 0) { v =>
+            for i in 0..5 {
+                let selected: bool = i == state.modal_cursor
+                let on: bool = match state.desk.options.get(names[i]) {
+                    .Some(value) => value,
+                    .None => false
+                }
+                let bg: tui.Color = if selected { th.selected } else { tui.Color {} }
+                let hov: tui.Color = if selected { th.selected } else { th.raised }
+                v.indexed(i) { v =>
+                    v.col_keyed(
+                        "option",
+                        width: .Fill,
+                        height: .fixed(2),
+                        background: bg,
+                        hover_background: hov,
+                    ) { v =>
+                        v.row_keyed("opt_top", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                            v.text(
+                                if on { "[x]" } else { "[ ]" },
+                                width: .fixed(3),
+                                foreground: if on { col_brass() } else { th.faint.foreground },
+                                bold: true,
+                            )
+                            v.text(
+                                names[i],
+                                width: .Fill,
+                                foreground: if on { th.accent.foreground } else { th.text.foreground },
+                                attributes: th.text.attributes,
+                                bold: selected,
+                                cut: .Right,
+                            )
+                            if on {
+                                v.text("ON", foreground: col_ok(), bold: true)
+                            }
+                        }
+                        v.row_keyed("opt_desc", width: .Fill, height: .fixed(1), gap: 0) { v =>
+                            v.spacer(.fixed(4), .fixed(1))
+                            let desc: str = match gaffer.core.hand.Options.describe(names[i]) {
+                                .Some(text) => text.clone(),
+                                .None => ""
+                            }
+                            v.text_untrusted(
+                                desc,
+                                width: .Fill,
+                                foreground: th.quiet.foreground,
+                                attributes: th.quiet.attributes,
+                                cut: .Right,
+                            )
+                        }
+                    }
+                    v.on_click(Msg.OptionToggle { index: i })
+                }
+            }
+            let sel_idx: u64 = if state.modal_cursor >= 5 { 4 } else { state.modal_cursor }
+            v.row_keyed("hand_preview_head", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("PREVIEW", foreground: th.accent.foreground, bold: true)
+                v.text_untrusted(
+                    hand_preview_caption(sel_idx),
+                    width: .Fill,
+                    foreground: th.quiet.foreground,
+                    attributes: th.quiet.attributes,
+                    cut: .Right,
+                )
+            }
+            let rows: Vec<str> = hand_preview_rows(sel_idx)
+            for r in 0..rows.len() {
+                v.text(
+                    rows[r].clone(),
+                    width: .Fill,
+                    foreground: th.accent.foreground,
+                    cut: .Right,
+                )
+            }
+            v.text(
+                "j/k select · 1-5/Space toggle · Esc close",
+                width: .Fill,
+                foreground: th.faint.foreground,
+                cut: .Right,
+            )
+        }
+    }
+}
+
+priv fn gang_info_line(state: AppState) -> str {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let light: gaffer.ipc.LightView = state.desk.lights[index].clone()
+            let name: str = light.name.clone()
+            match light.gang {
+                .Some(gang) => {
+                    let m: str = gang_mode_name(gang.mode)
+                    "${name} · in gang (${m}, ${gang.members.len()} lamps)"
+                },
+                .None => "${name} · loose lamp"
+            }
+        },
+        .None => "Select a single lamp in the desk to manage gangs"
+    }
+}
+
+priv fn draw_gang_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, vw: u16, vh: u16) {
+    let w: u16 = fit_w(vw, 64)
+    let h: u16 = fit_h(vh, 20)
+    let selected_some: bool = selected_light_index(state) is .Some(_)
+    tui.kit.modal(
+        mut v,
+        "modal_gang",
+        "Gang Manager",
+        width: .fixed(w),
+        height: .fixed(h),
+        border: .Rounded,
+        padding: .xy(1, 1),
+        background: th.overlay,
+    ) { v =>
+        v.on_backdrop_click(Msg.CloseModal)
+        v.col_keyed("gang_body", width: .Fill, height: .Fill, gap: 1) { v =>
+            v.text_untrusted(
+                gang_info_line(state),
+                width: .Fill,
+                foreground: th.title.foreground,
+                attributes: th.title.attributes,
+                bold: true,
+                cut: .Right,
+            )
+            v.text("LINK PARTNER", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            let candidates: Vec<u64> = gang_candidates(state)
+            let first: u64 = if state.gang_partner >= 4 { state.gang_partner - 3 } else { 0 }
+            v.col_keyed("partner_list", width: .Fill, height: .fixed(4), gap: 0) { v =>
+                if !selected_some {
+                    v.text("—", foreground: th.faint.foreground)
+                } else if candidates.len() == 0 {
+                    v.text("No other lamps on the desk.", foreground: th.quiet.foreground)
+                } else {
+                    let ci: u64 = first
+                    while ci < candidates.len() && ci < first + 4 {
+                        let partner_index: u64 = candidates[ci]
+                        let partner: gaffer.ipc.LightView = state.desk.lights[partner_index].clone()
+                        let selected: bool = ci == state.gang_partner
+                        let bg: tui.Color = if selected { th.selected } else { tui.Color {} }
+                        let hov: tui.Color = if selected { th.selected } else { th.raised }
+                        let glyph: str = glyph_for(partner.online, partner.online && partner.state.on)
+                        let gcol: tui.Color = glyph_color(partner.online, partner.online && partner.state.on, th)
+                        v.indexed(ci) { v =>
+                            v.row_keyed(
+                                "partner_row",
+                                width: .Fill,
+                                height: .fixed(1),
+                                gap: 1,
+                                background: bg,
+                                hover_background: hov,
+                            ) { v =>
+                                v.text(
+                                    if selected { "▸" } else { " " },
+                                    width: .fixed(1),
+                                    foreground: th.accent.foreground,
+                                    bold: true,
+                                )
+                                v.text(glyph, width: .fixed(1), foreground: gcol)
+                                v.text(
+                                    kind_badge(partner.kind),
+                                    width: .fixed(5),
+                                    foreground: th.accent.foreground,
+                                    attributes: th.accent.attributes,
+                                    cut: .Right,
+                                )
+                                v.text_untrusted(
+                                    partner.name,
+                                    width: .Fill,
+                                    foreground: th.text.foreground,
+                                    attributes: th.text.attributes,
+                                    cut: .Right,
+                                )
+                                let gb: str = gang_badge(partner)
+                                if !gb.is_empty() {
+                                    v.text(gb, foreground: th.accent.foreground, attributes: th.accent.attributes)
+                                }
+                            }
+                            v.on_click(Msg.GangPartner { index: ci })
+                        }
+                        ci += 1
+                    }
+                }
+            }
+            let mode_label: str = match selected_gang(state) {
+                .Some(gang) => "Mode: ${gang_mode_name(gang.mode)}",
+                .None => "Mode"
+            }
+            v.row_keyed("gang_buttons_1", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                draw_btn(mut v, "btn_gang_link", "Link", Msg.GangLink { mirror: false }, true, th)
+                draw_btn(mut v, "btn_gang_mirror", "Mirror", Msg.GangLink { mirror: true }, false, th)
+                draw_btn(mut v, "btn_gang_mode", mode_label, Msg.GangModeToggle, false, th)
+                draw_btn(mut v, "btn_gang_unlink", "Unlink", Msg.GangUnlink, false, th)
+            }
+            v.row_keyed("gang_buttons_2", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                draw_btn(mut v, "btn_gang_lower", "Level -5", Msg.GangLevel { delta: -5 }, false, th)
+                draw_btn(mut v, "btn_gang_raise", "Level +5", Msg.GangLevel { delta: 5 }, false, th)
+                draw_btn(mut v, "btn_gang_close", "Close", Msg.CloseModal, false, th)
+            }
+            v.text(
+                "j/k partner · ←→ level · m mode · u unlink · Esc close",
+                width: .Fill,
+                foreground: th.faint.foreground,
+                cut: .Right,
+            )
+        }
+    }
+}
+
+priv fn draw_add_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, vw: u16, vh: u16) {
+    let w: u16 = fit_w(vw, 56)
+    let h: u16 = fit_h(vh, 14)
+    tui.kit.modal(
+        mut v,
+        "modal_add",
+        "Add Device",
+        width: .fixed(w),
+        height: .fixed(h),
+        border: .Rounded,
+        padding: .xy(1, 1),
+        background: th.overlay,
+    ) { v =>
+        v.on_backdrop_click(Msg.CloseModal)
+        v.col_keyed("add_body", width: .Fill, height: .Fill, gap: 0) { v =>
+            let addr_focused: bool = state.add_field == 0
+            v.row_keyed("add_label_0", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text(
+                    if addr_focused { "▸" } else { " " },
+                    width: .fixed(1),
+                    foreground: th.accent.foreground,
+                    bold: true,
+                )
+                v.text(
+                    "Address (host[:port])",
+                    foreground: if addr_focused { th.accent.foreground } else { th.quiet.foreground },
+                    attributes: th.text.attributes,
+                    bold: addr_focused,
+                )
+            }
+            if addr_focused {
+                let addr: tui.TextInputState = state.add_addr.clone()
+                tui.text_input_themed(
+                    mut v,
+                    "add_addr",
+                    mut addr,
+                    "192.168.1.42:9123",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: th.base,
+                    foreground: th.text.foreground,
+                    placeholder_color: th.faint.foreground,
+                )
+            } else {
+                let addr_text: str = state.add_addr.text()
+                v.row_keyed(
+                    "add_addr_static",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: th.sunken,
+                    padding: .x(1),
+                ) { v =>
+                    if addr_text.is_empty() {
+                        v.text("192.168.1.42:9123", foreground: th.faint.foreground)
+                    } else {
+                        v.text(addr_text, foreground: th.text.foreground)
+                    }
+                }
+            }
+            let name_focused: bool = state.add_field == 1
+            v.row_keyed("add_label_1", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text(
+                    if name_focused { "▸" } else { " " },
+                    width: .fixed(1),
+                    foreground: th.accent.foreground,
+                    bold: true,
+                )
+                v.text(
+                    "Name (optional)",
+                    foreground: if name_focused { th.accent.foreground } else { th.quiet.foreground },
+                    attributes: th.text.attributes,
+                    bold: name_focused,
+                )
+            }
+            if name_focused {
+                let name: tui.TextInputState = state.add_name.clone()
+                tui.text_input_themed(
+                    mut v,
+                    "add_name",
+                    mut name,
+                    "Optional name...",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: th.base,
+                    foreground: th.text.foreground,
+                    placeholder_color: th.faint.foreground,
+                )
+            } else {
+                let name_text: str = state.add_name.text()
+                v.row_keyed(
+                    "add_name_static",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: th.sunken,
+                    padding: .x(1),
+                ) { v =>
+                    if name_text.is_empty() {
+                        v.text("Optional name...", foreground: th.faint.foreground)
+                    } else {
+                        v.text(name_text, foreground: th.text.foreground)
+                    }
+                }
+            }
+            v.row_keyed("add_buttons", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                draw_btn(mut v, "btn_add_submit", "Add", Msg.AddSubmit, true, th)
+                draw_btn(mut v, "btn_add_cancel", "Cancel", Msg.CloseModal, false, th)
+            }
+            v.text(
+                "↑↓ field · Enter add · Esc close",
+                width: .Fill,
+                foreground: th.faint.foreground,
+                cut: .Right,
+            )
+        }
+    }
+}
+
+priv fn draw_help_modal(mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let w: u16 = fit_w(vw, 74)
+    let h: u16 = fit_h(vh, 20)
+    tui.kit.modal(
+        mut v,
+        "modal_help",
+        "Help — Keys & Mouse",
+        width: .fixed(w),
+        height: .fixed(h),
+        border: .Rounded,
+        padding: .xy(1, 1),
+        background: th.overlay,
+    ) { v =>
+        v.on_backdrop_click(Msg.CloseModal)
+        v.col_keyed("help_body", width: .Fill, height: .Fill, gap: 0) { v =>
+            v.text("NAVIGATION", foreground: th.accent.foreground, bold: true)
+            v.text("  ↑/↓, j/k select · 0 master · 1-9 rows · Space/Enter power", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("BRIGHTNESS & COLOR", foreground: th.accent.foreground, bold: true)
+            v.text("  ←/→, h/l ±5% · H/L or Shift+←/→ ±1% · Alt+←/→ solo trim", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  a solo-trim mode · [ ] kelvin ±100K (HSV hue ±15°) · { } sat ±10%", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  c CCT/HSV · i identify · B blackout · u undo · r rescan", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("CUES & PANELS", foreground: th.accent.foreground, bold: true)
+            v.text("  F1–F9 instant cue recall · s scenes · o Hand · g gangs", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  Tab inspector · A add device · / filter · ? help", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  Esc closes a modal or clears the filter · q / Ctrl-C quits", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("MOUSE", foreground: th.accent.foreground, bold: true)
+            v.text("  Click any light row to select it; click on-screen buttons to act.", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("GAFFER studio lighting desk — gaffer-tui ${gaffer.core.VERSION}", foreground: th.quiet.foreground, attributes: th.quiet.attributes, width: .Fill, cut: .Right)
+        }
+    }
+}
+
+priv fn draw_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme) {
+    let vw: u16 = v.width()
+    let vh: u16 = v.height()
+    match state.modal {
+        .Scenes => draw_scenes_modal(mut v, state, th, vw, vh),
+        .Hand => draw_hand_modal(mut v, state, th, vw, vh),
+        .Gang => draw_gang_modal(mut v, state, th, vw, vh),
+        .AddDevice => draw_add_modal(mut v, state, th, vw, vh),
+        .Help => draw_help_modal(mut v, th, vw, vh),
+        .None => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root
+
+/// Render the whole console for one frame.
+pub fn draw(state: AppState, mut v: tui.View<Msg>) {
+    v.theme = studio_theme(v.theme.clone())
+    let th: tui.Theme = v.theme()
+    let vw: u16 = v.width()
+    let vh: u16 = v.height()
+    let plan: Plan = Plan.of(vw, vh)
+    if plan.too_small {
+        v.col_keyed(
+            "too_small",
+            width: .Fill,
+            height: .Fill,
+            background: th.base,
+            align: .Center,
+            justify: .Center,
+        ) { v =>
+            v.text(
+                "Terminal too small (need 72×20) — resize or press q",
+                width: .Fill,
+                foreground: th.text.foreground,
+                attributes: th.text.attributes,
+                bold: true,
+                align: .Center,
+                cut: .Right,
+            )
+        }
+        return
+    }
+    let wide: bool = plan.wide
+    let left_weight: u8 = if wide { 15 } else { 12 }
+    let right_weight: u8 = if wide { 10 } else { 9 }
+    let show_filter: bool = state.filter_editing || !state.filter.is_empty()
+    let reserve: u64 = 7 + (if show_filter { 1 } else { 0 })
+    let avail_h: u64 = if vh.to_u64() > reserve { vh.to_u64() - reserve } else { 2 }
+    let view_rows: u64 = std.num.max(1u64, avail_h / 2)
+
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+        draw_header(mut v, state, th)
+        draw_cue_strip(mut v, state, th, plan)
+        v.row_keyed("workspace", width: .Fill, height: .Fill, gap: 1) { v =>
+            if state.show_inspector {
+                draw_desk_pane(mut v, state, th, left_weight, plan, view_rows)
+                draw_inspector(mut v, state, th, right_weight)
+            } else {
+                draw_desk_pane(mut v, state, th, 0, plan, view_rows)
+            }
+        }
+        draw_footer(mut v, state, th, plan)
+        draw_modal(mut v, state, th)
+    }
+}

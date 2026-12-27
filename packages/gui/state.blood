@@ -1,0 +1,2959 @@
+namespace gaffer.gui
+
+// Application state, commands and the pure message reducer for gaffer-gui v2.
+
+/// Where the desk snapshot in `AppState` comes from.
+@derive(Copy, Eq, Show)
+pub enum DeskMode {
+    Live
+    Demo
+    Offline
+}
+
+/// Appearance preference: follow macOS, or explicitly force dark/light studio.
+@derive(Copy, Eq, Show)
+pub enum ThemePref {
+    Auto
+    Dark
+    Light
+}
+
+/// Severity passed to the toast banner.
+@derive(Copy, Eq, Show)
+pub enum ToastTone {
+    Info
+    Ok
+    Warn
+    Danger
+}
+
+/// A request the UI wants the outer loop to deliver to gafferd.
+@derive(Eq)
+pub enum UiCommand {
+    Patch { selector: str, patch: gaffer.core.state.StatePatch }
+    BrightnessAlone { id: str, brightness: u8 }
+    Identify { selector: str }
+    Rescan
+    Back
+    Link { selectors: Vec<str>, mirror: bool }
+    Unlink { selector: str }
+    SetLinkMode { selector: str, mode: str }
+    SetLinkLevel { selector: str, level: i32 }
+    SaveScene { name: str }
+    ApplyScene { name: str }
+    DeleteScene { name: str }
+    SetOption { name: str, on: bool }
+    UpdateSettings { selector: str, patch: gaffer.core.settings.SettingsPatch }
+    AddDevice { address: str, port: u16, name: Option<str> }
+    RenameDevice { selector: str, name: str }
+    SetHidden { selector: str, hidden: bool }
+}
+
+/// A saved scene's demo snapshot, used to make Apply work without a daemon.
+pub struct SceneSnap {
+    pub name: str
+    pub desk: gaffer.ipc.DeskSnapshot
+}
+
+/// One editable rename field per accessory.
+pub struct RenameSlot {
+    pub id: str
+    pub field: ui.TextField
+}
+
+/// One focusable row of the single-canvas desk.
+@derive(Copy, Eq, Show)
+pub enum RowTarget {
+    Master
+    Gang { ix: u64 }
+    Light { ix: u64 }
+}
+
+/// Desktop windows managed by `ui.app.Runner`.
+@derive(Copy, Eq, Show)
+pub enum DeskWin {
+    Main
+    Mini
+}
+
+/// Which transient anchored panel (popover or sheet) is open; at most one at a time.
+@derive(Copy, Eq, Show)
+pub enum OpenPanel {
+    None
+    AddMenu
+    AddDevice
+    CreateGang
+    SaveCue
+    MoreCues
+    Prefs
+    HandCurves
+}
+
+/// Which slider a continuous drag or scroll-wheel gesture targets.
+@derive(Eq)
+pub enum SliderTarget {
+    MasterBrightness
+    MasterKelvin
+    GangLevel { selector: str }
+    GangKelvin { id: str }
+    GangFlag { id: str }
+    LightBrightness { id: str }
+    LightKelvin { id: str }
+    LightHue { id: str }
+    LightSat { id: str }
+    WifiLed { id: str }
+}
+
+/// Tracks an active slider pointer drag for grab-offset preservation, Shift fine mode,
+/// single-undo-per-drag grouping, and Kelvin detent haptic ticks.
+@derive(Copy)
+pub struct DragSession {
+    pub active: bool = false
+    pub grab_offset_x: f32 = 0.0
+    pub anchor_x: f32 = 0.0
+    pub anchor_ratio: f32 = 0.0
+    pub last_detent: u16 = 0u16
+}
+
+/// Everything the window draws and the reducer mutates.
+pub struct AppState {
+    pub mode: DeskMode = .Offline
+    pub desk: gaffer.ipc.DeskSnapshot = gaffer.ipc.DeskSnapshot.empty()
+    pub theme_pref: ThemePref = .Auto
+    pub theme_dark: bool = true
+    pub system_dark: bool = true
+    pub reduce_motion: bool = false
+    pub accent_rgb: Option<u32> = .None
+    pub pro_mode: bool = false
+    pub selected_row: u64 = 0
+    pub open_panel: OpenPanel = .None
+    pub show_main: bool = true
+    pub show_mini: bool = false
+    pub show_menubar_extra: bool = true
+    pub want_quit: bool = false
+    pub mini_drag_active: bool = false
+    pub mini_drag_grab_x: f32 = 0.0
+    pub mini_drag_grab_y: f32 = 0.0
+    pub pending_mini_delta: Option<(f32, f32)> = .None
+    pub inspector_open: bool = false
+    pub inspector_pinned: bool = false
+    pub inspector_pinned_row: u64 = 0
+    pub inspector_id: str = ""
+    pub renaming_id: str = ""
+    pub insp_show_options: bool = false
+    pub insp_show_details: bool = false
+    pub drag: DragSession = DragSession {}
+    pub pending_haptic: bool = false
+    pub edit_readout_key: str = ""
+    pub edit_readout_field: ui.TextField = ui.TextField {}
+    pub blackout_active: bool = false
+    pub blackout_ids: Vec<str> = []
+    pub active_scene: str = ""
+    pub scene_drifted: bool = false
+    pub gang_pick: Vec<str> = []
+    pub gang_mirror: bool = false
+    pub toast: str = ""
+    pub toast_tone: ToastTone = .Info
+    pub toast_ttl: u64 = 0
+    pub pending_cmds: Vec<UiCommand> = []
+    pub sub_fd: Option<i32> = .None
+    pub want_connect: bool = false
+    pub auto_reconnect: bool = true
+    pub offline_ticks: u64 = 0
+    pub last_desk: Option<gaffer.ipc.DeskSnapshot> = .None
+    pub scene_name: ui.TextField = ui.TextField {}
+    pub add_ip: ui.TextField = ui.TextField {}
+    pub add_port: ui.TextField = ui.TextField {}
+    pub add_name: ui.TextField = ui.TextField {}
+    pub rename_slots: Vec<RenameSlot> = []
+    pub scene_snaps: Vec<SceneSnap> = []
+}
+
+/// Messages produced by the view and delivered to `reduce`.
+pub enum Msg {
+    ToggleTheme
+    SetTheme { dark: bool }
+    SetThemePref { pref: ThemePref }
+    ToggleProMode
+    EnterDemo
+    ExitDemo
+    SelectRow { row: u64 }
+    MoveSelection { delta: i32 }
+    NudgeSelected { delta: i32 }
+    NudgeKelvinSelected { delta: i32 }
+    ToggleSelectedPower
+    ToggleMasterPower
+    ToggleBlackout
+    SetMasterBrightness { value: f32 }
+    SetMasterKelvin { value: f32 }
+    MasterTemp { kelvin: u16 }
+    ToggleLightPower { id: str }
+    SetBrightness { id: str, value: f32 }
+    SetKelvin { id: str, value: f32 }
+    SetColorMode { id: str, hsv: bool }
+    SetHue { id: str, value: f32 }
+    SetSaturation { id: str, value: f32 }
+    Swatch { id: str, index: u64 }
+    Identify { id: str }
+    SliderDown { target: SliderTarget, x: f32, width: f32, current_ratio: f32, shift: bool, row: Option<u64> }
+    SliderMove { target: SliderTarget, x: f32, width: f32, shift: bool }
+    SliderUp
+    SliderCancel
+    SliderWheel { target: SliderTarget, delta_steps: i32 }
+    StartEditReadout { key: str, initial: str }
+    EditReadoutChange { change: ui.FieldChange }
+    CommitEditReadout
+    CancelEditReadout
+    ToggleInspector
+    CloseInspector
+    ToggleInspectorPin
+    ToggleInspectorFor { id: str }
+    ToggleInspOptions
+    ToggleInspDetails
+    StartRename { id: str }
+    CancelRename
+    RenameChange { id: str, change: ui.FieldChange }
+    RenameSave { id: str }
+    SetPowerOnBehavior { id: str, last_used: bool }
+    ToggleBypassBattery { id: str }
+    ToggleEnergySaving { id: str }
+    AdjustMinBattery { id: str, delta: i32 }
+    SetWifiLed { id: str, value: f32 }
+    ToggleHidden { id: str }
+    ClosePanel
+    ToggleAddMenu
+    OpenAddDevice
+    OpenCreateGang
+    ToggleAddDevice
+    AddIpChange { change: ui.FieldChange }
+    AddPortChange { change: ui.FieldChange }
+    AddNameChange { change: ui.FieldChange }
+    AddDeviceSubmit
+    AddDeviceCancel
+    TogglePrefs
+    ToggleSaveScene
+    ToggleMoreCues
+    ToggleHandCurves
+    CloseMain
+    ShowMainDesk
+    ToggleMiniDesk
+    CloseMiniDesk
+    ToggleMenuBarExtra
+    MasterPreset { pct: u8 }
+    MiniDragDown { x: f32, y: f32 }
+    MiniDragMove { x: f32, y: f32 }
+    MiniDragUp
+    QuitApp
+    ToggleGangPick { id: str }
+    SetGangMode { mirror: bool }
+    ClearGangPick
+    CreateGang
+    SetGangModeOf { selector: str, mirror: bool }
+    SetGangLevel { selector: str, value: f32 }
+    TrimMember { id: str, delta: i32 }
+    UnlinkGang { selector: str }
+    SceneNameChange { change: ui.FieldChange }
+    SaveScene
+    UpdateActiveCue
+    ApplyScene { name: str }
+    DeleteScene { name: str }
+    SetHandOption { name: str, on: bool }
+    Back
+    Rescan
+    Escape
+    Tick
+    DaemonReadable
+    DismissToast
+}
+
+/// Quick studio temperature presets offered in the Master row and Inspector.
+pub const QUICK_KELVINS: [u16; 5] = [2900u16, 3200u16, 4200u16, 5600u16, 6500u16]
+
+/// Master-row Kelvin detents.
+pub const DETENT_KELVINS: [u16; 3] = [2900u16, 4200u16, 5600u16]
+
+/// Six studio gel swatches.
+pub const SWATCH_NAMES: [str; 6] = ["Warm", "Daylight", "Rose", "Cyan", "Violet", "Lime"]
+pub const SWATCH_RGB: [u32; 6] = [
+    0xffb36bu32,
+    0xfff4e0u32,
+    0xff6b8bu32,
+    0x5be7ffu32,
+    0xb388ffu32,
+    0xb6ff6bu32,
+]
+
+/// Message names in canonical order for The Hand.
+pub const HAND_TITLES: [str; 5] = ["Tungsten", "Fade", "Soft Switch", "In Turn", "Nod"]
+
+pub fn new_field(initial: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(initial)
+    f
+}
+
+pub fn vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn vec_remove_str(mut xs: Vec<str>, needle: str) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            let _ = xs.try_remove(i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn vec_toggle_str(mut xs: Vec<str>, needle: str) {
+    if vec_contains(xs, needle) {
+        vec_remove_str(mut xs, needle)
+    } else {
+        xs.push(needle.clone())
+    }
+}
+
+pub fn clamp_brightness(value: f32) -> u8 {
+    let v: f32 = std.num.clamp(std.f32.round(value), 0.0, 100.0)
+    v.to_u8()
+}
+
+pub fn clamp_kelvin(value: f32) -> u16 {
+    let v: f32 = std.num.clamp(std.f32.round(value), 2900.0, 7000.0)
+    gaffer.core.color.clamp_kelvin(v.to_u16())
+}
+
+pub fn clamp_hue(value: f32) -> u16 {
+    let v: f32 = std.num.clamp(std.f32.round(value), 0.0, 360.0)
+    v.to_u16()
+}
+
+pub fn clamp_saturation(value: f32) -> u8 {
+    let v: f32 = std.num.clamp(std.f32.round(value), 0.0, 100.0)
+    v.to_u8()
+}
+
+pub fn rgb_from_u32(packed: u32) -> gaffer.core.color.Rgb {
+    gaffer.core.color.Rgb {
+        r: ((packed >> 16) & 255u32).to_u8(),
+        g: ((packed >> 8) & 255u32).to_u8(),
+        b: (packed & 255u32).to_u8(),
+    }
+}
+
+pub fn swatch_rgb(index: u64) -> gaffer.core.color.Rgb {
+    let i: u64 = if index < 6u64 { index } else { 0u64 }
+    rgb_from_u32(SWATCH_RGB[i])
+}
+
+pub fn swatch_hsv(index: u64) -> (u16, u8) {
+    let h = gaffer.core.color.rgb_to_hsv(swatch_rgb(index))
+    (h.hue, h.saturation)
+}
+
+pub fn swatch_color(index: u64) -> ui.Color {
+    let c = swatch_rgb(index)
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+pub fn swatch_active(hue: u16, saturation: u8, index: u64) -> bool {
+    let (h, s) = swatch_hsv(index)
+    h == hue && s == saturation
+}
+
+pub fn state_emitted_rgb(st: gaffer.core.state.LightState) -> gaffer.core.color.Rgb {
+    if st.color_mode is .Hsv {
+        gaffer.core.color.hsv_to_rgb(st.hue, st.saturation, 100)
+    } else {
+        gaffer.core.color.kelvin_to_rgb(st.kelvin)
+    }
+}
+
+pub fn light_emitted_rgb(l: gaffer.ipc.LightView) -> gaffer.core.color.Rgb {
+    state_emitted_rgb(l.state)
+}
+
+pub fn light_emitted_color(l: gaffer.ipc.LightView) -> ui.Color {
+    let c = light_emitted_rgb(l)
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+pub fn emitted_color_of_state(st: gaffer.core.state.LightState) -> ui.Color {
+    let c = state_emitted_rgb(st)
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+pub fn light_hex(l: gaffer.ipc.LightView) -> str {
+    gaffer.core.color.format_hex_rgb(light_emitted_rgb(l))
+}
+
+pub fn settings_of(l: gaffer.ipc.LightView) -> gaffer.core.settings.LightSettings {
+    match l.settings.clone() {
+        .Some(s) => s,
+        .None => gaffer.core.settings.LightSettings.default(),
+    }
+}
+
+/// Online lamps currently emitting.
+pub fn lit_count(desk: gaffer.ipc.DeskSnapshot) -> u32 {
+    let n: u32 = 0u32
+    for l in desk.lights {
+        if l.online && l.state.on {
+            n += 1u32
+        }
+    }
+    n
+}
+
+/// Master/live rig lit summary: never says OFF while lamps are burning.
+pub fn rig_lit_text(desk: gaffer.ipc.DeskSnapshot) -> str {
+    let total: u32 = desk.online_count
+    let lit: u32 = lit_count(desk)
+    if total == 0u32 {
+        "No lights"
+    } else if lit == 0u32 {
+        "All off"
+    } else if lit == total {
+        "All lit"
+    } else {
+        "${lit} of ${total} lit"
+    }
+}
+
+pub fn plural_count(n: u64, singular: str, plural: str) -> str {
+    if n == 1u64 {
+        "${n} ${singular}"
+    } else {
+        "${n} ${plural}"
+    }
+}
+
+pub fn battery_mode_text(l: gaffer.ipc.LightView) -> str {
+    match l.battery {
+        .Some(b) => {
+            // Elgato power_source == 2 means on battery; anything else is AC/Studio power.
+            if b.power_source == 2u8 {
+                "${b.level_percent()}% BAT"
+            } else {
+                "Studio"
+            }
+        }
+        .None => "",
+    }
+}
+
+/// Accurate SF Symbol for the lamp's actual battery charge level (or AC bolt in Studio Mode).
+pub fn battery_symbol_name(b: gaffer.core.settings.BatteryInfo) -> str {
+    if b.power_source != 2u8 {
+        return "bolt.fill"
+    }
+    let pct: u8 = b.level_percent()
+    if pct >= 88u8 {
+        "battery.100percent"
+    } else if pct >= 63u8 {
+        "battery.75percent"
+    } else if pct >= 38u8 {
+        "battery.50percent"
+    } else if pct >= 13u8 {
+        "battery.25percent"
+    } else {
+        "battery.0percent"
+    }
+}
+
+pub fn master_brightness_mixed(desk: gaffer.ipc.DeskSnapshot) -> bool {
+    let first: Option<u8> = .None
+    for l in desk.lights {
+        if !l.online { continue }
+        match first {
+            .None => first = .Some(l.state.brightness),
+            .Some(v) => if l.state.brightness != v { return true },
+        }
+    }
+    false
+}
+
+pub fn master_color_mixed(desk: gaffer.ipc.DeskSnapshot) -> bool {
+    let first_k: Option<u16> = .None
+    for l in desk.lights {
+        if !l.online { continue }
+        if l.state.color_mode is .Hsv {
+            return true
+        }
+        match first_k {
+            .None => first_k = .Some(l.state.kelvin),
+            .Some(v) => if l.state.kelvin != v { return true },
+        }
+    }
+    false
+}
+
+/// Single-letter flag labels for gang members (e.g. `L`, `R`); falls back to `1`, `2`, ... if initials collide.
+pub fn gang_flag_labels(desk: gaffer.ipc.DeskSnapshot, g: gaffer.ipc.GangView) -> Vec<str> {
+    let raw: Vec<str> = []
+    for i in 0..g.members.len() {
+        let word: str = short_word(light_name(desk, g.members[i].id.clone()))
+        let ch: str = if word.len() > 0u64 {
+            let b: u8 = word.byte(0u64)
+            let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+            if (up >= 'A' && up <= 'Z') || (up >= '0' && up <= '9') {
+                std.text.from_scalar(up.to_u32())
+            } else {
+                "${i + 1u64}"
+            }
+        } else {
+            "${i + 1u64}"
+        }
+        raw.push(ch)
+    }
+    let collision = false
+    for i in 0..raw.len() {
+        for j in (i + 1u64)..raw.len() {
+            if raw[i] == raw[j] {
+                collision = true
+            }
+        }
+    }
+    if !collision {
+        return raw
+    }
+    let nums: Vec<str> = []
+    for i in 0..g.members.len() {
+        nums.push("${i + 1u64}")
+    }
+    nums
+}
+
+pub fn AppState.is_inspector_open(s: AppState) -> bool {
+    s.inspector_open || !s.inspector_id.is_empty()
+}
+
+pub fn AppState.inspected_row(s: AppState) -> u64 {
+    let max: u64 = instrument_row_count(s.desk)
+    if s.inspector_pinned {
+        std.num.min(s.inspector_pinned_row, max)
+    } else {
+        std.num.min(s.selected_row, max)
+    }
+}
+
+pub fn status_text(s: AppState) -> str {
+    match s.mode {
+        .Demo => "Demo · Connect…"
+        .Offline => "Offline · Retry"
+        .Live => {
+            if s.desk.light_count == 0u32 {
+                "No lights"
+            } else if s.desk.online_count == 0u32 {
+                "All offline"
+            } else {
+                "Connected"
+            }
+        }
+    }
+}
+
+pub fn status_tone(s: AppState) -> ui.kit.BadgeTone {
+    match s.mode {
+        .Demo => .Link
+        .Offline => .Danger
+        .Live => {
+            if s.desk.light_count == 0u32 || s.desk.online_count == 0u32 {
+                .Danger
+            } else if lit_count(s.desk) == s.desk.online_count {
+                .Ok
+            } else {
+                .Neutral
+            }
+        }
+    }
+}
+
+pub fn toast_tone(t: ToastTone) -> ui.kit.FeedbackTone {
+    match t {
+        .Info => .Info
+        .Ok => .Ok
+        .Warn => .Warn
+        .Danger => .Danger,
+    }
+}
+
+pub fn offset_text(o: i32) -> str {
+    if o > 0 {
+        "+${o}"
+    } else {
+        "${o}"
+    }
+}
+
+pub fn offset_delta_text(o: i32) -> str {
+    if o > 0 {
+        "Δ+${o}"
+    } else if o < 0 {
+        "Δ-${-o}"
+    } else {
+        "Δ0"
+    }
+}
+
+pub fn find_light_index(desk: gaffer.ipc.DeskSnapshot, selector: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < desk.lights.len() {
+        if desk.lights[i].id == selector {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < desk.lights.len() {
+        if std.text.eq_ignore_ascii_case(desk.lights[i].name, selector) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn light_name(desk: gaffer.ipc.DeskSnapshot, id: str) -> str {
+    match find_light_index(desk, id) {
+        .Some(ix) => desk.lights[ix].name.clone(),
+        .None => id.clone(),
+    }
+}
+
+pub fn gang_reference_id(g: gaffer.ipc.GangView) -> str {
+    if !g.reference.is_empty() {
+        return g.reference.clone()
+    }
+    if g.members.len() > 0u64 {
+        return g.members[0u64].id.clone()
+    }
+    "all"
+}
+
+pub fn gang_level_at(desk: gaffer.ipc.DeskSnapshot, gi: u64) -> i32 {
+    if gi >= desk.links.len() {
+        return 0
+    }
+    let g = desk.links[gi].clone()
+    let ref_id = gang_reference_id(g)
+    match find_light_index(desk, ref_id) {
+        .Some(ix) => {
+            let off = gaffer.ipc.GangView.offset_of(g, desk.lights[ix].id)
+            desk.lights[ix].state.brightness.to_i32() - off
+        }
+        .None => 0,
+    }
+}
+
+pub fn gang_display_name(desk: gaffer.ipc.DeskSnapshot, g: gaffer.ipc.GangView) -> str {
+    let out: str = ""
+    for i in 0..g.members.len() {
+        if i > 0u64 {
+            out.push(" + ")
+        }
+        out.push(light_name(desk, g.members[i].id))
+    }
+    if out.is_empty() {
+        "Gang"
+    } else {
+        out
+    }
+}
+
+/// Last whitespace-delimited word of a lamp name (`Key Light Left` -> `Left`).
+pub fn short_word(name: str) -> str {
+    let i: u64 = name.len()
+    while i > 0u64 {
+        let ch: str = name[i - 1u64..i].clone()
+        if ch == " " {
+            if i < name.len() {
+                return name[i..].clone()
+            }
+            return name.clone()
+        }
+        i -= 1u64
+    }
+    name.clone()
+}
+
+/// Compact gang heading: `Key Light Left + Right` instead of repeating the shared prefix.
+pub fn gang_compact_name(desk: gaffer.ipc.DeskSnapshot, g: gaffer.ipc.GangView) -> str {
+    if g.members.len() == 0u64 {
+        return "Gang"
+    }
+    let out: str = light_name(desk, g.members[0u64].id.clone())
+    for i in 1..g.members.len() {
+        out.push(" + ")
+        out.push(short_word(light_name(desk, g.members[i].id.clone())))
+    }
+    out
+}
+
+pub fn member_of_any_gang(desk: gaffer.ipc.DeskSnapshot, id: str) -> bool {
+    for gi in 0..desk.links.len() {
+        if vec_contains_member(desk.links[gi], id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn instrument_row_count(desk: gaffer.ipc.DeskSnapshot) -> u64 {
+    let n: u64 = desk.links.len()
+    for i in 0..desk.lights.len() {
+        if !member_of_any_gang(desk, desk.lights[i].id.clone()) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Row 0 is Master; then one row per gang; then loose lamps.
+pub fn row_target(desk: gaffer.ipc.DeskSnapshot, row: u64) -> Option<RowTarget> {
+    if row == 0u64 {
+        return .Some(.Master)
+    }
+    // Gang rows start at 1.
+    if row <= desk.links.len() {
+        return .Some(.Gang { ix: row - 1u64 })
+    }
+    let put: u64 = desk.links.len()
+    for i in 0..desk.lights.len() {
+        if !member_of_any_gang(desk, desk.lights[i].id.clone()) {
+            put += 1u64
+            if put == row {
+                return .Some(.Light { ix: i })
+            }
+        }
+    }
+    .None
+}
+
+pub fn row_light_id(desk: gaffer.ipc.DeskSnapshot, row: u64) -> Option<str> {
+    match row_target(desk, row) {
+        .Some(.Light { ix }) => {
+            if ix < desk.lights.len() {
+                .Some(desk.lights[ix].id.clone())
+            } else {
+                .None
+            }
+        }
+        .Some(.Gang { ix }) => {
+            if ix < desk.links.len() {
+                .Some(gang_reference_id(desk.links[ix].clone()))
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn wifi_text(l: gaffer.ipc.LightView) -> str {
+    match l.wifi.clone() {
+        .Some(w) => "${w.ssid} · ${w.frequency_mhz} MHz · ${w.rssi} dBm",
+        .None => "Not reported",
+    }
+}
+
+pub fn remote_text(l: gaffer.ipc.LightView) -> str {
+    match l.remote_info {
+        .Some(r) => if r.paired { "Remote paired" } else { "Remote not paired" }.clone(),
+        .None => "No remote",
+    }
+}
+
+pub fn battery_text(l: gaffer.ipc.LightView) -> str {
+    match l.battery {
+        .Some(b) => "${b.level_percent()}% · ${b.current_battery_voltage_mv} mV",
+        .None => "Not reported",
+    }
+}
+
+pub fn battery_charge_text(l: gaffer.ipc.LightView) -> str {
+    match l.battery {
+        .Some(b) => "${b.current_battery_voltage_mv} mV · ${b.input_charge_current_ma} mA",
+        .None => "No battery telemetry",
+    }
+}
+
+pub fn power_text(l: gaffer.ipc.LightView) -> str {
+    match l.power_info {
+        .Some(p) => "${p.maximum_lumen} lm peak · mode ${p.operation_mode}",
+        .None => "Not reported",
+    }
+}
+
+pub fn refresh_desk(mut desk: gaffer.ipc.DeskSnapshot) {
+    let states: Vec<gaffer.core.state.LightState> = []
+    let online: u32 = 0u32
+    for i in 0..desk.lights.len() {
+        if desk.lights[i].online {
+            states.push(desk.lights[i].state)
+            online += 1u32
+        }
+    }
+    match gaffer.core.group.aggregate(states.view_of()) {
+        .Some(st) => desk.group.state = st,
+        .None => desk.group.state = gaffer.core.state.LightState.default(),
+    }
+    desk.light_count = desk.lights.len().to_u32()
+    desk.online_count = online
+    desk.group.online = online > 0u32
+    desk.group.online_count = online
+}
+
+/// Replace one light's state, carrying a gang along according to its mode.
+fn apply_to_light_index(mut desk: gaffer.ipc.DeskSnapshot, idx: u64, patch: gaffer.core.state.StatePatch) {
+    let next: gaffer.core.state.LightState = patch.apply(desk.lights[idx].state)
+    let gang_opt: Option<gaffer.ipc.GangView> = desk.lights[idx].gang.clone()
+    match gang_opt {
+        .None => desk.lights[idx].state = next,
+        .Some(g) => {
+            let mover_id: str = desk.lights[idx].id.clone()
+            let mover_off: i32 = gaffer.ipc.GangView.offset_of(g, mover_id)
+            let mirror: bool = g.mode == "mirror"
+            let level: i32 = next.brightness.to_i32() - mover_off
+            for j in 0..desk.lights.len() {
+                let id: str = desk.lights[j].id.clone()
+                if id == mover_id {
+                    desk.lights[j].state = next
+                    continue
+                }
+                let off: i32 = gaffer.ipc.GangView.offset_of(g, id)
+                if vec_contains_member(g, id) {
+                    if mirror {
+                        desk.lights[j].state = next
+                    } else {
+                        let raw: i64 = level.to_i64() + off.to_i64()
+                        let clamped: i64 = std.num.clamp(raw, 0, 100)
+                        desk.lights[j].state = gaffer.core.state.LightState {
+                            brightness: clamped.to_u8(),
+                            ..next
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn vec_contains_member(g: gaffer.ipc.GangView, id: str) -> bool {
+    for m in g.members {
+        if m.id == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn local_apply_patch(mut desk: gaffer.ipc.DeskSnapshot, selector: str, patch: gaffer.core.state.StatePatch) {
+    if selector == "all" || selector == "*" {
+        desk.group.state = patch.apply(desk.group.state)
+        for i in 0..desk.lights.len() {
+            desk.lights[i].state = patch.apply(desk.lights[i].state)
+        }
+    } else {
+        match find_light_index(desk, selector) {
+            .Some(ix) => apply_to_light_index(mut desk, ix, patch),
+            .None => {}
+        }
+    }
+    refresh_desk(mut desk)
+}
+
+fn brightness_patch(value: u8) -> gaffer.core.state.StatePatch {
+    let p = gaffer.core.state.StatePatch.empty()
+    p.brightness = .Some(gaffer.core.state.Adjust.Set { value: value.to_i32() })
+    p
+}
+
+fn kelvin_patch(kelvin: u16) -> gaffer.core.state.StatePatch {
+    let p = gaffer.core.state.StatePatch.empty()
+    p.kelvin = .Some(gaffer.core.state.Adjust.Set { value: gaffer.core.color.clamp_kelvin(kelvin).to_i32() })
+    p.color_mode = .Some(gaffer.core.state.ColorMode.Cct)
+    p
+}
+
+fn power_patch(on: bool) -> gaffer.core.state.StatePatch {
+    let p = gaffer.core.state.StatePatch.empty()
+    p.power = .Some(if on { gaffer.core.state.Power.On } else { gaffer.core.state.Power.Off })
+    p
+}
+
+fn color_mode_patch(hsv: bool) -> gaffer.core.state.StatePatch {
+    let p = gaffer.core.state.StatePatch.empty()
+    p.color_mode = .Some(if hsv { gaffer.core.state.ColorMode.Hsv } else { gaffer.core.state.ColorMode.Cct })
+    p
+}
+
+fn hue_sat_patch(hue: u16, saturation: u8) -> gaffer.core.state.StatePatch {
+    let p = gaffer.core.state.StatePatch.empty()
+    p.hue = .Some(gaffer.core.state.Adjust.Set { value: hue.to_i32() })
+    p.saturation = .Some(gaffer.core.state.Adjust.Set { value: saturation.to_i32() })
+    p.color_mode = .Some(gaffer.core.state.ColorMode.Hsv)
+    p
+}
+
+fn hue_patch(hue: u16) -> gaffer.core.state.StatePatch {
+    let p = gaffer.core.state.StatePatch.empty()
+    p.hue = .Some(gaffer.core.state.Adjust.Set { value: hue.to_i32() })
+    p.color_mode = .Some(gaffer.core.state.ColorMode.Hsv)
+    p
+}
+
+fn saturation_patch(saturation: u8) -> gaffer.core.state.StatePatch {
+    let p = gaffer.core.state.StatePatch.empty()
+    p.saturation = .Some(gaffer.core.state.Adjust.Set { value: saturation.to_i32() })
+    p.color_mode = .Some(gaffer.core.state.ColorMode.Hsv)
+    p
+}
+
+/// Elgato power-on behavior: 1 = Restore Defaults, 2 = Restore Last Used.
+fn settings_patch_power_on(last_used: bool) -> gaffer.core.settings.SettingsPatch {
+    let p = gaffer.core.settings.SettingsPatch.empty()
+    p.power_on_behavior = .Some(if last_used { 2u8 } else { 1u8 })
+    p
+}
+
+fn settings_patch_bypass(on: bool) -> gaffer.core.settings.SettingsPatch {
+    let p = gaffer.core.settings.SettingsPatch.empty()
+    p.bypass_battery = .Some(on)
+    p
+}
+
+fn settings_patch_energy_from(base: gaffer.core.settings.EnergySavingSettings, on: bool) -> gaffer.core.settings.SettingsPatch {
+    let p = gaffer.core.settings.SettingsPatch.empty()
+    p.energy_saving = .Some(gaffer.core.settings.EnergySavingSettings {
+        enabled: on,
+        minimum_battery_level: base.minimum_battery_level,
+        disable_wifi: base.disable_wifi,
+        adjust_brightness_enabled: base.adjust_brightness_enabled,
+        adjust_brightness: base.adjust_brightness,
+    })
+    p
+}
+
+fn settings_patch_min_battery(base: gaffer.core.settings.EnergySavingSettings, level: u8) -> gaffer.core.settings.SettingsPatch {
+    let p = gaffer.core.settings.SettingsPatch.empty()
+    p.energy_saving = .Some(gaffer.core.settings.EnergySavingSettings {
+        enabled: base.enabled,
+        minimum_battery_level: level,
+        disable_wifi: base.disable_wifi,
+        adjust_brightness_enabled: base.adjust_brightness_enabled,
+        adjust_brightness: base.adjust_brightness,
+    })
+    p
+}
+
+fn settings_patch_wifi_led(brightness: u8, color: str) -> gaffer.core.settings.SettingsPatch {
+    let p = gaffer.core.settings.SettingsPatch.empty()
+    p.wifi_led = .Some(gaffer.core.settings.LedIndicator { brightness, color: color.clone() })
+    p
+}
+
+fn find_rename_slot(s: AppState, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.rename_slots.len() {
+        if s.rename_slots[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn rename_field_value(s: AppState, id: str) -> Option<ui.TextField> {
+    match find_rename_slot(s, id) {
+        .Some(ix) => .Some(s.rename_slots[ix].field.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ensure_rename_slot(mut s: AppState, id: str, initial: str) {
+    if find_rename_slot(s, id) is .None {
+        s.rename_slots.push(RenameSlot { id: id.clone(), field: new_field(initial) })
+    }
+}
+
+fn remember(mut s: AppState) {
+    if s.mode is .Demo {
+        s.last_desk = .Some(s.desk.clone())
+    }
+}
+
+fn mark_demo_drifted(mut s: AppState) {
+    if s.mode is .Demo && !s.active_scene.is_empty() {
+        s.scene_drifted = true
+        for i in 0..s.desk.scene_previews.len() {
+            if s.desk.scene_previews[i].name == s.active_scene {
+                s.desk.scene_previews[i].drifted = true
+            }
+        }
+    }
+}
+
+pub fn set_toast(mut s: AppState, text: str, tone: ToastTone) {
+    s.toast = text.clone()
+    s.toast_tone = tone
+    s.toast_ttl = 4u64
+}
+
+fn queue(mut s: AppState, move cmd: UiCommand) {
+    s.pending_cmds.push(move cmd)
+}
+
+fn apply_selected_patch(mut s: AppState, selector: str, patch: gaffer.core.state.StatePatch) {
+    remember(mut s)
+    local_apply_patch(mut s.desk, selector, patch)
+    queue(mut s, UiCommand.Patch { selector: selector.clone(), patch })
+    mark_demo_drifted(mut s)
+}
+
+fn detach_from_gangs(mut desk: gaffer.ipc.DeskSnapshot, id: str) {
+    let li: u64 = 0u64
+    while li < desk.links.len() {
+        let hit = false
+        for m in desk.links[li].members {
+            if m.id == id {
+                hit = true
+            }
+        }
+        if !hit {
+            li += 1u64
+            continue
+        }
+        let kept: Vec<gaffer.core.link.LinkOffset> = []
+        for m in desk.links[li].members {
+            if m.id != id {
+                kept.push(gaffer.core.link.LinkOffset { id: m.id.clone(), offset: m.offset })
+            }
+        }
+        if kept.len() < 2u64 {
+            for m in kept {
+                match find_light_index(desk, m.id) {
+                    .Some(ax) => desk.lights[ax].gang = .None,
+                    .None => {}
+                }
+            }
+            let _ = desk.links.try_remove(li)
+            continue
+        }
+        let old_ref: str = desk.links[li].reference.clone()
+        let new_ref: str = if old_ref == id { kept[0u64].id.clone() } else { old_ref.clone() }
+        let new_mode: str = desk.links[li].mode.clone()
+        let ng = gaffer.ipc.GangView { mode: new_mode, reference: new_ref, members: kept }
+        desk.links[li] = ng
+        for m in desk.links[li].members {
+            match find_light_index(desk, m.id) {
+                .Some(ax) => desk.lights[ax].gang = .Some(desk.links[li].clone()),
+                .None => {}
+            }
+        }
+        li += 1u64
+    }
+}
+
+fn create_gang_local(mut desk: gaffer.ipc.DeskSnapshot, selectors: Vec<str>, mirror: bool) -> bool {
+    if selectors.len() < 2u64 {
+        return false
+    }
+    let present: Vec<u64> = []
+    for sid in selectors {
+        if find_light_index(desk, sid) is .Some(ix) {
+            if !present.contains(ix) {
+                present.push(ix)
+            }
+        }
+    }
+    if present.len() < 2u64 {
+        return false
+    }
+    let ids: Vec<str> = []
+    for ix in present {
+        ids.push(desk.lights[ix].id.clone())
+    }
+    for id in ids {
+        detach_from_gangs(mut desk, id)
+    }
+    let ref_id: str = desk.lights[present[0u64]].id.clone()
+    let ref_state: gaffer.core.state.LightState = desk.lights[present[0u64]].state
+    let offsets: Vec<gaffer.core.link.LinkOffset> = []
+    for ix in present {
+        let id: str = desk.lights[ix].id.clone()
+        let off: i32 = if mirror {
+            desk.lights[ix].state = ref_state
+            0
+        } else {
+            desk.lights[ix].state.brightness.to_i32() - ref_state.brightness.to_i32()
+        }
+        offsets.push(gaffer.core.link.LinkOffset { id, offset: off })
+    }
+    let mode: str = if mirror { "mirror" } else { "offset" }
+    let gang = gaffer.ipc.GangView { mode, reference: ref_id, members: offsets }
+    for m in gang.members {
+        match find_light_index(desk, m.id) {
+            .Some(ix) => desk.lights[ix].gang = .Some(gang.clone()),
+            .None => {}
+        }
+    }
+    desk.links.push(gang)
+    refresh_desk(mut desk)
+    true
+}
+
+pub fn find_gang_index(desk: gaffer.ipc.DeskSnapshot, selector: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < desk.links.len() {
+        if desk.links[i].reference == selector {
+            return .Some(i)
+        }
+        if vec_contains_member(desk.links[i], selector) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn relearn_gang_offsets_local(mut desk: gaffer.ipc.DeskSnapshot, gi: u64) {
+    if gi >= desk.links.len() {
+        return
+    }
+    let rid: str = gang_reference_id(desk.links[gi].clone())
+    let ref_b: i32 = match find_light_index(desk, rid) {
+        .Some(ix) => desk.lights[ix].state.brightness.to_i32(),
+        .None => return,
+    }
+    for j in 0..desk.links[gi].members.len() {
+        let mid: str = desk.links[gi].members[j].id.clone()
+        match find_light_index(desk, mid) {
+            .Some(mx) => {
+                desk.links[gi].members[j].offset = desk.lights[mx].state.brightness.to_i32() - ref_b
+            }
+            .None => {}
+        }
+    }
+    let g = desk.links[gi].clone()
+    for m in g.members {
+        match find_light_index(desk, m.id) {
+            .Some(mx) => desk.lights[mx].gang = .Some(g.clone()),
+            .None => {}
+        }
+    }
+}
+
+fn set_gang_mode_local(mut desk: gaffer.ipc.DeskSnapshot, selector: str, mirror: bool) {
+    let li = gaffer.gui.find_gang_index(desk, selector)
+    let .Some(ix) = li else { return }
+    let mode: str = if mirror { "mirror" } else { "offset" }
+    let ref_id: str = gang_reference_id(desk.links[ix])
+    let .Some(ref_ix) = find_light_index(desk, ref_id) else { return }
+    let ref_state: gaffer.core.state.LightState = desk.lights[ref_ix].state
+    desk.links[ix].mode = mode
+    for j in 0..desk.links[ix].members.len() {
+        let mid: str = desk.links[ix].members[j].id.clone()
+        if mirror {
+            desk.links[ix].members[j].offset = 0
+            match find_light_index(desk, mid) {
+                .Some(mx) => desk.lights[mx].state = ref_state,
+                .None => {}
+            }
+        } else if find_light_index(desk, mid) is .Some(mx) {
+            let off: i32 = desk.lights[mx].state.brightness.to_i32() - ref_state.brightness.to_i32()
+            desk.links[ix].members[j].offset = off
+        }
+    }
+    let g = desk.links[ix].clone()
+    for m in g.members {
+        match find_light_index(desk, m.id) {
+            .Some(mx) => desk.lights[mx].gang = .Some(g.clone()),
+            .None => {}
+        }
+    }
+    refresh_desk(mut desk)
+}
+
+fn set_gang_level_local(mut desk: gaffer.ipc.DeskSnapshot, selector: str, level: i32) {
+    let .Some(gi) = find_gang_index(desk, selector) else { return }
+    let g = desk.links[gi].clone()
+    let ref_id = gang_reference_id(g)
+    let template: gaffer.core.state.LightState = match find_light_index(desk, ref_id) {
+        .Some(ix) => desk.lights[ix].state,
+        .None => gaffer.core.state.LightState.default(),
+    }
+    for j in 0..g.members.len() {
+        let mid: str = g.members[j].id.clone()
+        let off: i32 = g.members[j].offset
+        let raw: i64 = level.to_i64() + off.to_i64()
+        let clamped: i64 = std.num.clamp(raw, 0, 100)
+        match find_light_index(desk, mid) {
+            .Some(ix) => desk.lights[ix].state = gaffer.core.state.LightState { brightness: clamped.to_u8(), ..template },
+            .None => {}
+        }
+    }
+    refresh_desk(mut desk)
+}
+
+fn unlink_local(mut desk: gaffer.ipc.DeskSnapshot, selector: str) {
+    let .Some(gi) = find_gang_index(desk, selector) else { return }
+    let g = desk.links[gi].clone()
+    for m in g.members {
+        match find_light_index(desk, m.id) {
+            .Some(ix) => desk.lights[ix].gang = .None,
+            .None => {}
+        }
+    }
+    let _ = desk.links.try_remove(gi)
+    refresh_desk(mut desk)
+}
+
+fn set_light_settings(mut s: AppState, id: str, patch: gaffer.core.settings.SettingsPatch, move cmd: gaffer.core.settings.SettingsPatch) {
+    match find_light_index(s.desk, id) {
+        .Some(ix) => {
+            let base = settings_of(s.desk.lights[ix])
+            let updated = gaffer.core.settings.apply_settings_patch(base, patch)
+            s.desk.lights[ix].settings = .Some(updated)
+            queue(mut s, UiCommand.UpdateSettings { selector: id.clone(), patch: cmd })
+        }
+        .None => {}
+    }
+}
+
+pub fn build_demo_desk() -> gaffer.ipc.DeskSnapshot {
+    let desk = gaffer.ipc.DeskSnapshot.empty()
+    desk.version = gaffer.core.VERSION.clone()
+    desk.build_id = "demo"
+    desk.protocol_version = 1u32
+    desk.pid = 0i32
+    desk.platform = gaffer.ipc.platform_name()
+
+    let gang_pair = gaffer.ipc.GangView {
+        mode: "offset",
+        reference: "AA:BB:CC:DD:00:01",
+        members: [
+            gaffer.core.link.LinkOffset { id: "AA:BB:CC:DD:00:01", offset: 0 },
+            gaffer.core.link.LinkOffset { id: "AA:BB:CC:DD:00:02", offset: -23 },
+        ],
+    }
+
+    let left_settings = gaffer.core.settings.LightSettings.default()
+    left_settings.power_on_behavior = 1u8
+    let right_settings = gaffer.core.settings.LightSettings.default()
+    right_settings.power_on_behavior = 1u8
+    let mini_settings = gaffer.core.settings.LightSettings.default()
+    mini_settings.power_on_behavior = 1u8
+    mini_settings.bypass_battery = false
+    mini_settings.energy_saving.minimum_battery_level = 15u8
+    let strip_settings = gaffer.core.settings.LightSettings.default()
+    strip_settings.power_on_behavior = 2u8
+    let neo_settings = gaffer.core.settings.LightSettings.default()
+    neo_settings.power_on_behavior = 1u8
+    neo_settings.wifi_led = .Some(gaffer.core.settings.LedIndicator { brightness: 40u8, color: "#f5b942" })
+
+    desk.lights.push(gaffer.ipc.LightView {
+        id: "AA:BB:CC:DD:00:01",
+        name: "Key Light Left",
+        device_name: "Elgato Key Light",
+        model: "Key Light MK.2",
+        firmware: "1.0.4",
+        firmware_build: 199u32,
+        serial_number: "KL205-LEFT-0001",
+        address: "192.168.1.41",
+        board_type: 205u16,
+        kind: .KeyLightMk2,
+        capabilities: gaffer.core.accessory.capabilities_for_board(205u16),
+        online: true,
+        online_count: 1u32,
+        state: gaffer.core.state.LightState.cct(true, 78u8, 4300u16),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 1u32,
+        gang: .Some(gang_pair.clone()),
+        wifi: .Some(gaffer.core.settings.WifiInfo { ssid: "Studio-5G", frequency_mhz: 5180u32, rssi: -48i32 }),
+        battery: .None,
+        power_info: .None,
+        remote_info: .Some(gaffer.core.settings.RemoteInfo { paired: true, pairing_status: 0u8, broadcast_mode: 0u8 }),
+        settings: .Some(left_settings),
+    })
+
+    desk.lights.push(gaffer.ipc.LightView {
+        id: "AA:BB:CC:DD:00:02",
+        name: "Key Light Right",
+        device_name: "Elgato Key Light",
+        model: "Key Light MK.2",
+        firmware: "1.0.4",
+        firmware_build: 199u32,
+        serial_number: "KL205-RIGHT-0002",
+        address: "192.168.1.42",
+        board_type: 205u16,
+        kind: .KeyLightMk2,
+        capabilities: gaffer.core.accessory.capabilities_for_board(205u16),
+        online: true,
+        online_count: 1u32,
+        state: gaffer.core.state.LightState.cct(true, 55u8, 4300u16),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 1u32,
+        gang: .Some(gang_pair.clone()),
+        wifi: .Some(gaffer.core.settings.WifiInfo { ssid: "Studio-5G", frequency_mhz: 5180u32, rssi: -54i32 }),
+        battery: .None,
+        power_info: .None,
+        remote_info: .Some(gaffer.core.settings.RemoteInfo { paired: false, pairing_status: 0u8, broadcast_mode: 0u8 }),
+        settings: .Some(right_settings),
+    })
+
+    desk.lights.push(gaffer.ipc.LightView {
+        id: "AA:BB:CC:DD:00:03",
+        name: "Key Light Mini",
+        device_name: "Elgato Key Light Mini",
+        model: "Key Light Mini",
+        firmware: "1.0.3",
+        firmware_build: 195u32,
+        serial_number: "KLM202-0003",
+        address: "192.168.1.43",
+        board_type: 202u16,
+        kind: .KeyLightMini,
+        capabilities: gaffer.core.accessory.capabilities_for_board(202u16),
+        online: true,
+        online_count: 1u32,
+        state: gaffer.core.state.LightState.cct(false, 35u8, 3600u16),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 1u32,
+        gang: .None,
+        wifi: .Some(gaffer.core.settings.WifiInfo { ssid: "Studio-5G", frequency_mhz: 5220u32, rssi: -57i32 }),
+        battery: .Some(gaffer.core.settings.BatteryInfo {
+            power_source: 2u8,
+            level_hundredths: 7800u16,
+            status: 1u8,
+            current_battery_voltage_mv: 3920u32,
+            input_charge_voltage_mv: 0u32,
+            input_charge_current_ma: 0u32,
+        }),
+        power_info: .None,
+        remote_info: .None,
+        settings: .Some(mini_settings),
+    })
+
+    desk.lights.push(gaffer.ipc.LightView {
+        id: "AA:BB:CC:DD:00:04",
+        name: "Light Strip Pro",
+        device_name: "Elgato Light Strip Pro",
+        model: "Light Strip Pro",
+        firmware: "1.0.2",
+        firmware_build: 190u32,
+        serial_number: "LSP206-0004",
+        address: "192.168.1.44",
+        board_type: 206u16,
+        kind: .LightStripPro,
+        capabilities: gaffer.core.accessory.capabilities_for_board(206u16),
+        online: true,
+        online_count: 1u32,
+        state: gaffer.core.state.LightState.hsv(true, 70u8, 24u16, 100u8),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 150u32,
+        gang: .None,
+        wifi: .Some(gaffer.core.settings.WifiInfo { ssid: "Studio-5G", frequency_mhz: 5745u32, rssi: -61i32 }),
+        battery: .None,
+        power_info: .None,
+        remote_info: .None,
+        settings: .Some(strip_settings),
+    })
+
+    desk.lights.push(gaffer.ipc.LightView {
+        id: "AA:BB:CC:DD:00:05",
+        name: "Key Light Neo",
+        device_name: "Elgato Key Light Neo",
+        model: "Key Light Neo",
+        firmware: "1.0.1",
+        firmware_build: 182u32,
+        serial_number: "KLN210-0005",
+        address: "192.168.1.45",
+        board_type: 210u16,
+        kind: .KeyLightNeo,
+        capabilities: gaffer.core.accessory.capabilities_for_board(210u16),
+        online: true,
+        online_count: 1u32,
+        state: gaffer.core.state.LightState.cct(true, 45u8, 5200u16),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 1u32,
+        gang: .None,
+        wifi: .Some(gaffer.core.settings.WifiInfo { ssid: "Studio-5G", frequency_mhz: 5180u32, rssi: -50i32 }),
+        battery: .None,
+        power_info: .Some(gaffer.core.settings.PowerInfo { operation_mode: 0u8, maximum_brightness: 100u8, maximum_lumen: 450u32 }),
+        remote_info: .Some(gaffer.core.settings.RemoteInfo { paired: false, pairing_status: 0u8, broadcast_mode: 0u8 }),
+        settings: .Some(neo_settings),
+    })
+
+    desk.links.push(gang_pair)
+    refresh_desk(mut desk)
+    desk
+}
+
+/// Build the miniature swatch preview for a scene snapshot.
+priv fn scene_preview_for(
+    desk: gaffer.ipc.DeskSnapshot,
+    name: str,
+    snap: gaffer.ipc.DeskSnapshot,
+    active: bool,
+    drifted: bool,
+) -> gaffer.ipc.ScenePreview {
+    let swatches: Vec<gaffer.ipc.SceneSwatch> = []
+    for i in 0..snap.lights.len() {
+        let l = snap.lights[i]
+        let g: i32 = -1i32
+        for gi in 0..snap.links.len() {
+            for m in snap.links[gi].members {
+                if m.id == l.id {
+                    g = gi.to_i32()
+                }
+            }
+        }
+        swatches.push(gaffer.ipc.SceneSwatch {
+            id: l.id.clone(),
+            on: l.state.on,
+            brightness: l.state.brightness,
+            kelvin: l.state.kelvin,
+            color_mode: l.state.color_mode,
+            hue: l.state.hue,
+            saturation: l.state.saturation,
+            gang_group: g,
+        })
+    }
+    let _ = desk
+    gaffer.ipc.ScenePreview { name: name.clone(), swatches, active, drifted }
+}
+
+fn rebuild_demo_previews(mut s: AppState) {
+    if !(s.mode is .Demo) {
+        return
+    }
+    let previews: Vec<gaffer.ipc.ScenePreview> = []
+    for i in 0..s.scene_snaps.len() {
+        let name: str = s.scene_snaps[i].name.clone()
+        let active: bool = name == s.active_scene
+        let drifted: bool = active && s.scene_drifted
+        previews.push(scene_preview_for(
+            s.desk,
+            name,
+            s.scene_snaps[i].desk.clone(),
+            active,
+            drifted,
+        ))
+    }
+    s.desk.scene_previews = previews
+}
+
+fn product_shot_snapshot(base: gaffer.ipc.DeskSnapshot) -> gaffer.ipc.DeskSnapshot {
+    let snap = base.clone()
+    // Left/right offset gang at 92 / 69; Mini on bright and cool; strip blue; Neo up.
+    let states: [gaffer.core.state.LightState; 5] = [
+        gaffer.core.state.LightState.cct(true, 92u8, 5600u16),
+        gaffer.core.state.LightState.cct(true, 69u8, 5600u16),
+        gaffer.core.state.LightState.cct(true, 60u8, 5600u16),
+        gaffer.core.state.LightState.hsv(true, 85u8, 217u16, 76u8),
+        gaffer.core.state.LightState.cct(true, 70u8, 5600u16),
+    ]
+    for i in 0..snap.lights.len() {
+        if i < 5u64 {
+            snap.lights[i].state = states[i]
+        }
+    }
+    for gi in 0..snap.links.len() {
+        // Keep the -23 offset spacing between Left and Right.
+        if snap.links[gi].members.len() == 2u64 {
+            snap.links[gi].members[0u64].offset = 0
+            snap.links[gi].members[1u64].offset = -23
+        }
+        let g = snap.links[gi].clone()
+        for m in g.members {
+            match find_light_index(snap, m.id) {
+                .Some(ix) => snap.lights[ix].gang = .Some(g.clone()),
+                .None => {}
+            }
+        }
+    }
+    refresh_desk(mut snap)
+    snap
+}
+
+pub fn AppState.offline(light_start: bool) -> AppState {
+    let s = AppState {
+        mode: .Offline
+        desk: gaffer.ipc.DeskSnapshot.empty()
+        theme_pref: if light_start { .Light } else { .Auto }
+        theme_dark: !light_start
+        add_port: new_field("9123")
+        auto_reconnect: true
+    }
+    s
+}
+
+/// Apply the appearance preference (Auto follows macOS Dark/Light).
+pub fn sync_theme(mut s: AppState) {
+    match s.theme_pref {
+        .Auto => s.theme_dark = s.system_dark,
+        .Dark => s.theme_dark = true,
+        .Light => s.theme_dark = false,
+    }
+}
+
+/// Palette for the current appearance and live OS accent.
+pub fn look_for(s: AppState) -> Look {
+    Look.from_system(s.theme_dark, s.accent_rgb)
+}
+
+pub fn AppState.for_demo(light_start: bool) -> AppState {
+    let s = AppState.offline(light_start)
+    s.mode = .Demo
+    s.desk = build_demo_desk()
+    // Populate cue names before taking cue snapshots so recalling a cue preserves the cue strip.
+    s.desk.scenes.push("Interview")
+    s.desk.scenes.push("Product Shot")
+    let interview = s.desk.clone()
+    let product = product_shot_snapshot(s.desk)
+    s.scene_snaps.push(SceneSnap { name: "Interview", desk: interview })
+    s.scene_snaps.push(SceneSnap { name: "Product Shot", desk: product })
+    s.active_scene = "Interview"
+    s.scene_drifted = false
+    s.selected_row = 1u64
+    rebuild_demo_previews(mut s)
+    s
+}
+
+pub fn on_scene_name(move change: ui.FieldChange) -> Msg {
+    .SceneNameChange { change: move change }
+}
+
+pub fn on_add_ip(move change: ui.FieldChange) -> Msg {
+    .AddIpChange { change: move change }
+}
+
+pub fn on_add_port(move change: ui.FieldChange) -> Msg {
+    .AddPortChange { change: move change }
+}
+
+pub fn on_add_name(move change: ui.FieldChange) -> Msg {
+    .AddNameChange { change: move change }
+}
+
+pub fn on_edit_readout(move change: ui.FieldChange) -> Msg {
+    .EditReadoutChange { change: move change }
+}
+
+priv fn sync_demo_scene_names(mut s: AppState) {
+    if !(s.mode is .Demo) {
+        return
+    }
+    let names: Vec<str> = []
+    for i in 0..s.scene_snaps.len() {
+        names.push(s.scene_snaps[i].name.clone())
+    }
+    s.desk.scenes = names
+    rebuild_demo_previews(mut s)
+}
+
+priv fn sync_inspector_selection(mut s: AppState) {
+    if !s.is_inspector_open() {
+        return
+    }
+    if s.inspector_pinned {
+        return
+    }
+    let row: u64 = s.inspected_row()
+    match row_light_id(s.desk, row) {
+        .Some(id) => {
+            let name = light_name(s.desk, id)
+            ensure_rename_slot(mut s, id.clone(), name)
+            s.inspector_id = id
+        }
+        .None => {
+            // Row 0 is Master: keep Inspector open with empty light ID.
+            s.inspector_id.clear()
+        }
+    }
+}
+
+priv fn row_for_light_id(desk: gaffer.ipc.DeskSnapshot, id: str) -> Option<u64> {
+    if id == "all" {
+        return .Some(0u64)
+    }
+    for gi in 0..desk.links.len() {
+        if desk.links[gi].reference == id || vec_contains_member(desk.links[gi], id) {
+            return .Some(gi + 1u64)
+        }
+    }
+    let row: u64 = desk.links.len() + 1u64
+    for li in 0..desk.lights.len() {
+        if !member_of_any_gang(desk, desk.lights[li].id.clone()) {
+            if desk.lights[li].id == id {
+                return .Some(row)
+            }
+            row += 1u64
+        }
+    }
+    .None
+}
+
+priv fn set_rename_text(mut s: AppState, id: str, value: str) {
+    ensure_rename_slot(mut s, id, value)
+    match find_rename_slot(s, id) {
+        .Some(ix) => s.rename_slots[ix].field.set(value),
+        .None => {}
+    }
+}
+
+priv fn toggle_inspector_for(mut s: AppState, id: str) {
+    if id.is_empty() {
+        return
+    }
+    if s.is_inspector_open() && s.inspector_id == id {
+        s.inspector_open = false
+        s.inspector_pinned = false
+        s.inspector_id.clear()
+        s.renaming_id.clear()
+    } else {
+        if row_for_light_id(s.desk, id) is .Some(r) {
+            s.selected_row = r
+        }
+        let name = light_name(s.desk, id)
+        ensure_rename_slot(mut s, id, name)
+        s.inspector_open = true
+        s.inspector_pinned = false
+        s.inspector_id = id.clone()
+        s.renaming_id.clear()
+    }
+    s.open_panel = .None
+}
+
+/// Convert a 0..1 slider ratio to Kelvin with gentle ±1.5pt detents at the five studio presets.
+/// Holding Shift (`fine = true`) disables snapping and uses 10 K resolution.
+pub fn kelvin_from_slider_ratio(raw: f32, width: f32, fine: bool) -> (u16, u16) {
+    let r: f32 = ui.clamp01(raw)
+    let k: f32 = 2900.0 + 4100.0 * r
+    if !fine {
+        let travel: f32 = std.num.max<f32>(40.0, width - 23.0)
+        let tol_k: f32 = (1.5 / travel) * 4100.0
+        for d in QUICK_KELVINS {
+            let df: f32 = d.to_f32()
+            if (k - df).abs() <= tol_k {
+                return (d, d)
+            }
+        }
+    }
+    let step: f32 = if fine { 10.0 } else { 50.0 }
+    let rounded: u16 = clamp_kelvin(2900.0 + std.f32.round((k - 2900.0) / step) * step)
+    (rounded, 0u16)
+}
+
+priv fn apply_selected_patch_opt(mut s: AppState, selector: str, patch: gaffer.core.state.StatePatch, record_undo: bool) {
+    if record_undo {
+        remember(mut s)
+    }
+    local_apply_patch(mut s.desk, selector, patch)
+    queue(mut s, UiCommand.Patch { selector: selector.clone(), patch })
+    mark_demo_drifted(mut s)
+}
+
+priv fn set_member_brightness_alone(mut s: AppState, id: str, b: u8, record_undo: bool) {
+    if find_light_index(s.desk, id) is .None {
+        return
+    }
+    if record_undo {
+        remember(mut s)
+    }
+    if find_gang_index(s.desk, id) is .Some(gi) {
+        if s.desk.links[gi].mode == "mirror" {
+            let rid: str = gang_reference_id(s.desk.links[gi].clone())
+            set_gang_mode_local(mut s.desk, rid, false)
+            queue(mut s, UiCommand.SetLinkMode { selector: rid, mode: "offset" })
+            set_toast(mut s, "Switched to Offset", .Info)
+        }
+    }
+    let .Some(lix) = find_light_index(s.desk, id) else { return }
+    s.desk.lights[lix].state.brightness = b
+    if find_gang_index(s.desk, id) is .Some(gx) {
+        relearn_gang_offsets_local(mut s.desk, gx)
+    }
+    refresh_desk(mut s.desk)
+    queue(mut s, UiCommand.BrightnessAlone { id: id.clone(), brightness: b })
+    mark_demo_drifted(mut s)
+}
+
+priv fn apply_slider_ratio(
+    mut s: AppState,
+    target: SliderTarget,
+    ratio: f32,
+    width: f32,
+    fine: bool,
+    record_undo: bool,
+) {
+    let r: f32 = ui.clamp01(ratio)
+    match target {
+        .MasterBrightness => {
+            let b: u8 = clamp_brightness(r * 100.0)
+            apply_selected_patch_opt(mut s, "all", brightness_patch(b), record_undo)
+        }
+        .MasterKelvin => {
+            let (k, detent) = kelvin_from_slider_ratio(r, width, fine)
+            if detent != 0u16 && detent != s.drag.last_detent {
+                s.pending_haptic = true
+            }
+            s.drag.last_detent = detent
+            apply_selected_patch_opt(mut s, "all", kelvin_patch(k), record_undo)
+        }
+        .GangLevel { selector } => {
+            let level: i32 = clamp_brightness(r * 100.0).to_i32()
+            if record_undo {
+                remember(mut s)
+            }
+            set_gang_level_local(mut s.desk, selector, level)
+            queue(mut s, UiCommand.SetLinkLevel { selector: selector.clone(), level })
+            mark_demo_drifted(mut s)
+        }
+        .GangKelvin { id } => {
+            let (k, detent) = kelvin_from_slider_ratio(r, width, fine)
+            if detent != 0u16 && detent != s.drag.last_detent {
+                s.pending_haptic = true
+            }
+            s.drag.last_detent = detent
+            apply_selected_patch_opt(mut s, id, kelvin_patch(k), record_undo)
+        }
+        .GangFlag { id } => {
+            let b: u8 = clamp_brightness(r * 100.0)
+            set_member_brightness_alone(mut s, id, b, record_undo)
+        }
+        .LightBrightness { id } => {
+            let b: u8 = clamp_brightness(r * 100.0)
+            apply_selected_patch_opt(mut s, id, brightness_patch(b), record_undo)
+        }
+        .LightKelvin { id } => {
+            let (k, detent) = kelvin_from_slider_ratio(r, width, fine)
+            if detent != 0u16 && detent != s.drag.last_detent {
+                s.pending_haptic = true
+            }
+            s.drag.last_detent = detent
+            apply_selected_patch_opt(mut s, id, kelvin_patch(k), record_undo)
+        }
+        .LightHue { id } => {
+            let h: u16 = clamp_hue(r * 360.0)
+            apply_selected_patch_opt(mut s, id, hue_patch(h), record_undo)
+        }
+        .LightSat { id } => {
+            let sat: u8 = clamp_saturation(r * 100.0)
+            apply_selected_patch_opt(mut s, id, saturation_patch(sat), record_undo)
+        }
+        .WifiLed { id } => {
+            let b: u8 = clamp_brightness(r * 100.0)
+            let color: str = match find_light_index(s.desk, id) {
+                .Some(ix) => match settings_of(s.desk.lights[ix]).wifi_led {
+                    .Some(led) => led.color.clone(),
+                    .None => "#ffffff",
+                }
+                .None => "#ffffff",
+            }
+            let p = settings_patch_wifi_led(b, color)
+            let q = settings_patch_wifi_led(b, color)
+            if record_undo {
+                remember(mut s)
+            }
+            set_light_settings(mut s, id, p, q)
+        }
+    }
+}
+
+priv fn apply_slider_wheel(mut s: AppState, target: SliderTarget, delta_steps: i32) {
+    if delta_steps == 0i32 {
+        return
+    }
+    match target {
+        .MasterBrightness => {
+            let b: u8 = clamp_brightness(s.desk.group.state.brightness.to_f32() + delta_steps.to_f32())
+            apply_selected_patch(mut s, "all", brightness_patch(b))
+        }
+        .MasterKelvin => {
+            let k: u16 = clamp_kelvin(s.desk.group.state.kelvin.to_f32() + (delta_steps * 50i32).to_f32())
+            apply_selected_patch(mut s, "all", kelvin_patch(k))
+        }
+        .GangLevel { selector } => {
+            if find_gang_index(s.desk, selector) is .Some(gi) {
+                let next: i32 = std.num.clamp(gang_level_at(s.desk, gi) + delta_steps, 0, 100)
+                remember(mut s)
+                set_gang_level_local(mut s.desk, selector, next)
+                queue(mut s, UiCommand.SetLinkLevel { selector: selector.clone(), level: next })
+                mark_demo_drifted(mut s)
+            }
+        }
+        .GangKelvin { id } => {
+            if find_light_index(s.desk, id) is .Some(ix) {
+                let k: u16 = clamp_kelvin(s.desk.lights[ix].state.kelvin.to_f32() + (delta_steps * 50i32).to_f32())
+                apply_selected_patch(mut s, id, kelvin_patch(k))
+            }
+        }
+        .GangFlag { id } => {
+            if find_light_index(s.desk, id) is .Some(ix) {
+                let next: u8 = clamp_brightness(s.desk.lights[ix].state.brightness.to_f32() + delta_steps.to_f32())
+                set_member_brightness_alone(mut s, id, next, true)
+            }
+        }
+        .LightBrightness { id } => {
+            if find_light_index(s.desk, id) is .Some(ix) {
+                let b: u8 = clamp_brightness(s.desk.lights[ix].state.brightness.to_f32() + delta_steps.to_f32())
+                apply_selected_patch(mut s, id, brightness_patch(b))
+            }
+        }
+        .LightKelvin { id } => {
+            if find_light_index(s.desk, id) is .Some(ix) {
+                let k: u16 = clamp_kelvin(s.desk.lights[ix].state.kelvin.to_f32() + (delta_steps * 50i32).to_f32())
+                apply_selected_patch(mut s, id, kelvin_patch(k))
+            }
+        }
+        .LightHue { id } => {
+            if find_light_index(s.desk, id) is .Some(ix) {
+                let h: u16 = gaffer.core.color.normalize_hue(s.desk.lights[ix].state.hue.to_i32() + delta_steps * 5i32)
+                apply_selected_patch(mut s, id, hue_patch(h))
+            }
+        }
+        .LightSat { id } => {
+            if find_light_index(s.desk, id) is .Some(ix) {
+                let sat: u8 = clamp_saturation(s.desk.lights[ix].state.saturation.to_f32() + (delta_steps * 2i32).to_f32())
+                apply_selected_patch(mut s, id, saturation_patch(sat))
+            }
+        }
+        .WifiLed { id } => {
+            if find_light_index(s.desk, id) is .Some(ix) {
+                let cur: u8 = match settings_of(s.desk.lights[ix]).wifi_led {
+                    .Some(led) => led.brightness,
+                    .None => 0u8,
+                }
+                let color: str = match settings_of(s.desk.lights[ix]).wifi_led {
+                    .Some(led) => led.color.clone(),
+                    .None => "#ffffff",
+                }
+                let b: u8 = clamp_brightness(cur.to_f32() + delta_steps.to_f32())
+                let p = settings_patch_wifi_led(b, color)
+                let q = settings_patch_wifi_led(b, color)
+                remember(mut s)
+                set_light_settings(mut s, id, p, q)
+            }
+        }
+    }
+}
+
+priv fn parse_digits_u64(raw: str) -> Option<u64> {
+    let digits: str = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            std.text.push_scalar(mut digits, b.to_u32())
+        }
+        i += 1u64
+    }
+    if digits.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow {} => .None
+    }
+}
+
+priv fn commit_readout_edit(mut s: AppState) {
+    let key: str = s.edit_readout_key.clone()
+    let raw: str = s.edit_readout_field.value.trim().clone()
+    s.edit_readout_key.clear()
+    if key.is_empty() {
+        return
+    }
+    let .Some(num) = parse_digits_u64(raw) else {
+        return
+    }
+    let val: f32 = num.to_f32()
+    if key == "master:b" {
+        apply_selected_patch(mut s, "all", brightness_patch(clamp_brightness(val)))
+    } else if key == "master:k" {
+        apply_selected_patch(mut s, "all", kelvin_patch(clamp_kelvin(val)))
+    } else if key.starts_with("gang_b:") {
+        let sel: str = key[7u64..].clone()
+        let level: i32 = clamp_brightness(val).to_i32()
+        remember(mut s)
+        set_gang_level_local(mut s.desk, sel, level)
+        queue(mut s, UiCommand.SetLinkLevel { selector: sel, level })
+        mark_demo_drifted(mut s)
+    } else if key.starts_with("gang_k:") {
+        let sel: str = key[7u64..].clone()
+        apply_selected_patch(mut s, sel, kelvin_patch(clamp_kelvin(val)))
+    } else if key.starts_with("b:") {
+        let id: str = key[2u64..].clone()
+        apply_selected_patch(mut s, id, brightness_patch(clamp_brightness(val)))
+    } else if key.starts_with("k:") {
+        let id: str = key[2u64..].clone()
+        apply_selected_patch(mut s, id, kelvin_patch(clamp_kelvin(val)))
+    } else if key.starts_with("h:") {
+        let id: str = key[2u64..].clone()
+        apply_selected_patch(mut s, id, hue_patch(clamp_hue(val)))
+    } else if key.starts_with("s:") {
+        let id: str = key[2u64..].clone()
+        apply_selected_patch(mut s, id, saturation_patch(clamp_saturation(val)))
+    }
+}
+
+priv fn save_cue_named(mut s: AppState, name: str, close_panel: bool) {
+    remember(mut s)
+    if !vec_contains(s.desk.scenes, name) {
+        s.desk.scenes.push(name.clone())
+    }
+    if s.mode is .Demo {
+        let snap = SceneSnap { name: name.clone(), desk: s.desk.clone() }
+        let replaced = false
+        for i in 0..s.scene_snaps.len() {
+            if s.scene_snaps[i].name == name {
+                s.scene_snaps[i] = SceneSnap { name: name.clone(), desk: s.desk.clone() }
+                replaced = true
+            }
+        }
+        if !replaced {
+            s.scene_snaps.push(snap)
+        }
+        s.active_scene = name.clone()
+        s.scene_drifted = false
+        sync_demo_scene_names(mut s)
+    } else {
+        for i in 0..s.desk.scene_previews.len() {
+            if s.desk.scene_previews[i].name == name {
+                s.desk.scene_previews[i].active = true
+                s.desk.scene_previews[i].drifted = false
+            }
+        }
+    }
+    queue(mut s, UiCommand.SaveScene { name: name.clone() })
+    if close_panel {
+        s.scene_name.set("")
+        s.open_panel = .None
+    }
+}
+
+pub fn reduce(mut s: AppState, move msg: Msg) {
+    match msg {
+        .ToggleTheme => {
+            s.theme_dark = !s.theme_dark
+            s.theme_pref = if s.theme_dark { .Dark } else { .Light }
+        }
+        .SetTheme { dark } => {
+            s.theme_dark = dark
+            s.theme_pref = if dark { .Dark } else { .Light }
+        }
+        .SetThemePref { pref } => {
+            s.theme_pref = pref
+            sync_theme(mut s)
+        }
+        .ToggleProMode => s.pro_mode = !s.pro_mode,
+        .EnterDemo => {
+            let demo = AppState.for_demo(!s.theme_dark)
+            s.mode = .Demo
+            s.desk = demo.desk
+            s.scene_snaps = demo.scene_snaps
+            s.active_scene = demo.active_scene
+            s.scene_drifted = false
+            s.selected_row = 1u64
+            s.inspector_open = false
+            s.inspector_pinned = false
+            s.inspector_id = ""
+            s.renaming_id.clear()
+            s.edit_readout_key.clear()
+            s.blackout_active = false
+            s.blackout_ids.clear()
+            s.last_desk = .None
+            s.pending_cmds.clear()
+            s.open_panel = .None
+            s.sub_fd = .None
+            s.want_connect = false
+            s.auto_reconnect = false
+            set_toast(mut s, "Demo studio active — 5 simulated accessories", .Info)
+        }
+        .ExitDemo => {
+            s.mode = .Offline
+            s.desk = gaffer.ipc.DeskSnapshot.empty()
+            s.scene_snaps.clear()
+            s.active_scene.clear()
+            s.scene_drifted = false
+            s.selected_row = 0u64
+            s.inspector_open = false
+            s.inspector_pinned = false
+            s.inspector_id.clear()
+            s.renaming_id.clear()
+            s.edit_readout_key.clear()
+            s.blackout_active = false
+            s.blackout_ids.clear()
+            s.last_desk = .None
+            s.pending_cmds.clear()
+            s.open_panel = .None
+            s.sub_fd = .None
+            s.want_connect = true
+            s.auto_reconnect = true
+            s.offline_ticks = 0u64
+            set_toast(mut s, "Connecting to gafferd…", .Info)
+        }
+        .SelectRow { row } => {
+            let max: u64 = instrument_row_count(s.desk)
+            s.selected_row = std.num.min(row, max)
+            s.renaming_id.clear()
+            sync_inspector_selection(mut s)
+        }
+        .MoveSelection { delta } => {
+            let max: u64 = instrument_row_count(s.desk)
+            let cur: i64 = s.selected_row.to_i64()
+            let next: i64 = std.num.clamp(cur + delta.to_i64(), 0, max.to_i64())
+            s.selected_row = next.to_u64()
+            s.renaming_id.clear()
+            sync_inspector_selection(mut s)
+        }
+        .NudgeSelected { delta } => {
+            match row_target(s.desk, s.selected_row) {
+                .Some(.Master) => {
+                    let b: u8 = clamp_brightness(s.desk.group.state.brightness.to_f32() + delta.to_f32())
+                    apply_selected_patch(mut s, "all", brightness_patch(b))
+                }
+                .Some(.Gang { ix }) => {
+                    if ix < s.desk.links.len() {
+                        let rid: str = gang_reference_id(s.desk.links[ix].clone())
+                        let next: i32 = std.num.clamp(gang_level_at(s.desk, ix) + delta, 0, 100)
+                        remember(mut s)
+                        set_gang_level_local(mut s.desk, rid.clone(), next)
+                        queue(mut s, UiCommand.SetLinkLevel { selector: rid.clone(), level: next })
+                        mark_demo_drifted(mut s)
+                    }
+                }
+                .Some(.Light { ix }) => {
+                    if ix < s.desk.lights.len() {
+                        let id: str = s.desk.lights[ix].id.clone()
+                        let b: u8 = clamp_brightness(s.desk.lights[ix].state.brightness.to_f32() + delta.to_f32())
+                        apply_selected_patch(mut s, id, brightness_patch(b))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .NudgeKelvinSelected { delta } => {
+            match row_target(s.desk, s.selected_row) {
+                .Some(.Master) => {
+                    let k: u16 = clamp_kelvin(s.desk.group.state.kelvin.to_f32() + delta.to_f32())
+                    apply_selected_patch(mut s, "all", kelvin_patch(k))
+                }
+                .Some(.Gang { ix }) => {
+                    if ix < s.desk.links.len() {
+                        let rid: str = gang_reference_id(s.desk.links[ix].clone())
+                        match find_light_index(s.desk, rid) {
+                            .Some(lix) => {
+                                let l = s.desk.lights[lix]
+                                if l.capabilities.supports_color && l.state.color_mode is .Hsv {
+                                    let h: u16 = gaffer.core.color.normalize_hue(l.state.hue.to_i32() + delta / 100i32 * 15i32)
+                                    apply_selected_patch(mut s, rid.clone(), hue_patch(h))
+                                } else {
+                                    let k: u16 = clamp_kelvin(l.state.kelvin.to_f32() + delta.to_f32())
+                                    apply_selected_patch(mut s, rid.clone(), kelvin_patch(k))
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .Some(.Light { ix }) => {
+                    if ix < s.desk.lights.len() {
+                        let l = s.desk.lights[ix]
+                        let id: str = l.id.clone()
+                        if l.capabilities.supports_color && l.state.color_mode is .Hsv {
+                            let h: u16 = gaffer.core.color.normalize_hue(l.state.hue.to_i32() + delta / 100i32 * 15i32)
+                            apply_selected_patch(mut s, id, hue_patch(h))
+                        } else {
+                            let k: u16 = clamp_kelvin(l.state.kelvin.to_f32() + delta.to_f32())
+                            apply_selected_patch(mut s, id, kelvin_patch(k))
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .ToggleSelectedPower => {
+            match row_target(s.desk, s.selected_row) {
+                .Some(.Master) => {
+                    let any_on: bool = lit_count(s.desk) > 0u32
+                    apply_selected_patch(mut s, "all", power_patch(!any_on))
+                }
+                .Some(.Gang { ix }) => {
+                    if ix < s.desk.links.len() {
+                        let rid: str = gang_reference_id(s.desk.links[ix].clone())
+                        match find_light_index(s.desk, rid) {
+                            .Some(lix) => {
+                                let on: bool = !s.desk.lights[lix].state.on
+                                apply_selected_patch(mut s, rid, power_patch(on))
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .Some(.Light { ix }) => {
+                    if ix < s.desk.lights.len() {
+                        let id: str = s.desk.lights[ix].id.clone()
+                        let on: bool = !s.desk.lights[ix].state.on
+                        apply_selected_patch(mut s, id, power_patch(on))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .ToggleBlackout => {
+            if s.blackout_active {
+                let saved: Vec<str> = s.blackout_ids.clone()
+                remember(mut s)
+                for i in 0..s.desk.lights.len() {
+                    s.desk.lights[i].state.on = false
+                }
+                refresh_desk(mut s.desk)
+                for id in saved {
+                    local_apply_patch(mut s.desk, id.clone(), power_patch(true))
+                    queue(mut s, UiCommand.Patch { selector: id.clone(), patch: power_patch(true) })
+                }
+                s.blackout_active = false
+                s.blackout_ids.clear()
+                mark_demo_drifted(mut s)
+                set_toast(mut s, "Blackout lifted", .Info)
+            } else {
+                let ids: Vec<str> = []
+                for i in 0..s.desk.lights.len() {
+                    if s.desk.lights[i].state.on {
+                        ids.push(s.desk.lights[i].id.clone())
+                    }
+                }
+                let n: u64 = ids.len()
+                s.blackout_ids = ids
+                remember(mut s)
+                local_apply_patch(mut s.desk, "all", power_patch(false))
+                queue(mut s, UiCommand.Patch { selector: "all", patch: power_patch(false) })
+                mark_demo_drifted(mut s)
+                s.blackout_active = true
+                set_toast(mut s, "Blacked out ${plural_count(n, "lamp", "lamps")}", .Warn)
+            }
+        }
+        .ToggleMasterPower => {
+            let any_on: bool = lit_count(s.desk) > 0u32
+            apply_selected_patch(mut s, "all", power_patch(!any_on))
+        }
+        .SetMasterBrightness { value } => {
+            let b: u8 = clamp_brightness(value)
+            apply_selected_patch(mut s, "all", brightness_patch(b))
+        }
+        .SetMasterKelvin { value } => {
+            let k: u16 = clamp_kelvin(value)
+            apply_selected_patch(mut s, "all", kelvin_patch(k))
+        }
+        .MasterTemp { kelvin } => {
+            let k: u16 = gaffer.core.color.clamp_kelvin(kelvin)
+            apply_selected_patch(mut s, "all", kelvin_patch(k))
+        }
+        .ToggleLightPower { id } => {
+            match find_light_index(s.desk, id) {
+                .Some(ix) => {
+                    let on: bool = !s.desk.lights[ix].state.on
+                    apply_selected_patch(mut s, id, power_patch(on))
+                }
+                .None => {}
+            }
+        }
+        .SetBrightness { id, value } => {
+            let b: u8 = clamp_brightness(value)
+            apply_selected_patch(mut s, id, brightness_patch(b))
+        }
+        .SetKelvin { id, value } => {
+            let k: u16 = clamp_kelvin(value)
+            apply_selected_patch(mut s, id, kelvin_patch(k))
+        }
+        .SetColorMode { id, hsv } => {
+            apply_selected_patch(mut s, id, color_mode_patch(hsv))
+        }
+        .SetHue { id, value } => {
+            let h: u16 = clamp_hue(value)
+            apply_selected_patch(mut s, id, hue_patch(h))
+        }
+        .SetSaturation { id, value } => {
+            let sat: u8 = clamp_saturation(value)
+            apply_selected_patch(mut s, id, saturation_patch(sat))
+        }
+        .Swatch { id, index } => {
+            let (h, sat) = swatch_hsv(index)
+            apply_selected_patch(mut s, id, hue_sat_patch(h, sat))
+        }
+        .Identify { id } => {
+            let name = if id == "all" { "all lights" } else { light_name(s.desk, id) }
+            queue(mut s, UiCommand.Identify { selector: id })
+            set_toast(mut s, "Identifying ${name}", .Info)
+        }
+        .SliderDown { target, x, width, current_ratio, shift, row } => {
+            if row is .Some(r) {
+                let max: u64 = instrument_row_count(s.desk)
+                s.selected_row = std.num.min(r, max)
+                sync_inspector_selection(mut s)
+            }
+            s.edit_readout_key.clear()
+            let pad: f32 = SLIDER_THUMB_R + 3.0
+            let travel: f32 = std.num.max<f32>(1.0, width - 2.0 * pad)
+            let thumb_x: f32 = pad + travel * ui.clamp01(current_ratio)
+            let hit_thumb: bool = (x - thumb_x).abs() <= SLIDER_THUMB_R + 3.0
+            let grab_offset_x: f32 = if hit_thumb { x - thumb_x } else { 0.0 }
+            let start_ratio: f32 = if hit_thumb {
+                ui.clamp01(current_ratio)
+            } else {
+                ui.clamp01((x - pad) / travel)
+            }
+            s.drag = DragSession {
+                active: true,
+                grab_offset_x,
+                anchor_x: x,
+                anchor_ratio: start_ratio,
+                last_detent: 0u16,
+            }
+            // Record one undo snapshot for the entire drag gesture.
+            if hit_thumb {
+                remember(mut s)
+            } else {
+                apply_slider_ratio(mut s, target, start_ratio, width, shift, true)
+            }
+        }
+        .SliderMove { target, x, width, shift } => {
+            if !s.drag.active {
+                return
+            }
+            let pad: f32 = SLIDER_THUMB_R + 3.0
+            let travel: f32 = std.num.max<f32>(1.0, width - 2.0 * pad)
+            let next_ratio: f32 = if shift {
+                let delta_r: f32 = ((x - s.drag.anchor_x) / travel) * 0.25
+                let r: f32 = ui.clamp01(s.drag.anchor_ratio + delta_r)
+                s.drag.grab_offset_x = x - (pad + travel * r)
+                r
+            } else {
+                ui.clamp01((x - s.drag.grab_offset_x - pad) / travel)
+            }
+            s.drag.anchor_x = x
+            s.drag.anchor_ratio = next_ratio
+            apply_slider_ratio(mut s, target, next_ratio, width, shift, false)
+        }
+        .SliderUp => {
+            s.drag.active = false
+            s.drag.last_detent = 0u16
+        }
+        .SliderCancel => {
+            s.drag.active = false
+            s.drag.last_detent = 0u16
+        }
+        .SliderWheel { target, delta_steps } => {
+            apply_slider_wheel(mut s, target, delta_steps)
+        }
+        .StartEditReadout { key, initial } => {
+            s.edit_readout_key = key
+            s.edit_readout_field = new_field(initial)
+        }
+        .EditReadoutChange { change } => {
+            let _ = s.edit_readout_field.apply_change(change)
+        }
+        .CommitEditReadout => {
+            commit_readout_edit(mut s)
+        }
+        .CancelEditReadout => {
+            s.edit_readout_key.clear()
+        }
+        .ToggleInspector => {
+            if s.is_inspector_open() {
+                s.inspector_open = false
+                s.inspector_pinned = false
+                s.inspector_id.clear()
+                s.renaming_id.clear()
+                return
+            }
+            s.inspector_open = true
+            s.inspector_pinned = false
+            s.open_panel = .None
+            sync_inspector_selection(mut s)
+        }
+        .CloseInspector => {
+            s.inspector_open = false
+            s.inspector_pinned = false
+            s.inspector_id.clear()
+            s.renaming_id.clear()
+        }
+        .ToggleInspectorPin => {
+            if s.inspector_pinned {
+                s.inspector_pinned = false
+                sync_inspector_selection(mut s)
+            } else {
+                s.inspector_pinned = true
+                s.inspector_pinned_row = s.selected_row
+            }
+        }
+        .ToggleInspectorFor { id } => {
+            toggle_inspector_for(mut s, id)
+        }
+        .ToggleInspOptions => s.insp_show_options = !s.insp_show_options,
+        .ToggleInspDetails => s.insp_show_details = !s.insp_show_details,
+        .StartRename { id } => {
+            let name = light_name(s.desk, id)
+            set_rename_text(mut s, id.clone(), name)
+            s.renaming_id = id
+        }
+        .CancelRename => {
+            s.renaming_id.clear()
+        }
+        .RenameChange { id, change } => {
+            ensure_rename_slot(mut s, id.clone(), "")
+            match find_rename_slot(s, id) {
+                .Some(ix) => {
+                    let _ = s.rename_slots[ix].field.apply_change(change)
+                }
+                .None => {}
+            }
+        }
+        .RenameSave { id } => {
+            let new_name: str = match find_rename_slot(s, id) {
+                .Some(ix) => s.rename_slots[ix].field.value.trim().clone(),
+                .None => "",
+            }
+            s.renaming_id.clear()
+            if new_name.is_empty() {
+                set_toast(mut s, "Enter a name first", .Warn)
+                return
+            }
+            remember(mut s)
+            match find_light_index(s.desk, id) {
+                .Some(ix) => s.desk.lights[ix].name = new_name.clone(),
+                .None => {}
+            }
+            queue(mut s, UiCommand.RenameDevice { selector: id, name: new_name.clone() })
+            set_toast(mut s, "Renamed to ${new_name}", .Ok)
+        }
+        .SetPowerOnBehavior { id, last_used } => {
+            let p = settings_patch_power_on(last_used)
+            let q = settings_patch_power_on(last_used)
+            remember(mut s)
+            set_light_settings(mut s, id, p, q)
+        }
+        .ToggleBypassBattery { id } => {
+            let cur: bool = match find_light_index(s.desk, id) {
+                .Some(ix) => settings_of(s.desk.lights[ix]).bypass_battery,
+                .None => false,
+            }
+            let next: bool = !cur
+            let p = settings_patch_bypass(next)
+            let q = settings_patch_bypass(next)
+            remember(mut s)
+            set_light_settings(mut s, id, p, q)
+        }
+        .ToggleEnergySaving { id } => {
+            let (cur, base) = match find_light_index(s.desk, id) {
+                .Some(ix) => {
+                    let es = settings_of(s.desk.lights[ix]).energy_saving
+                    (es.enabled, es)
+                }
+                .None => (false, gaffer.core.settings.EnergySavingSettings.default()),
+            }
+            let next: bool = !cur
+            let p = settings_patch_energy_from(base, next)
+            let q = settings_patch_energy_from(base, next)
+            remember(mut s)
+            set_light_settings(mut s, id, p, q)
+        }
+        .AdjustMinBattery { id, delta } => {
+            let base = match find_light_index(s.desk, id) {
+                .Some(ix) => settings_of(s.desk.lights[ix]).energy_saving,
+                .None => gaffer.core.settings.EnergySavingSettings.default(),
+            }
+            let raw: i32 = std.num.clamp(base.minimum_battery_level.to_i32() + delta, 0, 100)
+            let level: u8 = raw.to_u8()
+            let p = settings_patch_min_battery(base, level)
+            let q = settings_patch_min_battery(base, level)
+            remember(mut s)
+            set_light_settings(mut s, id, p, q)
+        }
+        .SetWifiLed { id, value } => {
+            let b: u8 = clamp_brightness(value)
+            let color: str = match find_light_index(s.desk, id) {
+                .Some(ix) => match settings_of(s.desk.lights[ix]).wifi_led {
+                    .Some(led) => led.color.clone(),
+                    .None => "#ffffff",
+                }
+                .None => "#ffffff",
+            }
+            let p = settings_patch_wifi_led(b, color)
+            let q = settings_patch_wifi_led(b, color)
+            remember(mut s)
+            set_light_settings(mut s, id, p, q)
+        }
+        .ToggleHidden { id } => {
+            match find_light_index(s.desk, id) {
+                .Some(ix) => {
+                    let next: bool = !s.desk.lights[ix].hidden
+                    remember(mut s)
+                    s.desk.lights[ix].hidden = next
+                    queue(mut s, UiCommand.SetHidden { selector: id, hidden: next })
+                    set_toast(mut s, if next { "Lamp hidden" } else { "Lamp shown" }, .Ok)
+                }
+                .None => {}
+            }
+        }
+        .ClosePanel => {
+            s.open_panel = .None
+        }
+        .ToggleAddMenu => {
+            s.open_panel = if s.open_panel is .AddMenu { .None } else { .AddMenu }
+        }
+        .OpenAddDevice => {
+            s.open_panel = .AddDevice
+        }
+        .OpenCreateGang => {
+            s.open_panel = .CreateGang
+        }
+        .ToggleAddDevice => {
+            s.open_panel = if s.open_panel is .AddDevice { .None } else { .AddDevice }
+        }
+        .AddIpChange { change } => {
+            let _ = s.add_ip.apply_change(change)
+        }
+        .AddPortChange { change } => {
+            let _ = s.add_port.apply_change(change)
+        }
+        .AddNameChange { change } => {
+            let _ = s.add_name.apply_change(change)
+        }
+        .AddDeviceSubmit => {
+            let address: str = s.add_ip.value.trim().clone()
+            if address.is_empty() {
+                set_toast(mut s, "Enter the device IP address", .Warn)
+                return
+            }
+            let port_raw: str = s.add_port.value.trim().clone()
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(port_raw)?)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow {} => .None
+            }
+            let .Some(port_num) = parsed else {
+                set_toast(mut s, "Port must be a number between 1 and 65535", .Warn)
+                return
+            }
+            if port_num == 0u64 || port_num > 65535u64 {
+                set_toast(mut s, "Port must be a number between 1 and 65535", .Warn)
+                return
+            }
+            let port: u16 = port_num.to_u16()
+            let name_text: str = s.add_name.value.trim().clone()
+            let name_opt: Option<str> = if name_text.is_empty() { .None } else { .Some(name_text.clone()) }
+            let display: str = if name_text.is_empty() { "New Accessory" } else { name_text.clone() }
+            if s.mode is .Demo {
+                remember(mut s)
+                let n: u64 = s.desk.lights.len() + 1u64
+                let id: str = "MANUAL-${address}-${n}"
+                let st = gaffer.core.settings.LightSettings.default()
+                st.power_on_behavior = 1u8
+                s.desk.lights.push(gaffer.ipc.LightView {
+                    id: id.clone(),
+                    name: display.clone(),
+                    device_name: "Elgato Key Light",
+                    model: "Key Light MK.2",
+                    firmware: "1.0.4",
+                    firmware_build: 199u32,
+                    serial_number: "MANUAL-${n}",
+                    address: address.clone(),
+                    board_type: 205u16,
+                    kind: .KeyLightMk2,
+                    capabilities: gaffer.core.accessory.capabilities_for_board(205u16),
+                    online: true,
+                    online_count: 1u32,
+                    state: gaffer.core.state.LightState.cct(true, 50u8, 4300u16),
+                    last_error: "",
+                    hidden: false,
+                    is_group: false,
+                    led_count: 1u32,
+                    gang: .None,
+                    wifi: .Some(gaffer.core.settings.WifiInfo { ssid: "Manual", frequency_mhz: 5180u32, rssi: -55i32 }),
+                    battery: .None,
+                    power_info: .None,
+                    remote_info: .None,
+                    settings: .Some(st),
+                })
+                refresh_desk(mut s.desk)
+                mark_demo_drifted(mut s)
+            }
+            queue(mut s, UiCommand.AddDevice { address: address.clone(), port, name: name_opt })
+            s.add_ip.set("")
+            s.add_port.set("9123")
+            s.add_name.set("")
+            s.open_panel = .None
+            set_toast(mut s, "Added ${display} at ${address}:${port}", .Ok)
+        }
+        .AddDeviceCancel => {
+            s.open_panel = .None
+            s.add_ip.set("")
+            s.add_port.set("9123")
+            s.add_name.set("")
+        }
+        .TogglePrefs => {
+            s.open_panel = if s.open_panel is .Prefs { .None } else { .Prefs }
+        }
+        .ToggleSaveScene => {
+            s.open_panel = if s.open_panel is .SaveCue { .None } else { .SaveCue }
+        }
+        .ToggleMoreCues => {
+            s.open_panel = if s.open_panel is .MoreCues { .None } else { .MoreCues }
+        }
+        .ToggleHandCurves => {
+            s.open_panel = if s.open_panel is .HandCurves { .None } else { .HandCurves }
+        }
+        .CloseMain => {
+            s.show_main = false
+        }
+        .ShowMainDesk => {
+            s.show_main = true
+        }
+        .ToggleMiniDesk => {
+            s.show_mini = !s.show_mini
+            if !s.show_mini && !s.show_main {
+                s.show_main = true
+            }
+        }
+        .CloseMiniDesk => {
+            s.show_mini = false
+            s.mini_drag_active = false
+        }
+        .ToggleMenuBarExtra => {
+            s.show_menubar_extra = !s.show_menubar_extra
+        }
+        .MasterPreset { pct } => {
+            let p = gaffer.core.state.StatePatch.empty()
+            if pct == 0u8 {
+                p.power = .Some(gaffer.core.state.Power.Off)
+            } else {
+                p.power = .Some(gaffer.core.state.Power.On)
+                p.brightness = .Some(gaffer.core.state.Adjust.Set { value: pct.to_i32() })
+                s.blackout_active = false
+                s.blackout_ids.clear()
+            }
+            apply_selected_patch(mut s, "all", p)
+        }
+        .MiniDragDown { x, y } => {
+            s.mini_drag_active = true
+            s.mini_drag_grab_x = x
+            s.mini_drag_grab_y = y
+            s.pending_mini_delta = .None
+        }
+        .MiniDragMove { x, y } => {
+            if s.mini_drag_active {
+                let dx: f32 = x - s.mini_drag_grab_x
+                let dy: f32 = y - s.mini_drag_grab_y
+                s.pending_mini_delta = match s.pending_mini_delta {
+                    .Some((ax, ay)) => .Some((ax + dx, ay + dy)),
+                    .None => .Some((dx, dy)),
+                }
+            }
+        }
+        .MiniDragUp => {
+            s.mini_drag_active = false
+        }
+        .QuitApp => {
+            s.want_quit = true
+        }
+        .ToggleGangPick { id } => {
+            vec_toggle_str(mut s.gang_pick, id)
+        }
+        .SetGangMode { mirror } => s.gang_mirror = mirror,
+        .ClearGangPick => s.gang_pick.clear(),
+        .CreateGang => {
+            if s.gang_pick.len() < 2u64 {
+                set_toast(mut s, "Pick at least two lights to gang", .Warn)
+                return
+            }
+            let selectors: Vec<str> = s.gang_pick.clone()
+            let mirror: bool = s.gang_mirror
+            remember(mut s)
+            let _ = create_gang_local(mut s.desk, selectors.clone(), mirror)
+            queue(mut s, UiCommand.Link { selectors, mirror })
+            s.gang_pick.clear()
+            s.open_panel = .None
+            mark_demo_drifted(mut s)
+            set_toast(mut s, "Gang created", .Ok)
+        }
+        .SetGangModeOf { selector, mirror } => {
+            remember(mut s)
+            set_gang_mode_local(mut s.desk, selector.clone(), mirror)
+            let mode: str = if mirror { "mirror" } else { "offset" }
+            queue(mut s, UiCommand.SetLinkMode { selector, mode })
+            mark_demo_drifted(mut s)
+        }
+        .SetGangLevel { selector, value } => {
+            let level: i32 = clamp_brightness(value).to_i32()
+            remember(mut s)
+            set_gang_level_local(mut s.desk, selector.clone(), level)
+            queue(mut s, UiCommand.SetLinkLevel { selector, level })
+            mark_demo_drifted(mut s)
+        }
+        .TrimMember { id, delta } => {
+            let .Some(lix) = find_light_index(s.desk, id) else { return }
+            let cur: i32 = s.desk.lights[lix].state.brightness.to_i32()
+            let next: i32 = std.num.clamp(cur + delta, 0, 100)
+            set_member_brightness_alone(mut s, id, next.to_u8(), true)
+        }
+        .UnlinkGang { selector } => {
+            remember(mut s)
+            unlink_local(mut s.desk, selector.clone())
+            queue(mut s, UiCommand.Unlink { selector })
+            s.selected_row = std.num.min(s.selected_row, instrument_row_count(s.desk))
+            sync_inspector_selection(mut s)
+            mark_demo_drifted(mut s)
+            set_toast(mut s, "Gang unlinked", .Info)
+        }
+        .SceneNameChange { change } => {
+            let _ = s.scene_name.apply_change(change)
+        }
+        .SaveScene => {
+            let name: str = s.scene_name.value.trim().clone()
+            if name.is_empty() {
+                set_toast(mut s, "Name the cue first", .Warn)
+                return
+            }
+            save_cue_named(mut s, name.clone(), true)
+            set_toast(mut s, "Saved cue \"${name}\"", .Ok)
+        }
+        .UpdateActiveCue => {
+            let name: str = s.active_scene.clone()
+            if name.is_empty() {
+                for i in 0..s.desk.scene_previews.len() {
+                    if s.desk.scene_previews[i].active {
+                        name = s.desk.scene_previews[i].name.clone()
+                    }
+                }
+            }
+            if name.is_empty() {
+                return
+            }
+            save_cue_named(mut s, name.clone(), false)
+        }
+        .ApplyScene { name } => {
+            if s.mode is .Demo {
+                let found: Option<u64> = .None
+                for i in 0..s.scene_snaps.len() {
+                    if s.scene_snaps[i].name == name {
+                        found = .Some(i)
+                    }
+                }
+                match found {
+                    .Some(ix) => {
+                        remember(mut s)
+                        s.desk = s.scene_snaps[ix].desk.clone()
+                        refresh_desk(mut s.desk)
+                        s.active_scene = name.clone()
+                        s.scene_drifted = false
+                        s.blackout_active = false
+                        s.blackout_ids.clear()
+                        sync_demo_scene_names(mut s)
+                    }
+                    .None => {}
+                }
+            } else {
+                for i in 0..s.desk.scene_previews.len() {
+                    s.desk.scene_previews[i].active = s.desk.scene_previews[i].name == name
+                    if s.desk.scene_previews[i].name == name {
+                        s.desk.scene_previews[i].drifted = false
+                    }
+                }
+            }
+            s.selected_row = std.num.min(s.selected_row, instrument_row_count(s.desk))
+            sync_inspector_selection(mut s)
+            queue(mut s, UiCommand.ApplyScene { name })
+        }
+        .DeleteScene { name } => {
+            remember(mut s)
+            vec_remove_str(mut s.desk.scenes, name.clone())
+            let pi: u64 = 0u64
+            while pi < s.desk.scene_previews.len() {
+                if s.desk.scene_previews[pi].name == name {
+                    let _ = s.desk.scene_previews.try_remove(pi)
+                } else {
+                    pi += 1u64
+                }
+            }
+            if s.mode is .Demo {
+                let i: u64 = 0u64
+                while i < s.scene_snaps.len() {
+                    if s.scene_snaps[i].name == name {
+                        let _ = s.scene_snaps.try_remove(i)
+                    } else {
+                        i += 1u64
+                    }
+                }
+                if s.active_scene == name {
+                    s.active_scene.clear()
+                    s.scene_drifted = false
+                }
+                sync_demo_scene_names(mut s)
+            }
+            queue(mut s, UiCommand.DeleteScene { name: name.clone() })
+            set_toast(mut s, "Deleted cue \"${name}\"", .Info)
+        }
+        .SetHandOption { name, on } => {
+            let ok: bool = s.desk.options.set(name, on)
+            if ok {
+                remember(mut s)
+                queue(mut s, UiCommand.SetOption { name: name.clone(), on })
+            }
+        }
+        .Back => {
+            if s.mode is .Demo {
+                match s.last_desk.clone() {
+                    .Some(prev) => {
+                        s.desk = prev
+                        s.last_desk = .None
+                        s.blackout_active = false
+                        s.blackout_ids.clear()
+                        refresh_desk(mut s.desk)
+                        sync_demo_scene_names(mut s)
+                        sync_inspector_selection(mut s)
+                    }
+                    .None => set_toast(mut s, "Nothing to undo", .Info),
+                }
+            } else {
+                queue(mut s, UiCommand.Back)
+            }
+        }
+        .Rescan => {
+            s.open_panel = .None
+            if s.mode is .Demo {
+                set_toast(mut s, "Demo desk refreshed", .Info)
+            } else {
+                queue(mut s, UiCommand.Rescan)
+                if s.mode is .Offline {
+                    s.want_connect = true
+                    s.auto_reconnect = true
+                    s.offline_ticks = 0u64
+                }
+                set_toast(mut s, "Scanning for lights…", .Info)
+            }
+        }
+        .Escape => {
+            if !s.edit_readout_key.is_empty() {
+                s.edit_readout_key.clear()
+            } else if !s.renaming_id.is_empty() {
+                s.renaming_id.clear()
+            } else if !(s.open_panel is .None) {
+                s.open_panel = .None
+            } else if s.is_inspector_open() {
+                s.inspector_open = false
+                s.inspector_pinned = false
+                s.inspector_id.clear()
+            }
+        }
+        .Tick => {
+            if s.toast_ttl > 0u64 {
+                s.toast_ttl -= 1u64
+                if s.toast_ttl == 0u64 {
+                    s.toast.clear()
+                }
+            }
+            if s.mode is .Offline && s.auto_reconnect {
+                s.offline_ticks += 1u64
+                if s.offline_ticks >= 5u64 {
+                    s.offline_ticks = 0u64
+                    s.want_connect = true
+                }
+            }
+        }
+        .DaemonReadable => {}
+        .DismissToast => {
+            s.toast.clear()
+            s.toast_ttl = 0u64
+        }
+    }
+}
+
+/// `ui.app.Runner` update callback (`mut ui.Cmds<Msg>` parameter, no return).
+pub fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    reduce(mut s, move msg)
+    if s.want_quit {
+        cmds.quit()
+    }
+}
+
+/// `ui.Scene.input_with` / `dispatch_with` callback that returns the command sink.
+priv fn step_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    reduce(mut s, move msg)
+    move cmds
+}
+
+/// Concise status line for the macOS Menu Bar Extra header.
+pub fn menu_status_summary(s: AppState) -> str {
+    let prefix: str = match s.mode {
+        .Demo => "Demo · "
+        .Offline => "Offline · "
+        .Live => ""
+    }
+    if s.blackout_active {
+        return "${prefix}Blackout"
+    }
+    let lit: str = rig_lit_text(s.desk)
+    let gst = s.desk.group.state
+    if s.desk.online_count == 0u32 {
+        "${prefix}${lit}"
+    } else {
+        "${prefix}${lit} · ${gst.brightness}% · ${gaffer.core.color.clamp_kelvin(gst.kelvin)}K"
+    }
+}
+
+/// Newline-separated saved cue names for native macOS Cue / Menu Bar menus.
+pub fn menu_cues_lines(s: AppState) -> str {
+    let out: str = ""
+    for i in 0..s.desk.scenes.len() {
+        if i > 0u64 {
+            out = "${out}\n"
+        }
+        out = "${out}${s.desk.scenes[i]}"
+    }
+    out
+}
+
+/// Index of the active cue, or -1 if none / drifted.
+pub fn active_cue_index(s: AppState) -> i32 {
+    for i in 0..s.desk.scenes.len() {
+        let name: str = s.desk.scenes[i].clone()
+        let active: bool = if s.mode is .Demo {
+            s.active_scene == name
+        } else {
+            let found: bool = false
+            for sp in s.desk.scene_previews {
+                if sp.name == name && sp.active {
+                    found = true
+                }
+            }
+            found
+        }
+        if active {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Packed flag bitmask matching `gaffer_sys_menu_sync`.
+pub fn menu_sync_flags(s: AppState) -> i32 {
+    let f: i32 = 0i32
+    if s.blackout_active { f = f | 1i32 }
+    if s.mode is .Demo { f = f | 2i32 }
+    if s.show_mini { f = f | 4i32 }
+    if s.is_inspector_open() { f = f | 8i32 }
+    if s.pro_mode { f = f | 16i32 }
+    if s.show_menubar_extra { f = f | 32i32 }
+    f
+}
+
+/// Apply a queued native macOS menu / Menu Bar Extra action code to `AppState`.
+pub fn apply_menu_action(mut s: AppState, act: i32) -> bool {
+    if act == 1i32 {
+        reduce(mut s, .Back)
+        return true
+    }
+    if act == 2i32 {
+        reduce(mut s, .ToggleBlackout)
+        return true
+    }
+    if act == 3i32 {
+        s.show_main = true
+        reduce(mut s, .OpenAddDevice)
+        return true
+    }
+    if act == 4i32 {
+        s.show_main = true
+        reduce(mut s, .OpenCreateGang)
+        return true
+    }
+    if act == 5i32 {
+        reduce(mut s, .Rescan)
+        return true
+    }
+    if act == 6i32 {
+        s.show_main = true
+        reduce(mut s, .ToggleSaveScene)
+        return true
+    }
+    if act == 7i32 {
+        s.show_main = true
+        reduce(mut s, .ToggleInspector)
+        return true
+    }
+    if act == 8i32 {
+        reduce(mut s, .ToggleMiniDesk)
+        return true
+    }
+    if act == 9i32 {
+        reduce(mut s, .ToggleProMode)
+        return true
+    }
+    if act == 10i32 {
+        s.show_main = true
+        reduce(mut s, .ToggleHandCurves)
+        return true
+    }
+    if act == 11i32 {
+        s.show_main = true
+        reduce(mut s, .TogglePrefs)
+        return true
+    }
+    if act == 12i32 {
+        if s.mode is .Demo {
+            reduce(mut s, .ExitDemo)
+        } else {
+            reduce(mut s, .EnterDemo)
+        }
+        return true
+    }
+    if act == 13i32 {
+        reduce(mut s, .ShowMainDesk)
+        return true
+    }
+    if act == 14i32 {
+        reduce(mut s, .ToggleMenuBarExtra)
+        return true
+    }
+    if act == 15i32 {
+        reduce(mut s, .QuitApp)
+        return true
+    }
+    if act >= 100i32 && act <= 200i32 {
+        let pct: u8 = (act - 100i32).to_u8()
+        reduce(mut s, .MasterPreset { pct })
+        return true
+    }
+    if act >= 1000i32 {
+        let idx: u64 = (act - 1000i32).to_u64()
+        if idx < s.desk.scenes.len() {
+            let name: str = s.desk.scenes[idx].clone()
+            reduce(mut s, .ApplyScene { name })
+            return true
+        }
+    }
+    false
+}

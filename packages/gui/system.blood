@@ -1,0 +1,41 @@
+namespace gaffer.gui
+
+// Live macOS system preferences, native Menu Bar items, and NSStatusBar Menu Bar Extra.
+
+pub extern service SystemSys {
+    priv fn accent() -> i32 = "gaffer_sys_accent";
+    priv fn dark() -> i32 = "gaffer_sys_dark";
+    priv fn reduce_motion() -> i32 = "gaffer_sys_reduce_motion";
+    priv fn menu_install() -> () = "gaffer_sys_menu_install";
+    priv fn menu_sync(status: [u8], cues: [u8], active_cue: i32, flags: i32) -> () = "gaffer_sys_menu_sync";
+    priv fn poll_action() -> i32 = "gaffer_sys_poll_action";
+    priv fn menu_teardown() -> () = "gaffer_sys_menu_teardown";
+}
+
+/// The user's live macOS accent colour as 0xRRGGBB, or `None` when unavailable.
+pub fn system_accent_rgb() -> Option<u32> needs { SystemSys } {
+    let picked = SystemSys.accent()
+    if picked < 0 { .None } else { .Some(picked.to_u32() & 0x00FFFFFFu32) }
+}
+
+/// Whether the system is in dark appearance now.
+pub fn system_is_dark() -> bool needs { SystemSys } { SystemSys.dark() != 0 }
+
+/// Whether the OS asks apps to reduce motion.
+pub fn system_reduce_motion() -> bool needs { SystemSys } { SystemSys.reduce_motion() != 0 }
+
+/// Install native macOS Desk, Cue, View menus and Menu Bar Extra.
+pub fn system_menu_install() needs { SystemSys } { SystemSys.menu_install() }
+
+/// Synchronize live rig status, cue list, and checkboxes to native macOS menus + Menu Bar Extra.
+pub fn system_menu_sync(status: str, cues_nl: str, active_cue: i32, flags: i32) needs { SystemSys } {
+    let sb: Vec<u8> = std.bytes.of_str(status)
+    let cb: Vec<u8> = std.bytes.of_str(cues_nl)
+    SystemSys.menu_sync(sb.view_of(), cb.view_of(), active_cue, flags)
+}
+
+/// Poll the next queued native macOS menu / Menu Bar Extra action code (0 if none).
+pub fn system_poll_menu_action() -> i32 needs { SystemSys } { SystemSys.poll_action() }
+
+/// Cleanly remove the NSStatusBar Menu Bar Extra before process exit.
+pub fn system_menu_teardown() needs { SystemSys } { SystemSys.menu_teardown() }

@@ -1,0 +1,25 @@
+namespace gaffer.core
+
+test "version is a semantic version string" {
+    assert !VERSION.is_empty()
+    assert VERSION.contains(".")
+}
+
+test "a cli invocation resolves end to end" {
+    let reported = gaffer.core.state.LightState.cct(true, 50, 4200)
+    let patch = gaffer.core.units.parse_patch(["+10%", "-200k"])?
+    let desired = patch.apply(reported)
+    assert desired == gaffer.core.state.LightState.cct(true, 60, 4000)
+    assert gaffer.core.color.kelvin_to_mired(desired.kelvin) == 250
+}
+
+test "a toggle of a two light group uses the aggregate" {
+    let members = [
+        gaffer.core.state.LightState.cct(true, 20, 4000),
+        gaffer.core.state.LightState.cct(false, 20, 4000)
+    ]
+    let group = gaffer.core.group.aggregate(members)
+    assert group is .Some(g) && !g.on
+    let toggled = gaffer.core.state.StatePatch.with_power(.Toggle).apply(group ?? gaffer.core.state.LightState.default())
+    assert toggled.on
+}

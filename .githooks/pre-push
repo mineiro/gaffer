@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Runs GitHub's checks before anything is pushed, plus the audit for secrets and workflow
+# mistakes, which only runs here. Skip once with `git push --no-verify`.
+set -euo pipefail
+if [ -n "$(git status --porcelain)" ]; then
+    echo "note: checking your files as they are, including uncommitted changes" >&2
+fi
+scripts/check
+scripts/audit.sh

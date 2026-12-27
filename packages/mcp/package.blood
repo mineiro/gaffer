@@ -1,0 +1,12 @@
+Package {
+    name: "gaffer.mcp"
+    version: "0.1.0"
+    entry: "gaffer.mcp.main"
+    caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
+    test_caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "gaffer.core" }
+        Dep { name: "gaffer.ipc", caps: [.Env, .Fs, .Net, .Clock, .Process] }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

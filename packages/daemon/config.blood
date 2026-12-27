@@ -1,0 +1,668 @@
+// Non-destructive TOML persistence for user intent: gangs, scenes, options,
+// tungsten tops, custom names, hidden lamps and static-endpoint devices.
+//
+// A malformed existing config is reported and then left alone: healthy=false
+// makes every routine save refuse rather than destroy the user's file.
+namespace gafferd
+
+pub struct Config {
+    pub links: Vec<gaffer.core.link.Link>,
+    pub scenes: Vec<SavedScene>,
+    pub options: gaffer.core.hand.Options,
+    pub tops: Vec<(str, u16)>,
+    pub custom_names: Vec<(str, str)>,
+    pub hidden: Vec<str>,
+    pub devices: Vec<StaticDevice>,
+    pub healthy: bool = true,
+    pub existed: bool = false,
+    pub path: str = ""
+}
+
+pub fn Config.new() -> Config {
+    Config {
+        links: Vec.new<gaffer.core.link.Link>(),
+        scenes: Vec.new<SavedScene>(),
+        options: gaffer.core.hand.Options.default(),
+        tops: Vec.new<(str, u16)>(),
+        custom_names: Vec.new<(str, str)>(),
+        hidden: Vec.new<str>(),
+        devices: Vec.new<StaticDevice>(),
+        healthy: true,
+        existed: false,
+        path: ""
+    }
+}
+
+pub fn Config.default() -> Config {
+    Config.new()
+}
+
+// ---------------------------------------------------------------------------
+// TOML reading
+// ---------------------------------------------------------------------------
+
+priv fn value_i64(v: toml.Value) -> Option<i64> {
+    match v {
+        .Int { v: n } => .Some(n),
+        .Str { v: s } => {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(s.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None
+            }
+            parsed
+        },
+        _ => .None
+    }
+}
+
+priv fn clamp_i32(n: i64) -> i32 {
+    std.num.clamp(n, -2_147_483_648i64, 2_147_483_647i64).to_i32()
+}
+
+priv fn clamp_u16(v: i64, fallback: u16) -> u16 {
+    if v <= 0i64 {
+        fallback
+    } else if v > 65535i64 {
+        65535u16
+    } else {
+        v.to_u16()
+    }
+}
+
+priv fn clamp_u8(v: i64) -> u8 {
+    std.num.clamp(v, 0i64, 100i64).to_u8()
+}
+
+priv fn parse_color_mode(raw: Option<str>) -> gaffer.core.state.ColorMode {
+    match raw {
+        .Some(s) => {
+            if std.text.eq_ignore_ascii_case(s.trim(), "hsv") { .Hsv } else { .Cct }
+        },
+        .None => .Cct
+    }
+}
+
+priv fn parse_link_mode(raw: Option<str>) -> gaffer.core.link.LinkMode {
+    match raw {
+        .Some(s) => match gaffer.core.link.LinkMode.parse(s) {
+            .Some(m) => m,
+            .None => .Offset
+        },
+        .None => .Offset
+    }
+}
+
+priv fn parse_offsets(table_opt: Option<toml.Value>) -> Vec<gaffer.core.link.LinkOffset> {
+    let out: Vec<gaffer.core.link.LinkOffset> = Vec.new()
+    let .Some(tv) = table_opt else { return out }
+    match tv {
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                let key = entries[i].key.clone()
+                match value_i64(entries[i].value.clone()) {
+                    .Some(n) => out.push(gaffer.core.link.LinkOffset {
+                        id: key,
+                        offset: clamp_i32(n)
+                    }),
+                    .None => ()
+                }
+            }
+        },
+        _ => ()
+    }
+    out
+}
+
+priv fn parse_links(root: toml.Value) -> Vec<gaffer.core.link.Link> {
+    let out: Vec<gaffer.core.link.Link> = Vec.new()
+    let .Some(items) = root.get_array("link") else { return out }
+    for item in items {
+        let mode = parse_link_mode(item.get_str("mode"))
+        let reference = item.get_str("reference")
+        let offsets = parse_offsets(item.get_table("offsets"))
+        if offsets.len() < 2u64 {
+            continue
+        }
+        let link = gaffer.core.link.Link.from_parts(mode, reference, offsets)
+        out.push(link)
+    }
+    out
+}
+
+priv fn parse_members(item: toml.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(items) = item.get_array("members") else { return out }
+    for member in items {
+        match member {
+            .Str { v: s } => {
+                if !s.is_empty() {
+                    out.push(s.clone())
+                }
+            },
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn parse_scenes(root: toml.Value) -> Vec<SavedScene> {
+    let out: Vec<SavedScene> = Vec.new()
+    let .Some(items) = root.get_array("scene") else { return out }
+    for item in items {
+        let name_raw = item.get_str("name") ?? ""
+        let name = name_raw.trim()
+        if name.is_empty() {
+            continue
+        }
+        let gangs: Vec<gaffer.core.scene.SceneGang> = Vec.new()
+        if item.get_array("gang") is .Some(gitems) {
+            for gitem in gitems {
+                let members = parse_members(gitem)
+                if members.len() < 2u64 {
+                    continue
+                }
+                let mode = parse_link_mode(gitem.get_str("mode"))
+                let level = clamp_i32(gitem.get_int("level") ?? 0i64)
+                let kelvin = gaffer.core.color.clamp_kelvin(
+                    clamp_u16(gitem.get_int("kelvin") ?? 4000i64, 4000u16)
+                )
+                let on = gitem.get_bool("on") ?? false
+                let color_mode = parse_color_mode(gitem.get_str("color_mode"))
+                let hue = std.num.min(gitem.get_int("hue") ?? 0i64, 360i64).to_u16()
+                let saturation = clamp_u8(gitem.get_int("saturation") ?? 0i64)
+                let offsets = parse_offsets(gitem.get_table("offsets"))
+                gangs.push(gaffer.core.scene.SceneGang {
+                    members: members,
+                    mode: mode,
+                    offsets: offsets,
+                    level: level,
+                    kelvin: kelvin,
+                    on: on,
+                    color_mode: color_mode,
+                    hue: hue,
+                    saturation: saturation
+                })
+            }
+        }
+        let lamps: Vec<gaffer.core.scene.SceneLamp> = Vec.new()
+        if item.get_array("lamp") is .Some(litems) {
+            for litem in litems {
+                let id = litem.get_str("id") ?? ""
+                if id.is_empty() {
+                    continue
+                }
+                let brightness = clamp_u8(litem.get_int("brightness") ?? 0i64)
+                let kelvin = gaffer.core.color.clamp_kelvin(
+                    clamp_u16(litem.get_int("kelvin") ?? 4000i64, 4000u16)
+                )
+                let on = litem.get_bool("on") ?? false
+                let color_mode = parse_color_mode(litem.get_str("color_mode"))
+                let hue = std.num.min(litem.get_int("hue") ?? 0i64, 360i64).to_u16()
+                let saturation = clamp_u8(litem.get_int("saturation") ?? 0i64)
+                lamps.push(gaffer.core.scene.SceneLamp {
+                    id: id,
+                    brightness: brightness,
+                    kelvin: kelvin,
+                    on: on,
+                    color_mode: color_mode,
+                    hue: hue,
+                    saturation: saturation
+                })
+            }
+        }
+        out.push(SavedScene {
+            name: name.clone(),
+            scene: gaffer.core.scene.Scene { gangs: gangs, lamps: lamps }
+        })
+    }
+    out
+}
+
+priv fn parse_options(root: toml.Value) -> gaffer.core.hand.Options {
+    let options = gaffer.core.hand.Options.default()
+    let .Some(table) = root.get_table("options") else { return options }
+    match table {
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                match entries[i].value {
+                    .Bool { v: on } => {
+                        let _ = options.set(entries[i].key, on)
+                    },
+                    _ => ()
+                }
+            }
+        },
+        _ => ()
+    }
+    options
+}
+
+priv fn parse_tops(root: toml.Value) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = Vec.new()
+    let .Some(table) = root.get_table("temperature") else { return out }
+    match table {
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                match value_i64(entries[i].value.clone()) {
+                    .Some(n) => {
+                        let kelvin = gaffer.core.color.clamp_kelvin(
+                            clamp_u16(n, 4000u16)
+                        )
+                        out.push((entries[i].key.clone(), kelvin))
+                    },
+                    .None => ()
+                }
+            }
+        },
+        _ => ()
+    }
+    out
+}
+
+priv fn parse_names(root: toml.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let .Some(table) = root.get_table("custom_names") else { return out }
+    match table {
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                match entries[i].value {
+                    .Str { v: s } => {
+                        let clean = gaffer.core.text.sanitize(s)
+                        if !clean.is_empty() {
+                            out.push((entries[i].key.clone(), clean))
+                        }
+                    },
+                    _ => ()
+                }
+            }
+        },
+        _ => ()
+    }
+    out
+}
+
+priv fn parse_hidden(root: toml.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(items) = root.get_array("hidden") else { return out }
+    for item in items {
+        match item {
+            .Str { v: s } => {
+                match gaffer.core.text.normalize_id(s) {
+                    .Some(id) => {
+                        if !out.contains(id) {
+                            out.push(id)
+                        }
+                    },
+                    .None => ()
+                }
+            },
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn parse_devices(root: toml.Value) -> Vec<StaticDevice> {
+    let out: Vec<StaticDevice> = Vec.new()
+    let .Some(items) = root.get_array("device") else { return out }
+    for item in items {
+        let address = (item.get_str("address") ?? "").trim()
+        if address.is_empty() {
+            continue
+        }
+        let parsed: Option<std.sys.Ipv4Addr> = try {
+            .Some(std.sys.Ipv4Addr.parse(address)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let .Some(ip) = parsed else { continue }
+        let port_raw = item.get_int("port") ?? 9123i64
+        let port: u16 = if port_raw <= 0i64 || port_raw > 65535i64 {
+            9123u16
+        } else {
+            port_raw.to_u16()
+        }
+        let name_opt = item.get_str("name")
+        let name: Option<str> = match name_opt {
+            .Some(n) => {
+                let clean = gaffer.core.text.sanitize(n)
+                if clean.is_empty() { .None } else { .Some(clean) }
+            },
+            .None => .None
+        }
+        out.push(StaticDevice { address: ip.text(), port: port, name: name })
+    }
+    out
+}
+
+/// Parse a TOML document into configuration. Unknown options and modes are
+/// tolerated; malformed syntax is an error.
+pub fn Config.parse(text: str) -> Result<Config, str> {
+    let root: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, .. } => {
+            return .Err("malformed TOML at line ${line}, column ${col}")
+        }
+    }
+    let cfg = Config.new()
+    cfg.links = parse_links(root)
+    cfg.scenes = parse_scenes(root)
+    cfg.options = parse_options(root)
+    cfg.tops = parse_tops(root)
+    cfg.custom_names = parse_names(root)
+    cfg.hidden = parse_hidden(root)
+    cfg.devices = parse_devices(root)
+    .Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Loading with health tracking
+// ---------------------------------------------------------------------------
+
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = Config.new()
+    cfg.path = path.clone()
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                std.sys.Stdio.eprintln("gafferd: cannot read config ${path}: ${kind.message()}")
+                cfg.healthy = false
+                cfg.existed = true
+                return cfg
+            }
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("gafferd: config ${path} is not UTF-8; leaving it untouched")
+            cfg.healthy = false
+            cfg.existed = true
+            return cfg
+        }
+    }
+    let .Some(text) = text_opt else {
+        cfg.existed = false
+        cfg.healthy = true
+        return cfg
+    }
+    cfg.existed = true
+    match Config.parse(text) {
+        .Ok(parsed) => {
+            let p = cfg.path.clone()
+            parsed.path = p
+            parsed.existed = true
+            parsed.healthy = true
+            parsed
+        },
+        .Err(message) => {
+            std.sys.Stdio.eprintln("gafferd: config ${path} is malformed (${message}); leaving it untouched")
+            cfg.healthy = false
+            cfg
+        }
+    }
+}
+
+pub fn World.apply_config(mut w: World, cfg: Config) {
+    w.links = cfg.links.clone()
+    w.scenes = cfg.scenes.clone()
+    w.options = cfg.options
+    w.set_tops(cfg.tops)
+    w.static_devices = cfg.devices.clone()
+    // Static devices first, then names/hidden so prefs for a configured static
+    // endpoint land on its record; discovery applies prefs via apply_lamp_prefs.
+    for i in 0..cfg.devices.len() {
+        let d = cfg.devices[i].clone()
+        let _ = w.add_static_device(d.address, d.port, d.name, 0u64)
+    }
+    for i in 0..cfg.custom_names.len() {
+        let id = cfg.custom_names[i].0.clone()
+        let name = cfg.custom_names[i].1.clone()
+        match w.find(id) {
+            .Some(idx) => w.lights[idx].custom_name = .Some(name),
+            .None => ()
+        }
+    }
+    for i in 0..cfg.hidden.len() {
+        let id = cfg.hidden[i].clone()
+        match w.find(id) {
+            .Some(idx) => w.lights[idx].hidden = true,
+            .None => ()
+        }
+    }
+    w.bump()
+}
+
+pub fn World.apply_lamp_prefs(mut w: World, cfg: Config, id: str) {
+    for i in 0..cfg.custom_names.len() {
+        if cfg.custom_names[i].0 == id {
+            w.lights[match w.find(id) { .Some(i) => i, .None => return }].custom_name =
+                .Some(cfg.custom_names[i].1.clone())
+        }
+    }
+    for i in 0..cfg.hidden.len() {
+        if cfg.hidden[i] == id {
+            match w.find(id) {
+                .Some(idx) => w.lights[idx].hidden = true,
+                .None => ()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML writing
+// ---------------------------------------------------------------------------
+
+priv fn toml_quote(s: str) -> str {
+    let out = "\""
+    for c: u32 in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 || c == 127u32 {
+            // Drop other controls: sanitized values never contain them.
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn is_bare_key(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c: u32 in s.chars() {
+        let ok = (c >= 48u32 && c <= 57u32)
+            || (c >= 65u32 && c <= 90u32)
+            || (c >= 97u32 && c <= 122u32)
+            || c == 95u32
+            || c == 45u32
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn toml_key(k: str) -> str {
+    if is_bare_key(k) {
+        k.clone()
+    } else {
+        toml_quote(k)
+    }
+}
+
+fn push_offsets(mut out: str, section: str, offsets: [gaffer.core.link.LinkOffset]) {
+    if offsets.len() == 0u64 {
+        return
+    }
+    out.push("\n[${section}]\n")
+    for i in 0..offsets.len() {
+        out.push("${toml_key(offsets[i].id)} = ${offsets[i].offset}\n")
+    }
+}
+
+pub fn Config.to_toml(c: Config) -> str {
+    let out = "# gaffer — written by the daemon, safe to edit by hand.\n"
+    out.push("# Gangs: which lamps move together, and the brightness difference\n")
+    out.push("# each keeps from the gang's level. Scenes: whole-desk snapshots,\n")
+    out.push("# stored as that same topology rather than as flat brightnesses.\n")
+    out.push("# Options: what is switched on (`gaffer option` lists them all).\n")
+    out.push("# Temperature: each lamp's own white, kept while tungsten warms it.\n")
+    out.push("# Custom names, hidden lamps and static-endpoint devices live here too.\n")
+    if c.hidden.len() > 0u64 {
+        out.push("\nhidden = [")
+        for i in 0..c.hidden.len() {
+            if i > 0u64 {
+                out.push(", ")
+            }
+            out.push(toml_quote(c.hidden[i]))
+        }
+        out.push("]\n")
+    }
+
+    for i in 0..c.links.len() {
+        let link = c.links[i].clone()
+        if link.len() < 2u64 {
+            continue
+        }
+        out.push("\n[[link]]\n")
+        out.push("mode = ${toml_quote(link.mode.as_str())}\n")
+        if !link.reference().is_empty() {
+            out.push("reference = ${toml_quote(link.reference())}\n")
+        }
+        let offsets = link.offsets()
+        let section = "link.offsets"
+        push_offsets(mut out, section, offsets)
+    }
+
+    for i in 0..c.scenes.len() {
+        let saved = c.scenes[i].clone()
+        out.push("\n[[scene]]\n")
+        out.push("name = ${toml_quote(saved.name)}\n")
+        let scene = saved.scene
+        for gi in 0..scene.gangs.len() {
+            let gang = scene.gangs[gi].clone()
+            out.push("\n[[scene.gang]]\n")
+            out.push("members = [")
+            for mi in 0..gang.members.len() {
+                if mi > 0u64 {
+                    out.push(", ")
+                }
+                out.push(toml_quote(gang.members[mi]))
+            }
+            out.push("]\n")
+            out.push("mode = ${toml_quote(gang.mode.as_str())}\n")
+            out.push("level = ${gang.level}\n")
+            out.push("kelvin = ${gang.kelvin}\n")
+            out.push("on = ${if gang.on { "true" } else { "false" }}\n")
+            out.push("color_mode = ${toml_quote(if gang.color_mode is gaffer.core.state.ColorMode.Hsv { "hsv" } else { "cct" })}\n")
+            out.push("hue = ${gang.hue}\n")
+            out.push("saturation = ${gang.saturation}\n")
+            let section = "scene.gang.offsets"
+            push_offsets(mut out, section, gang.offsets)
+        }
+        for li in 0..scene.lamps.len() {
+            let lamp = scene.lamps[li].clone()
+            out.push("\n[[scene.lamp]]\n")
+            out.push("id = ${toml_quote(lamp.id)}\n")
+            out.push("brightness = ${lamp.brightness}\n")
+            out.push("kelvin = ${lamp.kelvin}\n")
+            out.push("on = ${if lamp.on { "true" } else { "false" }}\n")
+            out.push("color_mode = ${toml_quote(if lamp.color_mode is gaffer.core.state.ColorMode.Hsv { "hsv" } else { "cct" })}\n")
+            out.push("hue = ${lamp.hue}\n")
+            out.push("saturation = ${lamp.saturation}\n")
+        }
+    }
+
+    let on_options: Vec<(str, bool)> = Vec.new()
+    for pair in c.options.iter() {
+        if pair.1 {
+            on_options.push(pair.clone())
+        }
+    }
+    if on_options.len() > 0u64 {
+        out.push("\n[options]\n")
+        for i in 0..on_options.len() {
+            out.push("${toml_key(on_options[i].0)} = true\n")
+        }
+    }
+    if c.tops.len() > 0u64 {
+        out.push("\n[temperature]\n")
+        for i in 0..c.tops.len() {
+            out.push("${toml_key(c.tops[i].0)} = ${c.tops[i].1}\n")
+        }
+    }
+    if c.custom_names.len() > 0u64 {
+        out.push("\n[custom_names]\n")
+        for i in 0..c.custom_names.len() {
+            out.push("${toml_key(c.custom_names[i].0)} = ${toml_quote(c.custom_names[i].1)}\n")
+        }
+    }
+    for i in 0..c.devices.len() {
+        let d = c.devices[i].clone()
+        out.push("\n[[device]]\n")
+        out.push("address = ${toml_quote(d.address)}\n")
+        out.push("port = ${d.port}\n")
+        match d.name {
+            .Some(n) => out.push("name = ${toml_quote(n)}\n"),
+            .None => ()
+        }
+    }
+    out
+}
+
+/// Write the config atomically, creating parent directories as needed.
+pub fn Config.save(path: str, c: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !c.healthy {
+        return
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match parent_opt {
+        .Some(dir) => {
+            if !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        },
+        .None => ()
+    }
+    let text = Config.to_toml(c)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Save only when the original config was healthy; a malformed file is never
+/// overwritten by routine daemon saves.
+pub fn Config.save_if_healthy(c: Config) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !c.healthy {
+        std.sys.Stdio.eprintln("gafferd: leaving malformed config ${c.path} untouched")
+        return false
+    }
+    let path = c.path.clone()
+    try {
+        Config.save(path, c)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("gafferd: could not save config ${path}: ${kind.message()}")
+            false
+        }
+    }
+}

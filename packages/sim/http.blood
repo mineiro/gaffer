@@ -1,0 +1,248 @@
+/// HTTP request parsing, response framing and the Elgato + `/_sim` request router.
+namespace gaffer.sim
+
+/// One parsed HTTP request (headers case-insensitive, one request per connection).
+pub struct HttpRequest {
+    method: str
+    path: str
+    content_length: u64
+    body: str
+}
+
+/// Outcome of trying to parse an HTTP request from a byte buffer.
+pub enum HttpParse {
+    Incomplete
+    Invalid
+    Complete { request: HttpRequest, consumed: u64 }
+}
+
+/// A reply to serialise with HTTP/1.1 framing.
+pub struct HttpReply {
+    status: u16
+    body: str
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+/// Serialise one JSON reply with Content-Length and a clean close.
+pub fn build_http_response(status: u16, body: str) -> str {
+    "HTTP/1.1 $status ${reason_phrase(status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Parse a complete HTTP/1.1 request whose head ends in `\r\n\r\n`.
+pub fn parse_http(buf: [u8]) -> HttpParse {
+    let marker = std.bytes.find(buf, 0, buf.len(), b"\r\n\r\n")
+    if marker == buf.len() {
+        return .Incomplete
+    }
+    let header_text = try {
+        std.text.from_utf8_slice(buf[0..marker])?
+    } catch {
+        std.Malformed { .. } => return .Invalid,
+    }
+    let lines = header_text.split("\r\n")
+    if lines.len() == 0 {
+        return .Invalid
+    }
+    let parts = lines[0].split_whitespace()
+    if parts.len() < 3 {
+        return .Invalid
+    }
+    let method = parts[0].clone()
+    let path = parts[1].clone()
+    let content_length = 0u64
+    let i = 1
+    while i < lines.len() {
+        let line = lines[i]
+        if !line.is_empty() {
+            let pair = try {
+                line.split_once(":")?
+            } catch {
+                std.NotFound { .. } => return .Invalid,
+            }
+            let key = pair.before.trim()
+            if std.text.eq_ignore_ascii_case(key, "content-length") {
+                let value = pair.after.trim()
+                let n = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    std.Malformed { .. } => return .Invalid,
+                    std.Overflow {} => return .Invalid,
+                }
+                if n > 1048576u64 {
+                    return .Invalid
+                }
+                content_length = n
+            }
+        }
+        i += 1
+    }
+    let body_start = marker + 4
+    if buf.len() < body_start + content_length {
+        return .Incomplete
+    }
+    let body_end = body_start + content_length
+    let body = try {
+        std.text.from_utf8_slice(buf[body_start..body_end])?
+    } catch {
+        std.Malformed { .. } => return .Invalid,
+    }
+    .Complete {
+        request: HttpRequest {
+            method: method,
+            path: path,
+            content_length: content_length,
+            body: body,
+        },
+        consumed: body_end,
+    }
+}
+
+priv fn strip_query(path: str) -> str {
+    let parts = path.split("?")
+    parts[0].clone()
+}
+
+priv fn reply(status: u16, body: str) -> HttpReply {
+    HttpReply { status: status, body: body.clone() }
+}
+
+priv fn method_not_allowed() -> HttpReply {
+    reply(405, error_json("method_not_allowed"))
+}
+
+priv fn not_found() -> HttpReply {
+    reply(404, error_json("not_found"))
+}
+
+/// Route one request to a simulated device, mutating its state and logging writes.
+pub fn handle_request(mut state: SimState, device_index: u64, req: HttpRequest) -> HttpReply needs { std.sys.Clock, std.sys.Fs } {
+    if device_index >= state.devices.len() {
+        return reply(404, error_json("unknown_device"))
+    }
+    let method = req.method
+    let path = strip_query(req.path)
+
+    if path == "/_sim/offline" {
+        if method != "POST" {
+            return method_not_allowed()
+        }
+        state.devices[device_index].online = false
+        return reply(200, online_json(false))
+    }
+    if path == "/_sim/online" {
+        if method != "POST" {
+            return method_not_allowed()
+        }
+        state.devices[device_index].online = true
+        return reply(200, online_json(true))
+    }
+    if path == "/_sim/external" {
+        if method != "PUT" {
+            return method_not_allowed()
+        }
+        let ok = apply_external_json(mut state.devices[device_index], req.body)
+        if !ok {
+            return reply(400, error_json("invalid_json"))
+        }
+        return reply(200, lights_json(state.devices[device_index]))
+    }
+    if path == "/_sim/battery" {
+        if method != "PUT" {
+            return method_not_allowed()
+        }
+        if state.devices[device_index].kind != .KeyLightMini {
+            return not_found()
+        }
+        let ok = apply_battery_json(mut state.devices[device_index], req.body)
+        if !ok {
+            return reply(400, error_json("invalid_json"))
+        }
+        return reply(200, battery_info_json(state.devices[device_index]))
+    }
+    if path == "/_sim/stats" {
+        if method != "GET" {
+            return method_not_allowed()
+        }
+        return reply(200, stats_json(state.devices[device_index]))
+    }
+
+    if !path.starts_with("/elgato/") {
+        return not_found()
+    }
+    if !state.devices[device_index].online {
+        return reply(503, error_json("offline"))
+    }
+
+    if path == "/elgato/accessory-info" {
+        if method != "GET" {
+            return method_not_allowed()
+        }
+        return reply(200, accessory_info_json(state.devices[device_index]))
+    }
+    if path == "/elgato/lights" {
+        if method == "GET" {
+            state.devices[device_index].reads += 1
+            log_read_event(state, state.devices[device_index])
+            return reply(200, lights_json(state.devices[device_index]))
+        }
+        if method == "PUT" {
+            let applied = apply_lights_json(mut state.devices[device_index], req.body)
+            if applied is .Invalid {
+                return reply(400, error_json("invalid_json"))
+            }
+            state.devices[device_index].writes += 1
+            log_write_event(state, state.devices[device_index])
+            if state.latency_ms > 0 {
+                std.sys.Clock.sleep(std.time.millis(state.latency_ms.to_i64()))
+            }
+            return reply(200, lights_json(state.devices[device_index]))
+        }
+        return method_not_allowed()
+    }
+    if path == "/elgato/lights/settings" {
+        if method == "GET" {
+            return reply(200, settings_json(state.devices[device_index]))
+        }
+        if method == "PUT" {
+            let outcome = apply_settings_json(mut state.devices[device_index], req.body)
+            if outcome is .Invalid {
+                return reply(400, error_json("invalid_json"))
+            }
+            if outcome is .Rejected {
+                return reply(400, errors_json("battery.bypass", "Battery bypass requires AC power"))
+            }
+            return reply(200, settings_json(state.devices[device_index]))
+        }
+        return method_not_allowed()
+    }
+    if path == "/elgato/identify" {
+        if method != "POST" {
+            return method_not_allowed()
+        }
+        state.devices[device_index].identifies += 1
+        log_identify_event(state, state.devices[device_index])
+        return reply(200, "{}")
+    }
+    if path == "/elgato/battery-info" {
+        if method != "GET" {
+            return method_not_allowed()
+        }
+        if state.devices[device_index].kind != .KeyLightMini {
+            return not_found()
+        }
+        return reply(200, battery_info_json(state.devices[device_index]))
+    }
+    not_found()
+}

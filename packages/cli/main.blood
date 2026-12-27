@@ -1,0 +1,993 @@
+/// gaffer — command-line control for the gaffer daemon.
+namespace gaffer.cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_main()
+    }
+}
+
+priv fn out(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn one_line(message: str) -> str {
+    let line: str = first_line(message).trim().clone()
+    if line.is_empty() {
+        "unknown error"
+    } else {
+        line
+    }
+}
+
+priv fn ipc_err(e: gaffer.ipc.IpcError) -> CliError {
+    err(gaffer.ipc.IpcError.message(e))
+}
+
+priv fn connect_client(sock: str) -> gaffer.ipc.Client needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process
+} fails { CliError } {
+    try {
+        gaffer.ipc.Client.connect_or_start(sock)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+}
+
+priv fn connect_existing(sock: str) -> gaffer.ipc.Client needs {
+    std.sys.Net,
+    std.sys.Unix
+} fails { CliError } {
+    try {
+        gaffer.ipc.Client.connect(sock)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+}
+
+priv fn fetch_desk(
+    mut c: gaffer.ipc.Client,
+    include_hidden: bool,
+) -> gaffer.ipc.DeskSnapshot needs { std.sys.Net } fails { CliError } {
+    try {
+        gaffer.ipc.Client.get_desk(mut c, include_hidden)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+}
+
+priv fn cmd_list(sock: str, json: bool, all: bool) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let desk = fetch_desk(mut c, all)?
+    if json {
+        let text: str = lights_json(desk)
+        let _ = out("${text}\n")
+    } else if use_color() {
+        let _ = out(table_styled(desk, true))
+    } else {
+        let _ = out(table(desk))
+    }
+}
+
+priv fn cmd_set(
+    sock: str,
+    alone: bool,
+    selector: str,
+    tokens: Vec<str>,
+    patch: gaffer.core.state.StatePatch,
+) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process
+} fails { CliError } {
+    let _ = tokens
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    if alone {
+        let desk = fetch_desk(mut c, true)?
+        let selector_obj = gaffer.core.selector.Selector.parse(selector)
+        let matches: Vec<gaffer.ipc.LightView> = []
+        for light in desk.lights {
+            if !light.is_group && selector_obj.matches(light.id, light.name) {
+                matches.push(light.clone())
+            }
+        }
+        if matches.is_empty() {
+            fail err("no light matches `${selector}`")
+        }
+        if matches.len() > 1 {
+            fail err("`--alone` needs a selector matching one light; matched ${matches.len()}")
+        }
+        let light = matches[0].clone()
+        if light.gang.is_none() {
+            fail err("`${light.name}` is not in a gang")
+        }
+        let next = patch.apply(light.state)
+        let _ = try {
+            gaffer.ipc.Client.set_brightness_alone(mut c, light.id, next.brightness)?
+        } catch {
+            e => fail ipc_err(e)
+        }
+        return
+    }
+    let payload: gaffer.ipc.ResponsePayload = try {
+        gaffer.ipc.Client.call(mut c, .ApplyPatch {
+            selector: selector.clone(),
+            patch: patch
+        })?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    match payload {
+        .Matched { ids, .. } => {
+            if ids.is_empty() {
+                fail err("no light matches `${selector}`")
+            }
+        },
+        .Desk { .. } => (),
+        .Unit => (),
+        _ => fail err("unexpected response from daemon")
+    }
+}
+
+priv fn cmd_identify(sock: str, selector: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let ids: Vec<str> = try {
+        gaffer.ipc.Client.identify(mut c, selector)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    if ids.is_empty() {
+        fail err("no light matches `${selector}`")
+    }
+}
+
+priv fn cmd_info(sock: str, selector: str, json: bool) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let desk = fetch_desk(mut c, false)?
+    let selector_obj = gaffer.core.selector.Selector.parse(selector)
+    let matched: Vec<gaffer.ipc.LightView> = []
+    for light in desk.lights {
+        if !light.is_group && selector_obj.matches(light.id, light.name) {
+            matched.push(light.clone())
+        }
+    }
+    if matched.is_empty() {
+        fail err("no light matches `${selector}`")
+    }
+    if json {
+        let text: str = info_json(matched)
+        let _ = out("${text}\n")
+    } else {
+        let color: bool = use_color()
+        let text: str = ""
+        for i in 0..matched.len() {
+            if i > 0 {
+                text.push("\n")
+            }
+            if color {
+                text.push(info_text_styled(matched[i], true))
+            } else {
+                text.push(info_text(matched[i]))
+            }
+        }
+        let _ = out(text)
+    }
+}
+
+priv fn cmd_settings(sock: str, args: SettingsArgs) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let base: gaffer.core.settings.LightSettings = try {
+        gaffer.ipc.Client.get_settings(mut c, args.selector)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    let settings: gaffer.core.settings.LightSettings = if args.has_edit() {
+        let patch = gaffer.core.settings.SettingsPatch.empty()
+        if args.power_on is .Some(v) {
+            patch.power_on_behavior = .Some(v)
+        }
+        if args.default_brightness is .Some(v) {
+            patch.power_on_brightness = .Some(v)
+        }
+        if args.default_kelvin is .Some(v) {
+            patch.power_on_kelvin = .Some(v)
+        }
+        if args.studio_mode is .Some(v) {
+            patch.bypass_battery = .Some(v)
+        }
+        let energy_touched: bool = args.energy_saving.is_some()
+            || args.min_battery.is_some()
+            || args.disable_wifi_on_low.is_some()
+        if energy_touched {
+            let energy = base.energy_saving
+            if args.energy_saving is .Some(v) {
+                energy.enabled = v
+            }
+            if args.min_battery is .Some(v) {
+                energy.minimum_battery_level = v
+            }
+            if args.disable_wifi_on_low is .Some(v) {
+                energy.disable_wifi = v
+            }
+            patch.energy_saving = .Some(energy)
+        }
+        if args.wifi_led is .Some(n) {
+            let color: str = if base.wifi_led is .Some(led) {
+                led.color.clone()
+            } else {
+                "#ffffff"
+            }
+            patch.wifi_led = .Some(gaffer.core.settings.LedIndicator {
+                brightness: n,
+                color: color
+            })
+        }
+        try {
+            gaffer.ipc.Client.update_settings(mut c, args.selector, move patch)?
+        } catch {
+            e => fail ipc_err(e)
+        }
+    } else {
+        base
+    }
+    if args.json {
+        let text: str = settings_json(settings)
+        let _ = out("${text}\n")
+    } else if use_color() {
+        let _ = out(settings_text_styled(settings, true))
+    } else {
+        let _ = out(settings_text(settings))
+    }
+}
+
+priv fn cmd_link(sock: str, mirror: bool, selectors: Vec<str>) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let saved_selectors = selectors.clone()
+    let desk: gaffer.ipc.DeskSnapshot = try {
+        gaffer.ipc.Client.link(mut c, selectors.clone(), mirror)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    let selector_objs: Vec<gaffer.core.selector.Selector> = []
+    for s in saved_selectors {
+        selector_objs.push(gaffer.core.selector.Selector.parse(s))
+    }
+    let names: Vec<str> = []
+    for light in desk.lights {
+        if light.is_group {
+            continue
+        }
+        let hit: bool = false
+        for sel in selector_objs {
+            if sel.matches(light.id, light.name) {
+                hit = true
+            }
+        }
+        if hit {
+            names.push(light.name.clone())
+        }
+    }
+    if names.is_empty() {
+        let _ = out("ganged lights\n")
+    } else {
+        let joined: str = std.text.join(names, ", ")
+        let count: u64 = names.len()
+        let _ = out("ganged ${plural(count, "light", "lights")}: ${joined}\n")
+    }
+}
+
+priv fn cmd_link_list(sock: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let desk = fetch_desk(mut c, false)?
+    if use_color() {
+        let _ = out(links_text_styled(desk, true))
+    } else {
+        let _ = out(links_text(desk))
+    }
+}
+
+priv fn cmd_link_mode(sock: str, selector: str, mode: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let _ = try {
+        gaffer.ipc.Client.set_link_mode(mut c, selector, mode)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    let _ = out("link mode: ${mode}\n")
+}
+
+priv fn cmd_link_level(
+    sock: str,
+    selector: str,
+    level: Option<i32>,
+) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    match level {
+        .Some(value) => {
+            let _ = try {
+                gaffer.ipc.Client.set_link_level(mut c, selector, value)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let _ = out("link level: ${value}\n")
+        },
+        .None => {
+            let current: i32 = try {
+                gaffer.ipc.Client.get_link_level(mut c, selector)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let _ = out("${current}\n")
+        }
+    }
+}
+
+priv fn cmd_unlink(sock: str, selector: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let desk = fetch_desk(mut c, true)?
+    let selector_obj = gaffer.core.selector.Selector.parse(selector)
+    let count: u64 = 0
+    for light in desk.lights {
+        if !light.is_group && light.gang.is_some() && selector_obj.matches(light.id, light.name) {
+            count += 1
+        }
+    }
+    let _ = try {
+        gaffer.ipc.Client.unlink(mut c, selector)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    if count == 0 {
+        fail err("`${selector}` matched no ganged light")
+    }
+    let _ = out("unganged ${plural(count, "light", "lights")}\n")
+}
+
+priv fn cmd_scene(sock: str, action: SceneAction) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    match action {
+        .List { json } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let desk = fetch_desk(mut c, false)?
+            if json {
+                let text: str = if desk.scenes.is_empty() && desk.scene_previews.is_empty() {
+                    scenes_json(desk.scenes)
+                } else {
+                    scene_listing_json(desk)
+                }
+                let _ = out("${text}\n")
+            } else if desk.scenes.is_empty() && desk.scene_previews.is_empty() {
+                std.sys.Stdio.eprintln(
+                    "gaffer: no scenes saved yet — `gaffer scene save <name>` makes one"
+                )
+            } else if use_color() {
+                let _ = out(scenes_text_styled(desk, true))
+            } else {
+                let _ = out(scenes_text(desk))
+            }
+        },
+        .Save { name } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let _ = try {
+                gaffer.ipc.Client.save_scene(mut c, name)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let _ = out("saved scene `${name}`\n")
+        },
+        .Apply { name } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let _ = try {
+                gaffer.ipc.Client.apply_scene(mut c, name)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+        },
+        .Delete { name } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let _ = try {
+                gaffer.ipc.Client.delete_scene(mut c, name)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let _ = out("forgot scene `${name}`\n")
+        }
+    }
+}
+
+priv fn cmd_back(sock: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let outcome: gaffer.ipc.BackOutcome = try {
+        gaffer.ipc.Client.back(mut c)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    if !outcome.moved {
+        fail err("nothing to go back to")
+    }
+}
+
+priv fn cmd_blackout(sock: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch.with_power(.Off)
+    let _ = try {
+        gaffer.ipc.Client.apply_patch(mut c, "all", patch)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    let _ = out("blackout — all lights off; `gaffer back` restores the exact lit lights\n")
+}
+
+priv fn cmd_option(
+    sock: str,
+    name: Option<str>,
+    state: Option<bool>,
+    json: bool,
+) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let desk = fetch_desk(mut c, false)?
+    let options = desk.options
+    match name {
+        .None => {
+            if json {
+                let text: str = options_json(options)
+                let _ = out("${text}\n")
+            } else if use_color() {
+                let _ = out(options_text_styled(options, true))
+            } else {
+                let _ = out(options_text(options))
+            }
+        },
+        .Some(option_name) => {
+            match state {
+                .Some(on) => {
+                    let _ = try {
+                        gaffer.ipc.Client.set_option(mut c, option_name, on)?
+                    } catch {
+                        e => fail ipc_err(e)
+                    }
+                },
+                .None => {
+                    let value: bool = options.get(option_name) ?? false
+                    if json {
+                        let _ = out(if value { "true\n" } else { "false\n" })
+                    } else {
+                        let _ = out(if value { "on\n" } else { "off\n" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cmd_rescan(sock: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let _ = try {
+        gaffer.ipc.Client.rescan(mut c)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+}
+
+priv fn cmd_refresh(sock: str, selector: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let _ = try {
+        gaffer.ipc.Client.refresh(mut c, selector)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+}
+
+priv fn cmd_device(sock: str, command: Command) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    match command {
+        .DeviceAdd { address, port, name } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let _ = try {
+                gaffer.ipc.Client.add_device(mut c, address, port, name)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let suffix: str = match name {
+                .Some(n) => " (${n})",
+                .None => ""
+            }
+            let _ = out("added device ${address}:${port}${suffix}\n")
+        },
+        .DeviceRemove { selector } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let _ = try {
+                gaffer.ipc.Client.remove_device(mut c, selector)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let _ = out("removed device\n")
+        },
+        .DeviceRename { selector, name } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let _ = try {
+                gaffer.ipc.Client.rename_device(mut c, selector, name)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let _ = out("renamed device to `${name}`\n")
+        },
+        .DeviceHide { selector, hidden } => {
+            let c = connect_client(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let _ = try {
+                gaffer.ipc.Client.set_hidden(mut c, selector, hidden)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            if hidden {
+                let _ = out("hid device\n")
+            } else {
+                let _ = out("unhid device\n")
+            }
+        },
+        _ => fail err("unexpected device command")
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum WatchFlow {
+    Stop,
+    Reconnect
+}
+
+priv fn render_watch_mode(mode: WatchMode, desk: gaffer.ipc.DeskSnapshot) -> str {
+    match mode {
+        .Human => line(desk),
+        .Waybar => waybar(desk),
+        .Sketchybar => sketchybar(desk),
+        .Json => lights_json_compact(desk)
+    }
+}
+
+priv fn watch_events(
+    mut sub: gaffer.ipc.Subscription,
+    mode: WatchMode,
+    initial: str,
+) -> WatchFlow needs { std.sys.Net, std.sys.Stdio } fails { CliError } {
+    let previous: str = initial.clone()
+    let running: bool = true
+    let flow: WatchFlow = .Stop
+    while running {
+        let event: gaffer.ipc.Event = try {
+            gaffer.ipc.Subscription.next_event(mut sub)?
+        } catch {
+            e => fail ipc_err(e)
+        }
+        match event {
+            .Snapshot { desk } => {
+                let rendered: str = render_watch_mode(mode, desk)
+                if rendered != previous {
+                    if !out("${rendered}\n") {
+                        flow = .Stop
+                        running = false
+                    } else {
+                        previous = rendered
+                    }
+                }
+            },
+            .Error { message } => {
+                std.sys.Stdio.eprintln("gaffer: watch: ${one_line(message)}")
+            },
+            .Shutdown => {
+                flow = .Reconnect
+                running = false
+            }
+        }
+    }
+    flow
+}
+
+priv fn watch_session(
+    sock: str,
+    mode: WatchMode,
+    once: bool,
+    allow_start: bool,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let (sub, desk) = try {
+        gaffer.ipc.Subscription.connect(sock)?
+    } catch {
+        e => {
+            if allow_start {
+                let started: bool = try {
+                    let c = gaffer.ipc.Client.connect_or_start(sock)?
+                    gaffer.ipc.Client.close(move c)
+                    true
+                } catch {
+                    start_error => fail ipc_err(start_error)
+                }
+                if started {
+                    return true
+                }
+            }
+            if once {
+                fail ipc_err(e)
+            }
+            return true
+        }
+    }
+    let rendered: str = render_watch_mode(mode, desk)
+    if !out("${rendered}\n") {
+        gaffer.ipc.Subscription.close(move sub)
+        return false
+    }
+    if once {
+        gaffer.ipc.Subscription.close(move sub)
+        return false
+    }
+    let flow: WatchFlow = try {
+        watch_events(mut sub, mode, rendered)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("gaffer: watch: ${one_line(e.msg)}; reconnecting")
+            gaffer.ipc.Subscription.close(move sub)
+            return true
+        }
+    }
+    gaffer.ipc.Subscription.close(move sub)
+    match flow {
+        .Stop => false,
+        .Reconnect => true
+    }
+}
+
+priv fn cmd_watch(sock: str, mode: WatchMode, once: bool) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    std.sys.Process.ignore_sigpipe()
+    let allow_start: bool = true
+    let running: bool = true
+    while running {
+        let next: bool = watch_session(sock, mode, once, allow_start)?
+        allow_start = false
+        running = next
+        if running {
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+}
+
+priv fn daemon_is_running(sock: str) -> bool needs {
+    std.sys.Net,
+    std.sys.Unix
+} {
+    let c: gaffer.ipc.Client = try {
+        gaffer.ipc.Client.connect(sock)?
+    } catch {
+        gaffer.ipc.IpcError.NotRunning { .. } => return false,
+        gaffer.ipc.IpcError.ConnectFailed { .. } => return false,
+        gaffer.ipc.IpcError.Io { .. } => return false,
+        gaffer.ipc.IpcError.Protocol { .. } => return false,
+        gaffer.ipc.IpcError.Remote { .. } => return false,
+        gaffer.ipc.IpcError.Closed => return false
+    }
+    gaffer.ipc.Client.close(move c)
+    true
+}
+
+priv fn cmd_daemon(sock: str, action: DaemonAction) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    match action {
+        .Socket => {
+            let _ = out("${sock}\n")
+        },
+        .Status => {
+            if !daemon_is_running(sock) {
+                fail err("gafferd is not running at ${sock}")
+            }
+            let c = connect_existing(sock)?
+            defer gaffer.ipc.Client.close(move c)
+            let info: gaffer.ipc.VersionInfo = try {
+                gaffer.ipc.Client.get_version(mut c)?
+            } catch {
+                e => fail ipc_err(e)
+            }
+            let _ = out(daemon_text(info, sock))
+        },
+        .Start => {
+            if daemon_is_running(sock) {
+                let _ = out("gafferd is already running\n")
+                return
+            }
+            let c = connect_client(sock)?
+            gaffer.ipc.Client.close(move c)
+            let _ = out("started gafferd\n")
+        },
+        .Stop => {
+            if !daemon_is_running(sock) {
+                fail err("gafferd is not running at ${sock}")
+            }
+            let c = connect_existing(sock)?
+            let started_shutdown: bool = try {
+                gaffer.ipc.Client.shutdown(mut c)?
+                true
+            } catch {
+                e => {
+                    gaffer.ipc.Client.close(move c)
+                    fail ipc_err(e)
+                }
+            }
+            let _ = started_shutdown
+            gaffer.ipc.Client.close(move c)
+            let _ = out("stopped gafferd\n")
+        }
+    }
+}
+
+priv fn cmd_version(sock: str, json: bool) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    let c = connect_client(sock)?
+    defer gaffer.ipc.Client.close(move c)
+    let info: gaffer.ipc.VersionInfo = try {
+        gaffer.ipc.Client.get_version(mut c)?
+    } catch {
+        e => fail ipc_err(e)
+    }
+    let cli_version: str = gaffer.core.VERSION
+    if json {
+        let text: str = version_json(cli_version, info)
+        let _ = out("${text}\n")
+    } else {
+        let _ = out(version_text(cli_version, info, sock))
+    }
+}
+
+priv fn run_command(command: Command, sock: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} fails { CliError } {
+    match command {
+        .Help { topic } => {
+            let _ = out(help_text(topic))
+        },
+        .CliVersion => {
+            let _ = out("gaffer ${gaffer.core.VERSION}\n")
+        },
+        .List { json, all } => cmd_list(sock, json, all)?,
+        .Set { alone, selector, tokens, patch } => {
+            cmd_set(sock, alone, selector, tokens, patch)?
+        },
+        .Identify { selector } => cmd_identify(sock, selector)?,
+        .Info { selector, json } => cmd_info(sock, selector, json)?,
+        .Settings { args } => cmd_settings(sock, args)?,
+        .Link { mirror, selectors } => cmd_link(sock, mirror, selectors)?,
+        .LinkList => cmd_link_list(sock)?,
+        .LinkMode { selector, mode } => cmd_link_mode(sock, selector, mode)?,
+        .LinkLevel { selector, level } => cmd_link_level(sock, selector, level)?,
+        .Unlink { selector } => cmd_unlink(sock, selector)?,
+        .Scene { action } => cmd_scene(sock, action)?,
+        .Back => cmd_back(sock)?,
+        .Blackout => cmd_blackout(sock)?,
+        .Option { name, state, json } => cmd_option(sock, name, state, json)?,
+        .Rescan => cmd_rescan(sock)?,
+        .Refresh { selector } => cmd_refresh(sock, selector)?,
+        .DeviceAdd { .. } | .DeviceRemove { .. } | .DeviceRename { .. }
+            | .DeviceHide { .. } => cmd_device(sock, command)?,
+        .Watch { mode, once } => cmd_watch(sock, mode, once)?,
+        .Daemon { action } => cmd_daemon(sock, action)?,
+        .Version { json } => cmd_version(sock, json)?,
+        .Completions { shell } => {
+            let _ = out(completions(shell))
+        }
+    }
+}
+
+pub fn run_main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio
+} {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let code: u8 = try {
+        let parsed: Parsed = parse_args(args.view_of())?
+        let sock: str = match parsed.socket {
+            .Some(path) => path,
+            .None => gaffer.ipc.default_socket_path()
+        }
+        run_command(parsed.command, sock)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("gaffer: ${one_line(e.msg)}")
+            1
+        }
+    }
+    code
+}

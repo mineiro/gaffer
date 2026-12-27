@@ -1,0 +1,1580 @@
+namespace gaffer.cli
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+priv fn sample_gang() -> gaffer.ipc.GangView {
+    gaffer.ipc.GangView {
+        mode: "offset",
+        reference: "AA:BB:CC:DD:EE:FF",
+        members: [
+            gaffer.core.link.LinkOffset { id: "AA:BB:CC:DD:EE:FF", offset: 0 },
+            gaffer.core.link.LinkOffset { id: "11:22:33:44:55:66", offset: -7 }
+        ]
+    }
+}
+
+priv fn sample_light() -> gaffer.ipc.LightView {
+    let base = gaffer.ipc.LightView.empty_group()
+    gaffer.ipc.LightView {
+        id: "11:22:33:44:55:66",
+        name: "Desk Left",
+        device_name: "Elgato Key Light MK.2",
+        model: "Key Light MK.2",
+        firmware: "1.0.4",
+        firmware_build: 199,
+        serial_number: "SN-123",
+        address: "192.168.1.20:9123",
+        board_type: 205,
+        kind: .KeyLightMk2,
+        capabilities: gaffer.core.accessory.capabilities_for_board(205),
+        online: true,
+        online_count: 1,
+        state: gaffer.core.state.LightState.cct(true, 42, 4200),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 1,
+        gang: .Some(sample_gang()),
+        wifi: .Some(gaffer.core.settings.WifiInfo {
+            ssid: "Desk",
+            frequency_mhz: 5180,
+            rssi: -48
+        }),
+        battery: .None,
+        power_info: .Some(gaffer.core.settings.PowerInfo {
+            operation_mode: 1,
+            maximum_brightness: 100,
+            maximum_lumen: 120
+        }),
+        remote_info: .Some(gaffer.core.settings.RemoteInfo {
+            paired: true,
+            pairing_status: 2,
+            broadcast_mode: 1
+        }),
+        settings: .Some(gaffer.core.settings.LightSettings.default()),
+        ..base
+    }
+}
+
+priv fn mini_light() -> gaffer.ipc.LightView {
+    let base = sample_light()
+    gaffer.ipc.LightView {
+        id: "00:00:5E:00:53:03",
+        name: "Desk Mini",
+        device_name: "Elgato Key Light Mini",
+        model: "Key Light Mini",
+        firmware: "1.0.3",
+        firmware_build: 195,
+        serial_number: "SN-MINI",
+        address: "192.168.1.22:9123",
+        board_type: 202,
+        kind: .KeyLightMini,
+        capabilities: gaffer.core.accessory.capabilities_for_board(202),
+        gang: .None,
+        battery: .Some(gaffer.core.settings.BatteryInfo {
+            power_source: 2,
+            level_hundredths: 7800,
+            status: 1,
+            current_battery_voltage_mv: 3980,
+            input_charge_voltage_mv: 5000,
+            input_charge_current_ma: 0
+        }),
+        ..base
+    }
+}
+
+priv fn hsv_light() -> gaffer.ipc.LightView {
+    let base = sample_light()
+    gaffer.ipc.LightView {
+        id: "00:00:5E:00:53:04",
+        name: "Desk Strip",
+        model: "Light Strip Pro",
+        board_type: 206,
+        kind: .LightStripPro,
+        capabilities: gaffer.core.accessory.capabilities_for_board(206),
+        state: gaffer.core.state.LightState.hsv(true, 50, 24, 100),
+        gang: .None,
+        battery: .None,
+        ..base
+    }
+}
+
+priv fn sample_group(on: bool, online_count: u32) -> gaffer.ipc.LightView {
+    let base = gaffer.ipc.LightView.empty_group()
+    gaffer.ipc.LightView {
+        online: online_count > 0,
+        online_count: online_count,
+        state: gaffer.core.state.LightState.cct(on, 42, 4200),
+        ..base
+    }
+}
+
+priv fn sample_desk() -> gaffer.ipc.DeskSnapshot {
+    gaffer.ipc.DeskSnapshot {
+        version: "0.1.0",
+        build_id: "gitmock",
+        protocol_version: gaffer.ipc.PROTOCOL_VERSION,
+        pid: 4321,
+        platform: "macos",
+        lights: [sample_light()],
+        group: sample_group(true, 1),
+        links: [sample_gang()],
+        scenes: ["evening", "reading"],
+        options: gaffer.core.hand.Options {
+            tungsten: true,
+            fade: false,
+            soft_switch: true,
+            in_turn: false,
+            nod: true
+        },
+        light_count: 1,
+        online_count: 1,
+        revision: 7
+    }
+}
+
+priv fn sample_version() -> gaffer.ipc.VersionInfo {
+    gaffer.ipc.VersionInfo {
+        version: "0.1.0",
+        build_id: "gitmock",
+        protocol_version: 1,
+        pid: 4321,
+        platform: "macos"
+    }
+}
+
+priv fn preview_evening() -> gaffer.ipc.ScenePreview {
+    gaffer.ipc.ScenePreview {
+        name: "evening",
+        swatches: [
+            gaffer.ipc.SceneSwatch {
+                id: "a",
+                on: true,
+                brightness: 60,
+                kelvin: 4000,
+                color_mode: .Cct,
+                hue: 0,
+                saturation: 0,
+                gang_group: 0
+            },
+            gaffer.ipc.SceneSwatch {
+                id: "b",
+                on: true,
+                brightness: 40,
+                kelvin: 5000,
+                color_mode: .Cct,
+                hue: 0,
+                saturation: 0,
+                gang_group: 0
+            },
+            gaffer.ipc.SceneSwatch {
+                id: "c",
+                on: false,
+                brightness: 20,
+                kelvin: 3000,
+                color_mode: .Cct,
+                hue: 0,
+                saturation: 0,
+                gang_group: -1
+            },
+            gaffer.ipc.SceneSwatch {
+                id: "d",
+                on: true,
+                brightness: 50,
+                kelvin: 3000,
+                color_mode: .Cct,
+                hue: 0,
+                saturation: 0,
+                gang_group: -1
+            },
+            gaffer.ipc.SceneSwatch {
+                id: "e",
+                on: true,
+                brightness: 70,
+                kelvin: 3000,
+                color_mode: .Cct,
+                hue: 0,
+                saturation: 0,
+                gang_group: -1
+            }
+        ],
+        active: true,
+        drifted: false
+    }
+}
+
+priv fn preview_reading() -> gaffer.ipc.ScenePreview {
+    gaffer.ipc.ScenePreview {
+        name: "reading",
+        swatches: [
+            gaffer.ipc.SceneSwatch {
+                id: "strip",
+                on: true,
+                brightness: 42,
+                kelvin: 4000,
+                color_mode: .Hsv,
+                hue: 24,
+                saturation: 100,
+                gang_group: -1
+            }
+        ],
+        active: true,
+        drifted: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_err(args: [str]) -> str {
+    let _ = parse_args(args) catch {
+        e => return e.msg
+    }
+    ""
+}
+
+priv fn valid_json(text: str) -> bool {
+    try {
+        let _ = std.json.Doc.parse(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn json_str_field(text: str, key: str) -> str {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return ""
+    }
+    let root = doc.root()
+    match root.get(key) {
+        .Some(node) => node.as_str() ?? "",
+        .None => ""
+    }
+}
+
+priv fn json_u64_field(text: str, key: str) -> u64 {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return 0
+    }
+    let root = doc.root()
+    match root.get(key) {
+        .Some(node) => node.as_u64() ?? 0,
+        .None => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command parser tests
+// ---------------------------------------------------------------------------
+
+test "bare invocation and global options parse" {
+    let bare = parse_args([])?
+    match bare.command {
+        .List { json, all } => {
+            assert !json && !all
+        },
+        _ => assert false
+    }
+    let with_socket = parse_args(["--socket", "/tmp/x.sock", "list"])?
+    assert with_socket.socket == .Some("/tmp/x.sock")
+    let inline_socket = parse_args(["--socket=/tmp/y.sock", "list"])?
+    assert inline_socket.socket == .Some("/tmp/y.sock")
+    match parse_args(["--help"])?.command {
+        .Help { topic } => assert topic == "",
+        _ => assert false
+    }
+    match parse_args(["-h"])?.command {
+        .Help { topic } => assert topic == "",
+        _ => assert false
+    }
+    match parse_args(["--version"])?.command {
+        .CliVersion => assert true,
+        _ => assert false
+    }
+    match parse_args(["-V"])?.command {
+        .CliVersion => assert true,
+        _ => assert false
+    }
+    match parse_args(["back", "--help"])?.command {
+        .Help { topic } => assert topic == "back",
+        _ => assert false
+    }
+}
+
+test "list parses json and all flags" {
+    match parse_args(["list"])?.command {
+        .List { json, all } => {
+            assert !json && !all
+        },
+        _ => assert false
+    }
+    match parse_args(["list", "--json"])?.command {
+        .List { json, all } => {
+            assert json && !all
+        },
+        _ => assert false
+    }
+    match parse_args(["list", "--all", "--json"])?.command {
+        .List { json, all } => {
+            assert json && all
+        },
+        _ => assert false
+    }
+    assert parse_err(["list", "--bogus"]).contains("unknown argument")
+}
+
+test "set and power commands parse value tokens" {
+    match parse_args(["set", "left", "42%", "4200k"])?.command {
+        .Set { alone, selector, tokens, patch } => {
+            assert !alone
+            assert selector == "left"
+            assert tokens.len() == 2
+            assert patch.power == .None
+            assert patch.brightness == .Some(.Set { value: 42 })
+            assert patch.kelvin == .Some(.Set { value: 4200 })
+        },
+        _ => assert false
+    }
+    match parse_args(["set", "strip", "#ff6600", "hsv"])?.command {
+        .Set { selector, patch, .. } => {
+            assert selector == "strip"
+            assert patch.hue == .Some(.Set { value: 24 })
+            assert patch.saturation == .Some(.Set { value: 100 })
+            assert patch.color_mode == .Some(.Hsv)
+        },
+        _ => assert false
+    }
+    match parse_args(["set", "--alone", "left", "50%"])?.command {
+        .Set { alone, selector, patch, .. } => {
+            assert alone
+            assert selector == "left"
+            assert patch.brightness == .Some(.Set { value: 50 })
+        },
+        _ => assert false
+    }
+    match parse_args(["on", "60%"])?.command {
+        .Set { selector, tokens, patch, .. } => {
+            assert selector == "all"
+            assert tokens.len() == 2
+            assert tokens[0] == "on"
+            assert patch.power == .Some(.On)
+            assert patch.brightness == .Some(.Set { value: 60 })
+        },
+        _ => assert false
+    }
+    match parse_args(["off", "right", "+10%"])?.command {
+        .Set { selector, patch, .. } => {
+            assert selector == "right"
+            assert patch.power == .Some(.Off)
+            assert patch.brightness == .Some(.By { delta: 10 })
+        },
+        _ => assert false
+    }
+    match parse_args(["toggle"])?.command {
+        .Set { selector, patch, .. } => {
+            assert selector == "all"
+            assert patch.power == .Some(.Toggle)
+        },
+        _ => assert false
+    }
+    match parse_args(["set", "hue:220", "sat:85%", "cct"])?.command {
+        .Set { selector, patch, .. } => {
+            assert selector == "all"
+            assert patch.hue == .Some(.Set { value: 220 })
+            assert patch.saturation == .Some(.Set { value: 85 })
+            assert patch.color_mode == .Some(.Cct)
+        },
+        _ => assert false
+    }
+}
+
+test "set rejects malformed values before the daemon" {
+    assert parse_err(["set", "4200%"]).contains("out of range")
+    assert parse_err(["set", "9000k"]).contains("out of range")
+    assert parse_err(["set", "+10"]).contains("needs a unit")
+    assert parse_err(["set", "500"]).contains("neither a brightness")
+    assert parse_err(["set"]).contains("nothing to set")
+    assert parse_err(["set", "--alone", "left", "on"]).contains("needs a brightness")
+    assert parse_err(["set", "left", "50%", "60%"]).contains("more than once")
+    assert parse_err(["on", "--alone", "50%"]).contains("only valid")
+}
+
+test "value tokens are never mistaken for selectors" {
+    assert parse_err(["set", "4200%"]).contains("out of range")
+    assert parse_err(["set", "9000k"]).contains("out of range")
+    assert parse_err(["set", "+10"]).contains("needs a unit")
+    // `strip` is the selector and `#ff6600` stays a value token.
+    match parse_args(["set", "strip", "#ff6600"])?.command {
+        .Set { selector, tokens, .. } => {
+            assert selector == "strip"
+            assert tokens[0] == "#ff6600"
+        },
+        _ => assert false
+    }
+    match parse_args(["set", "+10%", "left"])?.command {
+        .Set { selector, tokens, .. } => {
+            assert selector == "left"
+            assert tokens[0] == "+10%"
+        },
+        _ => assert false
+    }
+}
+
+test "identify info and settings parse" {
+    match parse_args(["identify"])?.command {
+        .Identify { selector } => assert selector == "all",
+        _ => assert false
+    }
+    match parse_args(["identify", "left"])?.command {
+        .Identify { selector } => assert selector == "left",
+        _ => assert false
+    }
+    match parse_args(["info", "left", "--json"])?.command {
+        .Info { selector, json } => {
+            assert selector == "left" && json
+        },
+        _ => assert false
+    }
+    match parse_args(["info"])?.command {
+        .Info { selector, json } => {
+            assert selector == "all" && !json
+        },
+        _ => assert false
+    }
+    match parse_args([
+        "settings",
+        "left",
+        "--power-on",
+        "last",
+        "--default-brightness",
+        "35",
+        "--default-kelvin",
+        "4200",
+        "--studio-mode",
+        "on",
+        "--energy-saving",
+        "off",
+        "--min-battery",
+        "20",
+        "--disable-wifi-on-low",
+        "yes",
+        "--wifi-led",
+        "50",
+        "--json"
+    ])?.command {
+        .Settings { args } => {
+            assert args.selector == "left"
+            assert args.json
+            assert args.power_on == .Some(1)
+            assert args.default_brightness == .Some(35)
+            assert args.default_kelvin == .Some(4200)
+            assert args.studio_mode == .Some(true)
+            assert args.energy_saving == .Some(false)
+            assert args.min_battery == .Some(20)
+            assert args.disable_wifi_on_low == .Some(true)
+            assert args.wifi_led == .Some(50)
+            assert args.has_edit()
+        },
+        _ => assert false
+    }
+    match parse_args(["settings", "left", "--power-on=defaults"])?.command {
+        .Settings { args } => {
+            assert args.power_on == .Some(0)
+            assert args.has_edit()
+        },
+        _ => assert false
+    }
+    match parse_args(["settings", "left"])?.command {
+        .Settings { args } => assert !args.has_edit(),
+        _ => assert false
+    }
+    assert parse_err(["settings"]).contains("needs a selector")
+    assert parse_err(["settings", "left", "--power-on", "sometimes"]).contains("defaults or last")
+    assert parse_err(["settings", "left", "--default-brightness", "101"]).contains("0 to 100")
+    assert parse_err(["settings", "left", "--default-kelvin", "1000"]).contains("2900 to 7000")
+    assert parse_err(["settings", "left", "--studio-mode", "maybe"]).contains("neither on nor off")
+    assert parse_err(["settings", "left", "--bogus"]).contains("unknown option")
+    assert parse_err(["settings", "left", "--power-on"]).contains("needs a value")
+}
+
+test "link commands parse mirror list mode and level" {
+    match parse_args(["link", "left", "right"])?.command {
+        .Link { mirror, selectors } => {
+            assert !mirror
+            assert selectors.len() == 2
+            assert selectors[0] == "left" && selectors[1] == "right"
+        },
+        _ => assert false
+    }
+    match parse_args(["link", "--mirror", "left", "right"])?.command {
+        .Link { mirror, selectors } => {
+            assert mirror
+            assert selectors.len() == 2
+        },
+        _ => assert false
+    }
+    match parse_args(["link", "list"])?.command {
+        .LinkList => assert true,
+        _ => assert false
+    }
+    match parse_args(["link", "mode", "left", "mirror"])?.command {
+        .LinkMode { selector, mode } => {
+            assert selector == "left"
+            assert mode == "mirror"
+        },
+        _ => assert false
+    }
+    match parse_args(["link", "mode", "left", "OFFSET"])?.command {
+        .LinkMode { mode, .. } => assert mode == "offset",
+        _ => assert false
+    }
+    match parse_args(["link", "level", "left"])?.command {
+        .LinkLevel { selector, level } => {
+            assert selector == "left"
+            assert level == .None
+        },
+        _ => assert false
+    }
+    match parse_args(["link", "level", "left", "-7"])?.command {
+        .LinkLevel { level, .. } => assert level == .Some(-7),
+        _ => assert false
+    }
+    match parse_args(["link", "level", "left", "+5"])?.command {
+        .LinkLevel { level, .. } => assert level == .Some(5),
+        _ => assert false
+    }
+    assert parse_err(["link"]).contains("at least one selector")
+    assert parse_err(["link", "mode"]).contains("needs a selector and a mode")
+    assert parse_err(["link", "mode", "left"]).contains("needs a selector and a mode")
+    assert parse_err(["link", "mode", "left", "sideways"]).contains("neither")
+    assert parse_err(["link", "level"]).contains("needs a selector")
+    assert parse_err(["link", "level", "left", "abc"]).contains("not a signed level")
+    assert parse_err(["link", "list", "extra"]).contains("takes no arguments")
+}
+
+test "unlink scene and back parse" {
+    match parse_args(["unlink"])?.command {
+        .Unlink { selector } => assert selector == "all",
+        _ => assert false
+    }
+    match parse_args(["unlink", "left"])?.command {
+        .Unlink { selector } => assert selector == "left",
+        _ => assert false
+    }
+    match parse_args(["scene"])?.command {
+        .Scene { action } => match action {
+            .List { json } => assert !json,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match parse_args(["scene", "--json"])?.command {
+        .Scene { action } => match action {
+            .List { json } => assert json,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match parse_args(["scene", "save", "keys"])?.command {
+        .Scene { action } => match action {
+            .Save { name } => assert name == "keys",
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match parse_args(["scene", "apply", "keys"])?.command {
+        .Scene { action } => match action {
+            .Apply { name } => assert name == "keys",
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match parse_args(["scene", "keys"])?.command {
+        .Scene { action } => match action {
+            .Apply { name } => assert name == "keys",
+            _ => assert false
+        },
+        _ => assert false
+    }
+    for verb in ["rm", "delete", "forget"] {
+        match parse_args(["scene", verb.clone(), "keys"])?.command {
+            .Scene { action } => match action {
+                .Delete { name } => assert name == "keys",
+                _ => assert false
+            },
+            _ => assert false
+        }
+    }
+    match parse_args(["back"])?.command {
+        .Back => assert true,
+        _ => assert false
+    }
+    match parse_args(["blackout"])?.command {
+        .Blackout => assert true,
+        _ => assert false
+    }
+    assert parse_err(["scene", "save"]).contains("takes exactly one name")
+    assert parse_err(["scene", "--json", "keys"]).contains("only valid")
+    assert parse_err(["back", "now"]).contains("takes no arguments")
+    assert parse_err(["blackout", "now"]).contains("takes no arguments")
+}
+
+test "option is case insensitive and validates states" {
+    match parse_args(["option"])?.command {
+        .Option { name, state, json } => {
+            assert name == .None && state == .None && !json
+        },
+        _ => assert false
+    }
+    match parse_args(["option", "tungsten", "TRUE"])?.command {
+        .Option { name, state, .. } => {
+            assert name == .Some("tungsten")
+            assert state == .Some(true)
+        },
+        _ => assert false
+    }
+    match parse_args(["option", "SOFT-SWITCH", "Off"])?.command {
+        .Option { name, state, .. } => {
+            assert name == .Some("soft-switch")
+            assert state == .Some(false)
+        },
+        _ => assert false
+    }
+    match parse_args(["option", "fade", "1"])?.command {
+        .Option { state, .. } => assert state == .Some(true),
+        _ => assert false
+    }
+    match parse_args(["option", "nod", "no"])?.command {
+        .Option { state, .. } => assert state == .Some(false),
+        _ => assert false
+    }
+    match parse_args(["option", "tungsten", "--json"])?.command {
+        .Option { name, state, json } => {
+            assert name == .Some("tungsten")
+            assert state == .None
+            assert json
+        },
+        _ => assert false
+    }
+    assert parse_err(["option", "tungsten", "maybe"]).contains("neither `on` nor `off`")
+    assert parse_err(["option", "spotlight", "on"]).contains("there is no option")
+    assert parse_err(["option", "fade", "on", "extra"]).contains("too many arguments")
+}
+
+test "rescan refresh and version parse" {
+    match parse_args(["rescan"])?.command {
+        .Rescan => assert true,
+        _ => assert false
+    }
+    assert parse_err(["rescan", "now"]).contains("takes no arguments")
+    match parse_args(["refresh"])?.command {
+        .Refresh { selector } => assert selector == "all",
+        _ => assert false
+    }
+    match parse_args(["refresh", "left"])?.command {
+        .Refresh { selector } => assert selector == "left",
+        _ => assert false
+    }
+    assert parse_err(["refresh", "a", "b"]).contains("at most one selector")
+    match parse_args(["version"])?.command {
+        .Version { json } => assert !json,
+        _ => assert false
+    }
+    match parse_args(["version", "--json"])?.command {
+        .Version { json } => assert json,
+        _ => assert false
+    }
+    assert parse_err(["version", "extra"]).contains("unknown argument")
+}
+
+test "device commands parse add remove rename hide and unhide" {
+    match parse_args(["device", "add", "192.168.1.30", "Right"])?.command {
+        .DeviceAdd { address, port, name } => {
+            assert address == "192.168.1.30"
+            assert port == 9123
+            assert name == .Some("Right")
+        },
+        _ => assert false
+    }
+    match parse_args(["device", "add", "192.168.1.30:9200"])?.command {
+        .DeviceAdd { address, port, name } => {
+            assert address == "192.168.1.30"
+            assert port == 9200
+            assert name == .None
+        },
+        _ => assert false
+    }
+    match parse_args(["device", "add", "[::1]:9123"])?.command {
+        .DeviceAdd { address, port, .. } => {
+            assert address == "::1"
+            assert port == 9123
+        },
+        _ => assert false
+    }
+    match parse_args(["device", "remove", "left"])?.command {
+        .DeviceRemove { selector } => assert selector == "left",
+        _ => assert false
+    }
+    match parse_args(["device", "rename", "left", "Lamp"])?.command {
+        .DeviceRename { selector, name } => {
+            assert selector == "left"
+            assert name == "Lamp"
+        },
+        _ => assert false
+    }
+    match parse_args(["device", "hide", "left"])?.command {
+        .DeviceHide { selector, hidden } => {
+            assert selector == "left"
+            assert hidden
+        },
+        _ => assert false
+    }
+    match parse_args(["device", "unhide", "left"])?.command {
+        .DeviceHide { selector, hidden } => {
+            assert selector == "left"
+            assert !hidden
+        },
+        _ => assert false
+    }
+    assert parse_err(["device"]).contains("needs a subcommand")
+    assert parse_err(["device", "add"]).contains("takes <ip[:port]>")
+    assert parse_err(["device", "add", "host:99999"]).contains("invalid port")
+    assert parse_err(["device", "remove"]).contains("exactly one selector")
+    assert parse_err(["device", "rename", "left"]).contains("selector and a name")
+    assert parse_err(["device", "hide"]).contains("exactly one selector")
+    assert parse_err(["device", "poke", "left"]).contains("unknown device subcommand")
+}
+
+test "watch modes and once parse" {
+    match parse_args(["watch"])?.command {
+        .Watch { mode, once } => {
+            assert mode == .Human
+            assert !once
+        },
+        _ => assert false
+    }
+    match parse_args(["watch", "--waybar"])?.command {
+        .Watch { mode, .. } => assert mode == .Waybar,
+        _ => assert false
+    }
+    match parse_args(["watch", "--sketchybar"])?.command {
+        .Watch { mode, .. } => assert mode == .Sketchybar,
+        _ => assert false
+    }
+    match parse_args(["watch", "--json", "--once"])?.command {
+        .Watch { mode, once } => {
+            assert mode == .Json
+            assert once
+        },
+        _ => assert false
+    }
+    assert parse_err(["watch", "--waybar", "--sketchybar"]).contains("choose one")
+    assert parse_err(["watch", "--bogus"]).contains("unknown argument")
+}
+
+test "daemon completions and unknown commands parse" {
+    match parse_args(["daemon", "status"])?.command {
+        .Daemon { action } => assert action == .Status,
+        _ => assert false
+    }
+    match parse_args(["daemon", "start"])?.command {
+        .Daemon { action } => assert action == .Start,
+        _ => assert false
+    }
+    match parse_args(["daemon", "stop"])?.command {
+        .Daemon { action } => assert action == .Stop,
+        _ => assert false
+    }
+    match parse_args(["daemon", "socket"])?.command {
+        .Daemon { action } => assert action == .Socket,
+        _ => assert false
+    }
+    assert parse_err(["daemon"]).contains("needs one of")
+    assert parse_err(["daemon", "restart"]).contains("unknown daemon action")
+
+    match parse_args(["completions", "bash"])?.command {
+        .Completions { shell } => assert shell == "bash",
+        _ => assert false
+    }
+    match parse_args(["completions", "ZSH"])?.command {
+        .Completions { shell } => assert shell == "zsh",
+        _ => assert false
+    }
+    match parse_args(["completions", "fish"])?.command {
+        .Completions { shell } => assert shell == "fish",
+        _ => assert false
+    }
+    assert parse_err(["completions"]).contains("needs a shell")
+    assert parse_err(["completions", "powershell"]).contains("unsupported shell")
+    assert parse_err(["bogus"]).contains("unknown command")
+    assert parse_err(["--bogus"]).contains("unknown option")
+    assert parse_err(["--socket"]).contains("needs a path")
+}
+
+// ---------------------------------------------------------------------------
+// Render tests
+// ---------------------------------------------------------------------------
+
+test "table prints columns, group row, gang, battery and wifi info" {
+    let rendered = table(sample_desk())
+    assert rendered.starts_with("NAME")
+    assert rendered.contains("STATE")
+    assert rendered.contains("BRIGHT")
+    assert rendered.contains("COLOR")
+    assert rendered.contains("INFO")
+    assert rendered.contains("Desk Left")
+    assert rendered.contains("on")
+    assert rendered.contains("42%")
+    assert rendered.contains("4200K")
+    assert rendered.contains("⧉ Δ-7")
+    assert rendered.contains("-48 dBm")
+    assert rendered.contains("All Lights")
+    assert rendered.contains("1 of 1 online")
+    assert rendered.lines().len() == 3
+
+    let mini = table(gaffer.ipc.DeskSnapshot {
+        lights: [mini_light()],
+        group: sample_group(true, 1),
+        links: [],
+        ..sample_desk()
+    })
+    assert mini.contains("78% BAT")
+    let ac = gaffer.core.settings.BatteryInfo {
+        power_source: 1,
+        level_hundredths: 7800
+    }
+    assert battery_short(ac) == "AC"
+}
+
+test "table renders hsv colours as hex and trims offline errors" {
+    let strip = table(gaffer.ipc.DeskSnapshot {
+        lights: [hsv_light()],
+        group: sample_group(true, 1),
+        links: [],
+        ..sample_desk()
+    })
+    assert strip.contains("#ff6600")
+    assert color_label(gaffer.core.state.LightState.hsv(true, 50, 24, 100)) == "#ff6600"
+
+    let broken = gaffer.ipc.LightView {
+        online: false,
+        gang: .None,
+        last_error: "connection refused\nbacktrace...",
+        ..sample_light()
+    }
+    let rendered = table(gaffer.ipc.DeskSnapshot {
+        lights: [broken],
+        group: sample_group(false, 0),
+        links: [],
+        ..sample_desk()
+    })
+    assert rendered.contains("connection refused")
+    assert !rendered.contains("backtrace")
+    assert rendered.contains("offline")
+}
+
+test "table uses unified gang notation and plural helpers" {
+    assert plural(1, "light", "lights") == "1 light"
+    assert plural(2, "light", "lights") == "2 lights"
+    assert plural(1, "gang", "gangs") == "1 gang"
+    assert plural(2, "gang", "gangs") == "2 gangs"
+    assert plural(1, "scene", "scenes") == "1 scene"
+    assert plural(2, "scene", "scenes") == "2 scenes"
+
+    let anchor = gaffer.ipc.LightView {
+        id: "AA:BB:CC:DD:EE:FF",
+        name: "Anchor",
+        gang: .Some(sample_gang()),
+        ..sample_light()
+    }
+    let member = gaffer.ipc.LightView {
+        id: "11:22:33:44:55:66",
+        name: "Desk Left",
+        gang: .Some(sample_gang()),
+        ..sample_light()
+    }
+    let offset_desk = gaffer.ipc.DeskSnapshot {
+        lights: [anchor, member],
+        group: sample_group(true, 2),
+        links: [sample_gang()],
+        ..sample_desk()
+    }
+    let rendered = table(offset_desk)
+    assert rendered.contains("⧉ Δ+0")
+    assert rendered.contains("⧉ Δ-7")
+    assert !rendered.contains("⧉ offset")
+
+    let mirror_gang = gaffer.ipc.GangView {
+        mode: "mirror",
+        reference: "11:22:33:44:55:66",
+        members: [gaffer.core.link.LinkOffset { id: "11:22:33:44:55:66", offset: 0 }]
+    }
+    let mirror_desk = gaffer.ipc.DeskSnapshot {
+        lights: [gaffer.ipc.LightView { gang: .Some(mirror_gang.clone()), ..sample_light() }],
+        group: sample_group(true, 1),
+        links: [mirror_gang],
+        ..sample_desk()
+    }
+    assert table(mirror_desk).contains("⧉ =MIR")
+}
+
+test "table reports mixed group state honestly" {
+    let off_light = gaffer.ipc.LightView {
+        id: "22:22:33:44:55:66",
+        name: "Desk Middle",
+        gang: .None,
+        state: gaffer.core.state.LightState.cct(false, 20, 4200),
+        ..sample_light()
+    }
+    let lit_third = gaffer.ipc.LightView {
+        id: "33:22:33:44:55:66",
+        name: "Desk Right",
+        gang: .None,
+        state: gaffer.core.state.LightState.cct(true, 55, 4200),
+        ..sample_light()
+    }
+    let mixed_desk = gaffer.ipc.DeskSnapshot {
+        lights: [sample_light(), off_light.clone(), lit_third],
+        group: sample_group(true, 3),
+        links: [],
+        ..sample_desk()
+    }
+    assert group_state_word(mixed_desk) == "mixed"
+    let lines = table(mixed_desk).lines()
+    let group_line = lines[lines.len() - 1]
+    assert group_line.contains("mixed")
+    assert group_line.contains("3 of 3 online")
+
+    let all_on = gaffer.ipc.DeskSnapshot {
+        lights: [sample_light()],
+        group: sample_group(true, 1),
+        links: [],
+        ..sample_desk()
+    }
+    assert group_state_word(all_on) == "on"
+
+    let all_off = gaffer.ipc.DeskSnapshot {
+        lights: [off_light.clone()],
+        group: sample_group(false, 1),
+        links: [],
+        ..sample_desk()
+    }
+    assert group_state_word(all_off) == "off"
+
+    let nobody = gaffer.ipc.LightView {
+        online: false,
+        gang: .None,
+        ..off_light.clone()
+    }
+    let none_online = gaffer.ipc.DeskSnapshot {
+        lights: [nobody],
+        group: sample_group(false, 0),
+        links: [],
+        ..sample_desk()
+    }
+    assert group_state_word(none_online) == "offline"
+}
+
+test "scene table shows active drifted lamps brightness and colour" {
+    let desk = gaffer.ipc.DeskSnapshot {
+        scenes: ["evening", "reading", "late"],
+        scene_previews: [preview_evening(), preview_reading()],
+        ..sample_desk()
+    }
+    let rendered = scenes_text(desk)
+    assert rendered.starts_with("SCENE")
+    assert rendered.contains("STATE")
+    assert rendered.contains("LAMPS")
+    assert rendered.contains("BRIGHT")
+    assert rendered.contains("COLOR")
+    assert rendered.contains("evening")
+    assert rendered.contains("● active")
+    assert rendered.contains("● active (drifted)")
+    assert rendered.contains("2 ganged · 3 loose")
+    assert rendered.contains("48%")
+    assert rendered.contains("cct 3600K")
+    assert rendered.contains("1 light")
+    assert rendered.contains("hsv #ff6600")
+    assert rendered.contains("42%")
+    assert rendered.contains("late")
+    assert !rendered.contains("\u{1b}")
+
+    let styled = scenes_text_styled(desk, true)
+    assert styled.contains("\u{1b}[")
+    assert styled.contains(ANSI_HEADER)
+    assert styled.contains(ANSI_GREEN)
+    assert styled.contains(ANSI_BRASS)
+    assert styled.contains("\u{1b}[38;2;")
+
+    let json = scene_listing_json(desk)
+    assert valid_json(json)
+    assert json.contains("\"scenes\"")
+    assert json.contains("\"previews\"")
+    assert json.contains("\"active\": true")
+    assert json.contains("\"drifted\": true")
+    assert json.contains("evening")
+}
+
+test "plain output has no ansi while tty styling uses the palette" {
+    let desk = sample_desk()
+    assert !table(desk).contains("\u{1b}")
+    assert table_styled(desk, false) == table(desk)
+    let styled = table_styled(desk, true)
+    assert styled.contains("\u{1b}[")
+    assert styled.contains(ANSI_HEADER)
+    assert styled.contains(ANSI_BRASS)
+    assert styled.contains("\u{1b}[38;2;")
+
+    let off_light = gaffer.ipc.LightView {
+        gang: .None,
+        state: gaffer.core.state.LightState.cct(false, 20, 4200),
+        ..sample_light()
+    }
+    let off_table = table_styled(gaffer.ipc.DeskSnapshot {
+        lights: [off_light.clone()],
+        group: sample_group(false, 1),
+        links: [],
+        ..sample_desk()
+    }, true)
+    assert off_table.contains(ANSI_DIM)
+
+    let offline_light = gaffer.ipc.LightView {
+        online: false,
+        gang: .None,
+        ..off_light
+    }
+    let offline_table = table_styled(gaffer.ipc.DeskSnapshot {
+        lights: [offline_light],
+        group: sample_group(false, 0),
+        links: [],
+        ..sample_desk()
+    }, true)
+    assert offline_table.contains(ANSI_RED)
+}
+
+test "use_color requires a tty and honors NO_COLOR" {
+    provide { std.sys.Env.Test } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Env.Test.unset("NO_COLOR")
+            std.sys.Stdio.Capture.set_tty(false)
+            assert !use_color()
+            std.sys.Stdio.Capture.set_tty(true)
+            assert use_color()
+            std.sys.Env.Test.set("NO_COLOR", "1")
+            assert !use_color()
+            std.sys.Env.Test.set("NO_COLOR", "")
+            assert !use_color()
+            std.sys.Env.Test.unset("NO_COLOR")
+            assert use_color()
+        }
+    }
+}
+
+test "unicode scalar widths align table columns" {
+    assert scalar_width(0x29C9) == 1
+    assert display_width("⧉") == 1
+    assert display_width("拿铁咖啡") == 8
+    assert display_width("Café") == 4
+    assert pad_right("a", 4) == "a   "
+    assert pad_right("咖啡", 4) == "咖啡"
+    assert pad_left("42%", 5) == "  42%"
+
+    let short = gaffer.ipc.LightView { name: "A", ..sample_light() }
+    let wide = gaffer.ipc.LightView { name: "拿铁咖啡", ..sample_light() }
+    let rendered = table(gaffer.ipc.DeskSnapshot {
+        lights: [short, wide],
+        group: sample_group(true, 2),
+        links: [],
+        ..sample_desk()
+    })
+    let lines = rendered.lines()
+    assert lines[0].starts_with("NAME        STATE")
+    assert lines[1].starts_with("A           on")
+    assert lines[2].starts_with("拿铁咖啡    on")
+}
+
+test "empty desk renders table, json, waybar, sketchybar and line" {
+    let empty = gaffer.ipc.DeskSnapshot.empty()
+    assert table(empty) == "no lights found\n"
+    assert lights_json(empty) == "[]"
+    assert line(empty) == "no lights"
+    assert waybar(empty).contains("\"class\":\"empty\"")
+    assert sketchybar(empty).contains("\"label\":\"no lights\"")
+}
+
+test "json output is pretty, valid and carries extended fields" {
+    let rendered = lights_json(sample_desk())
+    assert valid_json(rendered)
+    assert rendered.contains("\"id\"")
+    assert rendered.contains("\"name\"")
+    assert rendered.contains("\"colorMode\"")
+    assert rendered.contains("\"gang\"")
+    assert rendered.contains("\"battery\"")
+    assert rendered.contains("\"wifi\"")
+    assert rendered.contains("\"capabilities\"")
+    assert rendered.contains("\"kind\"")
+    assert rendered.contains("\"group\"")
+    assert rendered.contains("KeyLightMk2")
+    assert rendered.contains("All Lights")
+    assert rendered.len() > 100
+
+    let hsv = lights_json(gaffer.ipc.DeskSnapshot {
+        lights: [hsv_light()],
+        group: sample_group(true, 1),
+        links: [],
+        ..sample_desk()
+    })
+    assert valid_json(hsv)
+    assert hsv.contains("\"hsv\"")
+    assert hsv.contains("\"hue\"")
+    assert hsv.contains("\"saturation\"")
+
+    let mini = lights_json(gaffer.ipc.DeskSnapshot {
+        lights: [mini_light()],
+        group: sample_group(true, 1),
+        links: [],
+        ..sample_desk()
+    })
+    assert mini.contains("\"powerSource\": 2")
+    assert mini.contains("\"level\": 78")
+    let compact = lights_json_compact(sample_desk())
+    assert valid_json(compact)
+    assert !compact.contains("\n")
+}
+
+test "json info settings and scenes output is valid" {
+    let info = info_json([sample_light()])
+    assert valid_json(info)
+    assert info.contains("Desk Left")
+    assert info.contains("KeyLightMk2")
+
+    let settings = settings_json(gaffer.core.settings.LightSettings.default())
+    assert valid_json(settings)
+    assert settings.contains("\"power_on_behavior\"")
+
+    let scenes = scenes_json(["evening", "reading"])
+    assert valid_json(scenes)
+    assert scenes.contains("evening")
+    assert scenes.contains("reading")
+}
+
+test "waybar output carries text class percentage alt and tooltip" {
+    let rendered = waybar(sample_desk())
+    assert !rendered.contains("\n")
+    assert valid_json(rendered)
+    assert json_str_field(rendered, "text") == "42%"
+    assert json_str_field(rendered, "class") == "on"
+    assert json_str_field(rendered, "alt") == "on"
+    assert json_u64_field(rendered, "percentage") == 42
+    assert json_str_field(rendered, "tooltip").contains("Desk Left")
+
+    let off_light = gaffer.ipc.LightView {
+        state: gaffer.core.state.LightState.cct(false, 42, 4200),
+        ..sample_light()
+    }
+    let off = waybar(gaffer.ipc.DeskSnapshot {
+        lights: [off_light],
+        group: sample_group(false, 1),
+        links: [],
+        ..sample_desk()
+    })
+    assert json_str_field(off, "class") == "off"
+    assert json_u64_field(off, "percentage") == 0
+
+    let offline_light = gaffer.ipc.LightView { online: false, ..sample_light() }
+    let offline = waybar(gaffer.ipc.DeskSnapshot {
+        lights: [offline_light],
+        group: sample_group(false, 0),
+        links: [],
+        ..sample_desk()
+    })
+    assert json_str_field(offline, "class") == "offline"
+
+    let two = waybar(gaffer.ipc.DeskSnapshot {
+        lights: [
+            sample_light(),
+            gaffer.ipc.LightView { name: "Desk Right", id: "22", ..sample_light() }
+        ],
+        group: sample_group(true, 2),
+        links: [],
+        ..sample_desk()
+    })
+    assert !two.contains("\n")
+    assert valid_json(two)
+    assert json_str_field(two, "tooltip").contains("Desk Right")
+}
+
+test "sketchybar output is valid json with item properties" {
+    let rendered = sketchybar(sample_desk())
+    assert !rendered.contains("\n")
+    assert valid_json(rendered)
+    assert json_str_field(rendered, "label") == "42%"
+    assert json_str_field(rendered, "icon") == "●"
+    assert json_str_field(rendered, "background.color") == "#a6e3a1"
+    assert json_str_field(rendered, "class") == "on"
+    assert json_u64_field(rendered, "percentage") == 42
+}
+
+test "watch line excludes group and handles offline lights" {
+    let rendered = line(sample_desk())
+    assert rendered.contains("Desk Left on 42% 4200K")
+    assert !rendered.contains("All Lights")
+
+    let offline = gaffer.ipc.LightView { online: false, ..sample_light() }
+    let off_line = line(gaffer.ipc.DeskSnapshot {
+        lights: [offline],
+        group: sample_group(false, 0),
+        links: [],
+        ..sample_desk()
+    })
+    assert off_line.contains("Desk Left offline")
+}
+
+test "info card carries every accessory section" {
+    let rendered = info_text(sample_light())
+    assert rendered.contains("Name: Desk Left")
+    assert rendered.contains("ID: 11:22:33:44:55:66")
+    assert rendered.contains("Model: Key Light MK.2")
+    assert rendered.contains("Kind: Key Light MK.2 (board 205)")
+    assert rendered.contains("Serial: SN-123")
+    assert rendered.contains("Firmware: 1.0.4 (build 199)")
+    assert rendered.contains("Address: 192.168.1.20:9123")
+    assert rendered.contains("Capabilities: cct")
+    assert rendered.contains("State: on 42% 4200K")
+    assert rendered.contains("Wi-Fi: Desk 5180 MHz -48 dBm")
+    assert rendered.contains("Battery: —")
+    assert rendered.contains("Power Info: mode 1")
+    assert rendered.contains("Remote Info: paired yes")
+    assert rendered.contains("Settings:")
+
+    let mini = info_text(mini_light())
+    assert mini.contains("Kind: Key Light Mini (board 202)")
+    assert mini.contains("78% BAT")
+    assert mini.contains("Capabilities: cct, battery")
+}
+
+test "settings card renders view and edited values" {
+    let standard = gaffer.core.settings.LightSettings.default()
+    let text = settings_card(standard)
+    assert text.contains("Power on: defaults")
+    assert text.contains("Default brightness: 0%")
+    assert text.contains("Default colour: 0K")
+    assert text.contains("Studio mode: off")
+    assert text.contains("Energy saving: off")
+    assert text.contains("Minimum battery: 0%")
+    assert text.contains("Disable Wi-Fi on low: off")
+    assert text.contains("Wi-Fi LED: —")
+
+    let edited = gaffer.core.settings.apply_settings_patch(standard, gaffer.core.settings.SettingsPatch {
+        power_on_behavior: .Some(1),
+        power_on_brightness: .Some(35),
+        power_on_kelvin: .Some(4200),
+        bypass_battery: .Some(true),
+        energy_saving: .Some(gaffer.core.settings.EnergySavingSettings {
+            enabled: true,
+            minimum_battery_level: 20,
+            disable_wifi: true,
+            adjust_brightness_enabled: false,
+            adjust_brightness: 0
+        }),
+        wifi_led: .Some(gaffer.core.settings.LedIndicator {
+            brightness: 50,
+            color: "#ffffff"
+        })
+    })
+    let edited_text = settings_text(edited)
+    assert edited_text.contains("Power on: last")
+    assert edited_text.contains("Default brightness: 35%")
+    assert edited_text.contains("Default colour: 4200K")
+    assert edited_text.contains("Studio mode: on")
+    assert edited_text.contains("Energy saving: on")
+    assert edited_text.contains("Minimum battery: 20%")
+    assert edited_text.contains("Disable Wi-Fi on low: on")
+    assert edited_text.contains("Wi-Fi LED: 50% #ffffff")
+}
+
+test "links and options render human output" {
+    let links = links_text(sample_desk())
+    assert links.contains("⧉ Δ")
+    assert links.contains("ref AA:BB:CC:DD:EE:FF")
+    assert links.contains("Desk Left (Δ-7)")
+
+    let mirror_desk = gaffer.ipc.DeskSnapshot {
+        links: [gaffer.ipc.GangView {
+            mode: "mirror",
+            reference: "11:22:33:44:55:66",
+            members: [gaffer.core.link.LinkOffset { id: "11:22:33:44:55:66", offset: 0 }]
+        }],
+        ..sample_desk()
+    }
+    assert links_text(mirror_desk).contains("⧉ =MIR  ref Desk Left")
+
+    let empty_links = gaffer.ipc.DeskSnapshot {
+        links: [],
+        ..sample_desk()
+    }
+    assert links_text(empty_links) == "no gangs\n"
+
+    let text = options_text(sample_desk().options)
+    assert text.contains("tungsten")
+    assert text.contains("on")
+    assert text.contains("soft-switch")
+    assert text.contains("dimming warms")
+
+    let json = options_json(sample_desk().options)
+    assert valid_json(json)
+    assert json.contains("\"tungsten\": true")
+    assert json.contains("\"soft-switch\": true")
+}
+
+test "version output carries cli daemon and platform" {
+    let info = sample_version()
+    let text = version_text("0.1.0", info, "/tmp/gaffer.sock")
+    assert text.contains("gaffer   0.1.0")
+    assert text.contains("gafferd  0.1.0 (gitmock)")
+    assert text.contains("protocol 1")
+    assert text.contains("pid      4321")
+    assert text.contains("platform macos")
+    assert text.contains("socket   /tmp/gaffer.sock")
+
+    let json = version_json("0.1.0", info)
+    assert valid_json(json)
+    assert json_str_field(json, "cli") == "0.1.0"
+    assert json_str_field(json, "buildId") == "gitmock"
+    assert json_str_field(json, "platform") == "macos"
+    assert json_u64_field(json, "protocolVersion") == 1
+
+    let daemon = daemon_text(info, "/tmp/gaffer.sock")
+    assert daemon.contains("gafferd running")
+    assert daemon.contains("gitmock")
+}
+
+test "help is clean and completions cover shells" {
+    let back = help_text("back")
+    assert back.contains("gaffer back")
+    assert !back.contains("Re-probe")
+    assert !back.contains("re-probe")
+    let global = help_text("")
+    assert global.contains("rescan")
+    assert global.contains("refresh")
+    assert global.contains("blackout")
+    assert global.contains("Re-probe the network for lights")
+    assert global.contains("--socket")
+    let rescan = help_text("rescan")
+    assert rescan.contains("re-probe the network")
+    let refresh = help_text("refresh")
+    assert refresh.contains("read current state back")
+    for topic in [
+        "list", "set", "on", "off", "toggle", "identify", "info", "settings",
+        "link", "unlink", "scene", "back", "blackout", "option", "rescan", "refresh",
+        "device", "watch", "daemon", "version", "completions"
+    ] {
+        assert help_text(topic).contains("gaffer ${topic}")
+    }
+    assert completions("bash").contains("_gaffer")
+    assert completions("bash").contains("complete -F _gaffer gaffer")
+    assert completions("zsh").contains("#compdef gaffer")
+    assert completions("fish").contains("complete -c gaffer")
+}
+
+// ---------------------------------------------------------------------------
+// Mock Unix-socket daemon integration test
+// ---------------------------------------------------------------------------
+
+priv fn mock_daemon_script() -> str {
+    """
+import json
+import os
+import socket
+import sys
+
+sock_path = sys.argv[1]
+desk_path = sys.argv[2]
+with open(desk_path, "r", encoding="utf-8") as fh:
+    desk = json.load(fh)
+
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sock_path)
+server.listen(16)
+print("ready", flush=True)
+
+def send(conn, req_id, payload, ok=True, error=None):
+    env = {
+        "id": req_id,
+        "ok": ok,
+        "payload": payload,
+        "error": error,
+    }
+    line = json.dumps(env, separators=(",", ":")) + "\\n"
+    conn.sendall(line.encode("utf-8"))
+
+while True:
+    conn, _ = server.accept()
+    data = b""
+    try:
+        while not data.endswith(b"\\n"):
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        req_id = req["id"]
+        name = req["req"]
+        if isinstance(name, dict) and "GetDesk" in name:
+            send(conn, req_id, {"Desk": {"desk": desk}})
+        elif name == "GetVersion":
+            send(conn, req_id, {
+                "Version": {
+                    "version": "0.4.0",
+                    "build_id": "gitmock",
+                    "protocol_version": 1,
+                    "pid": 1234,
+                    "platform": "macos",
+                }
+            })
+        elif name == "Subscribe":
+            send(conn, req_id, {"Subscribed": {"desk": desk}})
+        elif isinstance(name, dict) and "ApplyPatch" in name:
+            selector = name["ApplyPatch"]["selector"]
+            patch = name["ApplyPatch"]["patch"]
+            ids = []
+            for light in desk["lights"]:
+                if light.get("is_group"):
+                    continue
+                if selector == "all" or selector.lower() in light["name"].lower():
+                    ids.append(light["id"])
+                    state = light["state"]
+                    power = patch.get("power")
+                    if power == "On":
+                        state["on"] = True
+                    elif power == "Off":
+                        state["on"] = False
+                    elif power == "Toggle":
+                        state["on"] = not state["on"]
+                    brightness = patch.get("brightness")
+                    if brightness is not None:
+                        if "Set" in brightness:
+                            state["brightness"] = int(brightness["Set"]["value"])
+                        elif "By" in brightness:
+                            state["brightness"] = max(
+                                0, min(100, int(state["brightness"]) + int(brightness["By"]["delta"]))
+                            )
+            if desk["lights"]:
+                desk["group"]["state"]["brightness"] = desk["lights"][0]["state"]["brightness"]
+                desk["group"]["state"]["on"] = all(
+                    light["state"]["on"] for light in desk["lights"] if not light.get("is_group")
+                )
+            send(conn, req_id, {"Matched": {"ids": ids, "desk": desk}})
+        else:
+            send(conn, req_id, "Unit", ok=False, error="unsupported request")
+    finally:
+        conn.close()
+"""
+}
+
+test "mock unix socket daemon serves list set version and watch once" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.r#test.TempDir.with_prefix("gaffer-cli")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let pid: u32 = std.sys.Process.pid()
+            let sock_path: str = "/tmp/gaffer-cli-${pid}.sock"
+            let script_path: str = dir.join("mock.py")?
+            let desk_path: str = dir.join("desk.json")?
+            std.sys.write_text(script_path, mock_daemon_script())?
+            std.sys.write_text(desk_path, std.json.encode(sample_desk()))?
+
+            let argv: Vec<str> = []
+            argv.push("python3")
+            argv.push(script_path.clone())
+            argv.push(sock_path.clone())
+            argv.push(desk_path.clone())
+            let cmd = std.sys.argv_command(argv)
+            let opts = std.sys.SpawnOptions.piped()
+            opts.stdin = .Null
+            opts.stderr = .Null
+            let child = std.sys.spawn_io(cmd, opts)?
+            defer std.sys.IoChild.abort(move child)
+            let ready = std.bytes.Bytes.with_capacity(64)
+            let ready_n: u64 = std.sys.IoChild.read_stdout_within(mut child, mut ready, 5_000_000_000)?
+            let ready_text: str = std.text.from_utf8_lossy(ready.view_of())
+            assert ready_n > 0 && ready_text.contains("ready")
+            assert std.sys.Fs.exists(sock_path)?
+
+            // list --json
+            let list_args = parse_args(["--socket", sock_path.clone(), "list", "--json"])?
+            run_command(list_args.command, sock_path)?
+            let listed: str = std.sys.Stdio.Capture.stdout_text()?
+            assert valid_json(listed)
+            assert listed.contains("Desk Left")
+            assert listed.contains("\"colorMode\"")
+            assert listed.contains("All Lights")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // set left 70% and observe the new state in the next list
+            let set_args = parse_args(["--socket", sock_path.clone(), "set", "left", "70%"])?
+            run_command(set_args.command, sock_path)?
+            std.sys.Stdio.Capture.clear_stdout()
+            let after_args = parse_args(["--socket", sock_path.clone(), "list"])?
+            run_command(after_args.command, sock_path)?
+            let after: str = std.sys.Stdio.Capture.stdout_text()?
+            assert after.contains("Desk Left")
+            assert after.contains("70%")
+            assert after.contains("All Lights")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // version --json
+            let version_args = parse_args(["--socket", sock_path.clone(), "version", "--json"])?
+            run_command(version_args.command, sock_path)?
+            let version_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert valid_json(version_out)
+            assert json_str_field(version_out, "cli") == gaffer.core.VERSION
+            assert json_str_field(version_out, "buildId") == "gitmock"
+            assert json_u64_field(version_out, "pid") == 1234
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // watch --waybar --once
+            let watch_args = parse_args([
+                "--socket", sock_path.clone(), "watch", "--waybar", "--once"
+            ])?
+            run_command(watch_args.command, sock_path)?
+            let watch_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert watch_out.ends_with("\n")
+            assert !watch_out.trim().contains("\n")
+            assert valid_json(watch_out.trim())
+            assert json_str_field(watch_out.trim(), "text") == "70%"
+            assert json_str_field(watch_out.trim(), "class") == "on"
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // blackout turns everything off and reminds how to restore it
+            let blackout_args = parse_args(["--socket", sock_path.clone(), "blackout"])?
+            run_command(blackout_args.command, sock_path)?
+            let blackout_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert blackout_out.starts_with("blackout")
+            assert blackout_out.contains("gaffer back")
+            std.sys.Stdio.Capture.clear_stdout()
+            let after_blackout_args = parse_args(["--socket", sock_path.clone(), "list"])?
+            run_command(after_blackout_args.command, sock_path)?
+            let after_blackout: str = std.sys.Stdio.Capture.stdout_text()?
+            assert after_blackout.contains("Desk Left")
+            assert after_blackout.contains("off")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Fs.remove(sock_path)?
+        }
+    }
+}

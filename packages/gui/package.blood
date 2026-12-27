@@ -1,0 +1,23 @@
+Package {
+    name: "gaffer.gui"
+    version: "0.1.0"
+    entry: "gaffer.gui.main"
+    caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
+    test_caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "gaffer.core" }
+        Dep { name: "gaffer.ipc", caps: [.Env, .Fs, .Net, .Clock, .Process] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["gaffer_sys_*"]
+        macos: Link {
+            c_sources: ["native/system_macos.c"]
+            frameworks: ["AppKit", "CoreFoundation"]
+        }
+        linux: Link {
+            c_sources: ["native/system_stub.c"]
+        }
+    }
+}

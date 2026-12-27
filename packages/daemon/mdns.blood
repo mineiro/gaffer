@@ -1,0 +1,903 @@
+// RFC 6762 multicast DNS browser for `_elg._tcp.local.`.
+//
+// Names and TXT strings come off the wire from anyone on the link, so this is
+// the trust boundary: ids are normalised, text is sanitised before storage,
+// and an endpoint is a parsed IPv4 address and never a hostname.
+namespace gafferd
+
+pub const MDNS_PORT: u16 = 5353u16
+pub const MDNS_DEFAULT_DEVICE_PORT: u16 = 9123u16
+pub const ELGATO_SERVICE: str = "_elg._tcp.local."
+pub const REQUERY_PROMPTLY_NS: u64 = 1_000_000_000u64
+pub const REQUERY_INTERVAL_NS: u64 = 90_000_000_000u64
+
+@derive(Eq)
+pub struct Discovered {
+    pub id: str,
+    pub fullname: str,
+    pub name: str,
+    pub model: str,
+    pub address: std.sys.Ipv4Addr,
+    pub port: u16
+}
+
+@derive(Eq)
+pub enum MdnsRecordData {
+    Ptr { target: str },
+    Srv { target: str, port: u16 },
+    Txt { entries: Vec<str> },
+    A { address: std.sys.Ipv4Addr }
+}
+
+@derive(Eq)
+pub struct MdnsRecord {
+    pub owner: str,
+    pub ttl: u32,
+    pub data: MdnsRecordData
+}
+
+pub enum MdnsEvent {
+    Found { found: Discovered },
+    Lapsed { fullname: str }
+}
+
+// ---------------------------------------------------------------------------
+// Query builder
+// ---------------------------------------------------------------------------
+
+/// A PTR query for `_elg._tcp.local.`, asking for one-shot multicast answers.
+pub fn build_query() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u16_be(0u16)   // id
+    out.push_u16_be(0u16)   // flags: standard query
+    out.push_u16_be(1u16)   // qdcount
+    out.push_u16_be(0u16)   // ancount
+    out.push_u16_be(0u16)   // nscount
+    out.push_u16_be(0u16)   // arcount
+    push_dns_name(mut out, "_elg._tcp.local")
+    out.push_u16_be(12u16)  // PTR
+    out.push_u16_be(1u16)   // IN
+    out.into_vec()
+}
+
+priv fn push_dns_name(mut out: std.bytes.Bytes, name: str) {
+    let labels = name.split(".")
+    for label in labels {
+        if label.is_empty() {
+            continue
+        }
+        if label.len() > 63u64 {
+            continue
+        }
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0u8)
+}
+
+// ---------------------------------------------------------------------------
+// DNS name decoding and UTF-8 safe unescaping
+// ---------------------------------------------------------------------------
+
+priv fn byte_at(packet: [u8], at: u64) -> Option<u8> {
+    if at < packet.len() {
+        .Some(packet[at])
+    } else {
+        .None
+    }
+}
+
+priv fn u16_at(packet: [u8], at: u64) -> Option<u16> {
+    if at + 2u64 > packet.len() {
+        return .None
+    }
+    let hi = packet[at].to_u32()
+    let lo = packet[at + 1u64].to_u32()
+    .Some(((hi << 8u32) | lo).to_u16())
+}
+
+priv fn u32_at(packet: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > packet.len() {
+        return .None
+    }
+    let a = packet[at].to_u32()
+    let b = packet[at + 1u64].to_u32()
+    let c = packet[at + 2u64].to_u32()
+    let d = packet[at + 3u64].to_u32()
+    .Some((a << 24u32) | (b << 16u32) | (c << 8u32) | d)
+}
+
+priv fn push_dec_byte(mut out: str, b: u8) {
+    let digit0 = (b / 100u8).to_u32()
+    let rem = b % 100u8
+    let digit1 = (rem / 10u8).to_u32()
+    let digit2 = (rem % 10u8).to_u32()
+    std.text.push_scalar(mut out, 48u32 + digit0)
+    std.text.push_scalar(mut out, 48u32 + digit1)
+    std.text.push_scalar(mut out, 48u32 + digit2)
+}
+
+priv fn escape_label_bytes(mut out: str, packet: [u8], start: u64, len: u64) {
+    for i in 0..len {
+        let b = packet[start + i]
+        if b >= 33u8 && b <= 126u8 && b != 46u8 && b != 92u8 {
+            std.text.push_scalar(mut out, b.to_u32())
+        } else {
+            out.push("\\")
+            push_dec_byte(mut out, b)
+        }
+    }
+}
+
+/// Read a name from the packet, following compression pointers safely.
+/// Returns the presentation-escaped name (with a trailing dot) and the offset
+/// just past the name in the original path.
+priv fn read_name(packet: [u8], start: u64) -> Option<(str, u64)> {
+    if start >= packet.len() {
+        return .None
+    }
+    let out: str = ""
+    let at = start
+    let next = start
+    let jumped = false
+    let transitions = 0u64
+    let total_len = 0u64
+    let done = false
+    while !done {
+        if transitions > 128u64 {
+            return .None
+        }
+        let .Some(b) = byte_at(packet, at) else { return .None }
+        if b == 0u8 {
+            if !jumped {
+                next = at + 1u64
+            }
+            done = true
+        } else if (b & 0xC0u8) == 0xC0u8 {
+            let .Some(lo) = byte_at(packet, at + 1u64) else { return .None }
+            let ptr = (((b & 0x3Fu8).to_u64()) << 8u64) | lo.to_u64()
+            if ptr >= packet.len() {
+                return .None
+            }
+            if !jumped {
+                next = at + 2u64
+                jumped = true
+            }
+            at = ptr
+            transitions += 1u64
+        } else if (b & 0xC0u8) != 0u8 {
+            return .None
+        } else {
+            let len = b.to_u64()
+            if len > 63u64 {
+                return .None
+            }
+            if at + 1u64 + len > packet.len() {
+                return .None
+            }
+            total_len += len + 1u64
+            if total_len > 255u64 {
+                return .None
+            }
+            if !out.is_empty() {
+                out.push(".")
+            }
+            escape_label_bytes(mut out, packet, at + 1u64, len)
+            at += 1u64 + len
+            if !jumped {
+                next = at
+            }
+        }
+    }
+    if !out.is_empty() {
+        out.push(".")
+    }
+    .Some((out, next))
+}
+
+/// Decode DNS presentation escapes (`\DDD` decimal byte escapes and `\x`
+/// literals) by collecting raw bytes and decoding UTF-8 once at the end.
+pub fn unescape_dns_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b != 92u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            if i + 3u64 < n {
+                let d0 = raw.byte(i + 1u64)
+                let d1 = raw.byte(i + 2u64)
+                let d2 = raw.byte(i + 3u64)
+                let all_digits = d0 >= 48u8 && d0 <= 57u8
+                    && d1 >= 48u8 && d1 <= 57u8
+                    && d2 >= 48u8 && d2 <= 57u8
+                if all_digits {
+                    let value = (d0 - 48u8).to_u32() * 100u32
+                        + (d1 - 48u8).to_u32() * 10u32
+                        + (d2 - 48u8).to_u32()
+                    if value <= 255u32 {
+                        out.push_byte(value.to_u8())
+                        i += 4u64
+                        continue
+                    }
+                }
+            }
+            if i + 1u64 < n {
+                out.push_byte(raw.byte(i + 1u64))
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    let decoded: Option<str> = try {
+        .Some(std.bytes.to_str(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match decoded {
+        .Some(s) => s,
+        .None => std.text.from_utf8_lossy(out.view_of())
+    }
+}
+
+/// Extract the human-readable instance label from a service fullname.
+pub fn instance_name(fullname: str) -> str {
+    let text = unescape_dns_text(fullname)
+    let idx_opt: Option<u64> = try {
+        .Some(std.text.find(text, "._elg._tcp")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match idx_opt {
+        .Some(idx) => text[0u64..idx].clone(),
+        .None => text
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TXT records
+// ---------------------------------------------------------------------------
+
+priv fn parse_txt_rdata(packet: [u8], start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pos = start
+    while pos < end {
+        let len = packet[pos].to_u64()
+        pos += 1u64
+        if len == 0u64 {
+            break
+        }
+        if pos + len > end {
+            break
+        }
+        let text = std.text.from_utf8_lossy(packet[pos..pos + len])
+        out.push(text)
+        pos += len
+    }
+    out
+}
+
+pub fn txt_value(entries: [str], key: str) -> Option<str> {
+    let prefix = "${key}="
+    for i in 0..entries.len() {
+        if entries[i].starts_with(prefix) {
+            return .Some(entries[i][prefix.len()..].clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Packet parser
+// ---------------------------------------------------------------------------
+
+/// Parse every answer/authority/additional record in a DNS packet. Malformed
+/// input yields whatever was parsed before the fault, never a trap.
+pub fn parse_dns_packet(packet: [u8]) -> Vec<MdnsRecord> {
+    let out: Vec<MdnsRecord> = Vec.new()
+    if packet.len() < 12u64 {
+        return out
+    }
+    let qd = u16_at(packet, 4u64) ?? 0u16
+    let an = u16_at(packet, 6u64) ?? 0u16
+    let ns = u16_at(packet, 8u64) ?? 0u16
+    let ar = u16_at(packet, 10u64) ?? 0u16
+    let qcount = qd.to_u64()
+    let rcount = an.to_u64() + ns.to_u64() + ar.to_u64()
+    if qcount + rcount > 4096u64 {
+        return out
+    }
+    let at = 12u64
+    for _q in 0..qcount {
+        let name_opt = read_name(packet, at)
+        let .Some(pair) = name_opt else { return out }
+        at = pair.1
+        if at + 4u64 > packet.len() {
+            return out
+        }
+        at += 4u64
+    }
+    for _r in 0..rcount {
+        let owner_opt = read_name(packet, at)
+        let .Some(opair) = owner_opt else { return out }
+        let owner = opair.0
+        at = opair.1
+        if at + 10u64 > packet.len() {
+            return out
+        }
+        let rtype = u16_at(packet, at) ?? 0u16
+        let _rclass = u16_at(packet, at + 2u64) ?? 0u16
+        let ttl = u32_at(packet, at + 4u64) ?? 0u32
+        let rdlen = (u16_at(packet, at + 8u64) ?? 0u16).to_u64()
+        let rdata_start = at + 10u64
+        if rdata_start + rdlen > packet.len() {
+            return out
+        }
+        let rdata_end = rdata_start + rdlen
+        if rtype == 12u16 {
+            let target_opt = read_name(packet, rdata_start)
+            if target_opt is .Some(tpair) {
+                out.push(MdnsRecord {
+                    owner: owner.clone(),
+                    ttl: ttl,
+                    data: MdnsRecordData.Ptr { target: tpair.0 }
+                })
+            }
+        } else if rtype == 33u16 {
+            if rdlen >= 6u64 {
+                let priority = u16_at(packet, rdata_start) ?? 0u16
+                let weight = u16_at(packet, rdata_start + 2u64) ?? 0u16
+                let port = u16_at(packet, rdata_start + 4u64) ?? 0u16
+                let _ = (priority, weight)
+                let target_opt = read_name(packet, rdata_start + 6u64)
+                if target_opt is .Some(tpair) {
+                    out.push(MdnsRecord {
+                        owner: owner.clone(),
+                        ttl: ttl,
+                        data: MdnsRecordData.Srv { target: tpair.0, port: port }
+                    })
+                }
+            }
+        } else if rtype == 16u16 {
+            let entries = parse_txt_rdata(packet, rdata_start, rdata_end)
+            out.push(MdnsRecord {
+                owner: owner.clone(),
+                ttl: ttl,
+                data: MdnsRecordData.Txt { entries: entries }
+            })
+        } else if rtype == 1u16 {
+            if rdlen == 4u64 {
+                let octets: [u8; 4] = [
+                    packet[rdata_start],
+                    packet[rdata_start + 1u64],
+                    packet[rdata_start + 2u64],
+                    packet[rdata_start + 3u64]
+                ]
+                let address = std.sys.Ipv4Addr.from_octets(octets)
+                out.push(MdnsRecord {
+                    owner: owner.clone(),
+                    ttl: ttl,
+                    data: MdnsRecordData.A { address: address }
+                })
+            }
+        }
+        at = rdata_end
+    }
+    out
+}
+
+priv fn record_kind(rec: MdnsRecord) -> u16 {
+    match rec.data {
+        .Ptr { .. } => 12u16,
+        .Srv { .. } => 33u16,
+        .Txt { .. } => 16u16,
+        .A { .. } => 1u16
+    }
+}
+
+priv fn event_fullname(rec: MdnsRecord) -> str {
+    match rec.data {
+        .Ptr { target } => target.clone(),
+        .Srv { .. } | .Txt { .. } | .A { .. } => rec.owner.clone()
+    }
+}
+
+/// Build resolved services from a set of records (typically a packet or cache).
+pub fn discover_from_records(records: [MdnsRecord]) -> Vec<Discovered> {
+    let out: Vec<Discovered> = Vec.new()
+    let instances: Vec<str> = Vec.new()
+    for i in 0..records.len() {
+        match records[i].data {
+            .Ptr { target } => {
+                if records[i].ttl > 0u32 && !instances.contains(target) {
+                    instances.push(target.clone())
+                }
+            },
+            .Srv { .. } => {
+                let lower = std.text.lower(records[i].owner)
+                if records[i].ttl > 0u32
+                    && lower.ends_with("._elg._tcp.local.")
+                    && !instances.contains(records[i].owner)
+                {
+                    instances.push(records[i].owner.clone())
+                }
+            },
+            _ => ()
+        }
+    }
+    for inst_idx in 0..instances.len() {
+        let instance = instances[inst_idx].clone()
+        let srv_host: Option<str> = .None
+        let srv_port: u16 = MDNS_DEFAULT_DEVICE_PORT
+        let txt_entries: Vec<str> = Vec.new()
+        // find SRV and TXT for this instance
+        let found_srv = false
+        let found_txt = false
+        for i in 0..records.len() {
+            if records[i].ttl == 0u32 || records[i].owner != instance {
+                continue
+            }
+            match records[i].data {
+                .Srv { target, port } if !found_srv => {
+                    srv_host = .Some(target.clone())
+                    srv_port = if port == 0u16 { MDNS_DEFAULT_DEVICE_PORT } else { port }
+                    found_srv = true
+                },
+                .Srv { .. } => (),
+                .Txt { entries } if !found_txt => {
+                    for e in entries {
+                        txt_entries.push(e.clone())
+                    }
+                    found_txt = true
+                },
+                .Txt { .. } => (),
+                _ => ()
+            }
+        }
+        let .Some(host) = srv_host else { continue }
+        let .Some(raw_id) = txt_value(txt_entries, "id") else { continue }
+        let .Some(id) = gaffer.core.text.normalize_id(raw_id) else { continue }
+        let address_opt: Option<std.sys.Ipv4Addr> = .None
+        for i in 0..records.len() {
+            if records[i].ttl == 0u32 || records[i].owner != host {
+                continue
+            }
+            match records[i].data {
+                .A { address } => {
+                    match address_opt {
+                        .None => address_opt = .Some(address),
+                        .Some(current) => {
+                            if address < current {
+                                address_opt = .Some(address)
+                            }
+                        }
+                    }
+                },
+                _ => ()
+            }
+        }
+        let .Some(address) = address_opt else { continue }
+        let name = gaffer.core.text.sanitize(instance_name(instance))
+        let model_raw = txt_value(txt_entries, "md") ?? ""
+        let model = gaffer.core.text.sanitize(model_raw)
+        let duplicate = for j in 0..out.len() {
+            if out[j].id == id {
+                break true
+            }
+        } else {
+            false
+        }
+        if duplicate {
+            continue
+        }
+        out.push(Discovered {
+            id: id,
+            fullname: instance.clone(),
+            name: name,
+            model: model,
+            address: address,
+            port: srv_port
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tracker: requery policy and lapse bookkeeping
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Sighting {
+    New,
+    Returned,
+    Again
+}
+
+pub struct Tracker {
+    pub live: Vec<(str, str)>,
+    pub lapsed: Vec<str>,
+    pub next_requery_ns: Option<u64>
+}
+
+pub fn Tracker.new() -> Tracker {
+    Tracker {
+        live: Vec.new<(str, str)>(),
+        lapsed: Vec.new<str>(),
+        next_requery_ns: .None
+    }
+}
+
+fn tracker_live_elsewhere(t: Tracker, fullname: str, id: str) -> bool {
+    for i in 0..t.live.len() {
+        if t.live[i].0 != fullname && t.live[i].1 == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Tracker.resolved(mut t: Tracker, fullname: str, id: str) -> Sighting {
+    let returned = false
+    let li: Option<u64> = .None
+    for i in 0..t.lapsed.len() {
+        if t.lapsed[i] == id {
+            li = .Some(i)
+            break
+        }
+    }
+    if li is .Some(i) {
+        let _ = t.lapsed.try_remove(i)
+        returned = true
+    }
+    if t.lapsed.len() == 0u64 {
+        t.next_requery_ns = .None
+    }
+    let first = false
+    let found_live = for i in 0..t.live.len() {
+        if t.live[i].0 == fullname {
+            t.live[i].1 = id.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_live {
+        t.live.push((fullname.clone(), id.clone()))
+        first = true
+    }
+    if returned {
+        .Returned
+    } else if first && !tracker_live_elsewhere(t, fullname, id) {
+        .New
+    } else {
+        .Again
+    }
+}
+
+pub fn Tracker.removed(mut t: Tracker, fullname: str, now_ns: u64) -> Option<str> {
+    let idx: Option<u64> = .None
+    for i in 0..t.live.len() {
+        if t.live[i].0 == fullname {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { return .None }
+    let id = t.live[i].1.clone()
+    let _ = t.live.try_remove(i)
+    if tracker_live_elsewhere(t, fullname, id) {
+        return .None
+    }
+    if !t.lapsed.contains(id) {
+        t.lapsed.push(id.clone())
+    }
+    let soon = now_ns + REQUERY_PROMPTLY_NS
+    t.next_requery_ns = match t.next_requery_ns {
+        .Some(at) => .Some(if at < soon { at } else { soon }),
+        .None => .Some(soon)
+    }
+    .Some(id)
+}
+
+pub fn Tracker.requeried(mut t: Tracker, now_ns: u64) {
+    if t.lapsed.len() == 0u64 {
+        t.next_requery_ns = .None
+    } else {
+        t.next_requery_ns = .Some(now_ns + REQUERY_INTERVAL_NS)
+    }
+}
+
+pub fn Tracker.requery_due(t: Tracker, now_ns: u64) -> bool {
+    match t.next_requery_ns {
+        .Some(at) => now_ns >= at,
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime socket and record cache
+// ---------------------------------------------------------------------------
+
+pub struct CachedRecord {
+    pub record: MdnsRecord,
+    pub expires_ns: u64
+}
+
+pub struct MdnsRuntime {
+    pub raw: i32,
+    pub port: u16,
+    pub use_multicast: bool,
+    pub dest: std.sys.SocketAddr,
+    pub query: Vec<u8>,
+    pub cache: Vec<CachedRecord>
+}
+
+priv fn ip_multicast_ttl_opt() -> i32 {
+    if std.os.macos() { 10 } else { 33 }
+}
+
+pub fn MdnsRuntime.disabled(port: u16) -> MdnsRuntime {
+    let dest = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224u8, 0u8, 0u8, 251u8]), port)
+    MdnsRuntime {
+        raw: -1i32,
+        port: port,
+        use_multicast: true,
+        dest: dest,
+        query: build_query(),
+        cache: Vec.new<CachedRecord>()
+    }
+}
+
+pub fn MdnsRuntime.open(port: u16, no_mdns: bool) -> MdnsRuntime needs { std.sys.Net, std.os.Libc } {
+    if no_mdns || port == 0u16 {
+        return MdnsRuntime.disabled(port)
+    }
+    let r = MdnsRuntime.disabled(port)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.socket(.V4, .Datagram)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = fd_opt else { return r }
+    let _ = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let _ = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let bind_ok: bool = try {
+        std.sys.Net.bind(fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !bind_ok {
+        std.sys.Net.close_quiet(move fd)
+        return r
+    }
+    let joined: bool = try {
+        std.sys.Net.join_multicast_v4(
+            fd,
+            std.sys.Ipv4Addr.from_octets([224u8, 0u8, 0u8, 251u8]),
+            std.sys.Ipv4Addr.UNSPECIFIED
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !joined {
+        std.sys.Net.close_quiet(move fd)
+        return r
+    }
+    let _ = try {
+        std.os.set_option(fd, 0i32, ip_multicast_ttl_opt(), 255)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        return r
+    }
+    MdnsRuntime {
+        raw: std.os.into_raw(move fd),
+        port: port,
+        use_multicast: true,
+        dest: r.dest,
+        query: r.query,
+        cache: Vec.new<CachedRecord>()
+    }
+}
+
+pub fn MdnsRuntime.is_enabled(r: MdnsRuntime) -> bool {
+    r.raw >= 0i32
+}
+
+pub fn MdnsRuntime.send_query(r: MdnsRuntime) needs { std.sys.Net } {
+    if r.raw < 0i32 {
+        return
+    }
+    let fd = std.os.from_raw(r.raw)
+    let _ = try {
+        let _ = std.sys.Net.send_to(fd, r.dest, r.query)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+pub fn MdnsRuntime.close(mut r: MdnsRuntime) needs { std.sys.Net } {
+    if r.raw >= 0i32 {
+        let fd = std.os.from_raw(r.raw)
+        std.sys.Net.close_quiet(move fd)
+        r.raw = -1i32
+    }
+}
+
+priv fn upsert_record(mut r: MdnsRuntime, rec: MdnsRecord, now_ns: u64) {
+    let kind = record_kind(rec)
+    let ttl_ns = std.num.max(rec.ttl.to_u64(), 1u64)
+    let span = if ttl_ns > 86_400u64 { 86_400u64 * 1_000_000_000u64 } else { ttl_ns * 1_000_000_000u64 }
+    let expires = now_ns + span
+    for i in 0..r.cache.len() {
+        if r.cache[i].record.owner == rec.owner && record_kind(r.cache[i].record) == kind {
+            r.cache[i] = CachedRecord { record: rec.clone(), expires_ns: expires }
+            return
+        }
+    }
+    if r.cache.len() >= 256u64 {
+        let _ = r.cache.try_remove(0u64)
+    }
+    r.cache.push(CachedRecord { record: rec.clone(), expires_ns: expires })
+}
+
+priv fn remove_owner(mut r: MdnsRuntime, fullname: str, ttl_zero: bool) -> bool {
+    let before = r.cache.len()
+    let kept: Vec<CachedRecord> = Vec.new()
+    for i in 0..r.cache.len() {
+        let rec = r.cache[i].record.clone()
+        let drop = false
+        if ttl_zero {
+            if rec.owner == fullname {
+                drop = true
+            } else {
+                match rec.data {
+                    .Ptr { target } => {
+                        if target == fullname {
+                            drop = true
+                        }
+                    },
+                    _ => ()
+                }
+            }
+        }
+        if !drop {
+            kept.push(CachedRecord { record: rec, expires_ns: r.cache[i].expires_ns })
+        }
+    }
+    r.cache = kept
+    r.cache.len() != before
+}
+
+pub fn MdnsRuntime.ingest(mut r: MdnsRuntime, packet: [u8], now_ns: u64) -> Vec<MdnsEvent> {
+    let events: Vec<MdnsEvent> = Vec.new()
+    let records = parse_dns_packet(packet)
+    for i in 0..records.len() {
+        let rec = records[i].clone()
+        if rec.ttl == 0u32 {
+            let fullname = event_fullname(rec)
+            let _ = remove_owner(mut r, fullname, true)
+            events.push(MdnsEvent.Lapsed { fullname: fullname })
+        } else {
+            upsert_record(mut r, rec, now_ns)
+        }
+    }
+    let cache_records: Vec<MdnsRecord> = Vec.new()
+    for i in 0..r.cache.len() {
+        cache_records.push(r.cache[i].record.clone())
+    }
+    let found = discover_from_records(cache_records)
+    for i in 0..found.len() {
+        events.push(MdnsEvent.Found { found: Discovered {
+            id: found[i].id.clone(),
+            fullname: found[i].fullname.clone(),
+            name: found[i].name.clone(),
+            model: found[i].model.clone(),
+            address: found[i].address,
+            port: found[i].port
+        }})
+    }
+    events
+}
+
+pub fn MdnsRuntime.expire(mut r: MdnsRuntime, now_ns: u64) -> Vec<MdnsEvent> {
+    let events: Vec<MdnsEvent> = Vec.new()
+    let lapsed: Vec<str> = Vec.new()
+    for i in 0..r.cache.len() {
+        if now_ns >= r.cache[i].expires_ns {
+            let fullname = event_fullname(r.cache[i].record.clone())
+            if !lapsed.contains(fullname) {
+                lapsed.push(fullname.clone())
+                events.push(MdnsEvent.Lapsed { fullname: fullname })
+            }
+        }
+    }
+    if lapsed.len() == 0u64 {
+        return events
+    }
+    let kept: Vec<CachedRecord> = Vec.new()
+    for i in 0..r.cache.len() {
+        let rec = r.cache[i].record.clone()
+        let expired = now_ns >= r.cache[i].expires_ns
+        let related = lapsed.contains(rec.owner)
+            || match rec.data {
+                .Ptr { target } => lapsed.contains(target),
+                _ => false
+            }
+        if !expired && !related {
+            kept.push(CachedRecord { record: rec, expires_ns: r.cache[i].expires_ns })
+        }
+    }
+    r.cache = kept
+    events
+}
+
+pub fn MdnsRuntime.next_expiry_ns(r: MdnsRuntime) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for i in 0..r.cache.len() {
+        let at = r.cache[i].expires_ns
+        match earliest {
+            .None => earliest = .Some(at),
+            .Some(cur) => {
+                if at < cur {
+                    earliest = .Some(at)
+                }
+            }
+        }
+    }
+    earliest
+}
+
+/// Non-blocking drain of pending mDNS datagrams.
+pub fn MdnsRuntime.poll(mut r: MdnsRuntime, now_ns: u64) -> Vec<MdnsEvent> needs { std.sys.Net } {
+    let events: Vec<MdnsEvent> = Vec.new()
+    if r.raw < 0i32 {
+        return events
+    }
+    let buf = std.bytes.Bytes.with_capacity(9000u64)
+    let running = true
+    while running {
+        buf.clear()
+        let fd = std.os.from_raw(r.raw)
+        let got: Option<Vec<u8>> = try {
+            let _info = std.sys.Net.recv_from(fd, mut buf, 9000u64)?
+            .Some(buf.view_of().to_vec())
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move fd)
+        let .Some(packet) = got else { break }
+        let more = r.ingest(packet, now_ns)
+        for e in move more {
+            events.push(e)
+        }
+    }
+    events
+}

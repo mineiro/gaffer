@@ -1,0 +1,1779 @@
+namespace gaffer.tui
+
+// Pure model for the studio lighting desk: state, messages, and reduction.
+// Nothing here touches sockets or a terminal, so every interaction is testable headlessly.
+
+/// What the header badge reports about the link to gafferd.
+@derive(Copy, Eq, Show)
+pub enum ConnStatus {
+    Connected,
+    Demo,
+    Reconnecting
+}
+
+/// Which modal overlay is open, if any.
+@derive(Copy, Eq, Show)
+pub enum Modal {
+    None,
+    Scenes,
+    Hand,
+    Gang,
+    AddDevice,
+    Help
+}
+
+/// Display titles for The Hand options in canonical order.
+pub const HAND_TITLES: [str; 5] = ["Tungsten", "Fade", "Soft Switch", "In Turn", "Nod"]
+
+/// Command-line configuration parsed from `std.os.args()`.
+pub struct CliOptions {
+    pub socket: Option<str> = .None,
+    pub demo: bool = false,
+    pub help: bool = false,
+    pub version: bool = false,
+    pub error: Option<str> = .None
+}
+
+/// Everything the console remembers between frames.
+pub struct AppState {
+    pub desk: gaffer.ipc.DeskSnapshot,
+    pub status: ConnStatus,
+    pub toast: str,
+    pub toast_error: bool,
+    pub selected: u64,
+    pub selected_id: str,
+    pub solo_trim: bool,
+    pub show_inspector: bool,
+    pub blackout_active: bool,
+    pub blackout_ids: Vec<str>,
+    pub confirmed: Vec<(str, gaffer.core.state.LightState)>,
+    pub filter: str,
+    pub filter_editing: bool,
+    pub filter_input: tui.TextInputState,
+    pub modal: Modal,
+    pub modal_cursor: u64,
+    pub scene_input: tui.TextInputState,
+    pub add_addr: tui.TextInputState,
+    pub add_name: tui.TextInputState,
+    pub add_field: u8,
+    pub gang_partner: u64,
+    pub pending_cmds: Vec<gaffer.ipc.Request>,
+    pub quit: bool
+}
+
+/// Every user intent the console can reduce, whether from a key or a click.
+@derive(Eq, Show)
+pub enum Msg {
+    Key { pub code: u32, pub mods: u8 },
+    SelectRow { pub row: u64 },
+    TogglePower,
+    AdjustBrightness { pub delta: i32 },
+    AdjustBrightnessAlone { pub delta: i32 },
+    ToggleSoloTrim,
+    ToggleBlackout,
+    ToggleInspector,
+    SetKelvin { pub kelvin: u16 },
+    CueApply { pub index: u64 },
+    AdjustTemp { pub delta: i32 },
+    AdjustHue { pub delta: i32 },
+    AdjustSat { pub delta: i32 },
+    ToggleMode,
+    Identify,
+    Undo,
+    Rescan,
+    ToggleLinkMode,
+    Unlink,
+    ToggleStudio,
+    OpenScenes,
+    OpenHand,
+    OpenGang,
+    OpenAddDevice,
+    OpenHelp,
+    CloseModal,
+    SceneSelect { pub index: u64 },
+    SceneApply,
+    SceneSave,
+    SceneDelete,
+    OptionToggle { pub index: u64 },
+    GangPartner { pub index: u64 },
+    GangLink { pub mirror: bool },
+    GangModeToggle,
+    GangUnlink,
+    GangLevel { pub delta: i32 },
+    AddField { pub field: u8 },
+    AddSubmit,
+    DeskSnapshot { pub desk: gaffer.ipc.DeskSnapshot },
+    Connected,
+    Disconnected { pub reason: str },
+    Toast { pub text: str },
+    CommandFailed { pub text: str }
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+
+/// A console attached to a live daemon, waiting for the first snapshot.
+pub fn AppState.live(socket_path: str) -> AppState {
+    let _ = socket_path
+    let state: AppState = AppState.empty(gaffer.ipc.DeskSnapshot.empty(), .Reconnecting)
+    state.toast = "Connecting to gafferd…"
+    state
+}
+
+/// The offline demo desk: a realistic five-accessory studio with a gang, HSV strip,
+/// a Mini on battery, a Ring Light, and one unreachable Neo.
+pub fn AppState.demo() -> AppState {
+    let state: AppState = AppState.empty(demo_desk(), .Demo)
+    state
+}
+
+/// Blank state over any desk snapshot.
+pub fn AppState.empty(desk: gaffer.ipc.DeskSnapshot, status: ConnStatus) -> AppState {
+    let selected_row: u64 = if desk.lights.len() > 0 { 1 } else { 0 }
+    let first_id: str = if desk.lights.len() > 0 { desk.lights[0].id.clone() } else { "" }
+    let confirmed: Vec<(str, gaffer.core.state.LightState)> = []
+    for i in 0..desk.lights.len() {
+        confirmed.push((desk.lights[i].id.clone(), desk.lights[i].state))
+    }
+    AppState {
+        desk: desk.clone(),
+        status: status,
+        toast: "",
+        toast_error: false,
+        selected: selected_row,
+        selected_id: first_id,
+        solo_trim: false,
+        show_inspector: true,
+        blackout_active: false,
+        blackout_ids: [],
+        confirmed: confirmed,
+        filter: "",
+        filter_editing: false,
+        filter_input: tui.TextInputState.single_line(),
+        modal: .None,
+        modal_cursor: 0,
+        scene_input: tui.TextInputState.single_line(),
+        add_addr: tui.TextInputState.single_line(),
+        add_name: tui.TextInputState.single_line(),
+        add_field: 0,
+        gang_partner: 0,
+        pending_cmds: [],
+        quit: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI parsing
+
+/// Parse `--socket`, `--demo`, `--help` and `--version`; first problem lands in `error`.
+pub fn parse_args(args: Vec<str>) -> CliOptions {
+    let opts: CliOptions = CliOptions {}
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--demo" {
+            opts.demo = true
+        } else if a == "--help" || a == "-h" {
+            opts.help = true
+        } else if a == "--version" || a == "-V" {
+            opts.version = true
+        } else if a == "--socket" {
+            if i + 1 < n {
+                i += 1
+                opts.socket = .Some(args[i].clone())
+            } else if opts.error.is_none() {
+                opts.error = .Some("--socket needs a path")
+            }
+        } else if a.starts_with("--socket=") {
+            let parts: Vec<str> = a.split("=")
+            if parts.len() == 2 && !parts[1].is_empty() {
+                opts.socket = .Some(parts[1].clone())
+            } else if opts.error.is_none() {
+                opts.error = .Some("--socket needs a path")
+            }
+        } else if opts.error.is_none() {
+            opts.error = .Some("unknown option `${a}`")
+        }
+        i += 1
+    }
+    opts
+}
+
+// ---------------------------------------------------------------------------
+// Demo desk
+
+priv fn demo_battery(level: u16) -> gaffer.core.settings.BatteryInfo {
+    gaffer.core.settings.BatteryInfo {
+        power_source: 0,
+        level_hundredths: level,
+        status: 1,
+        current_battery_voltage_mv: 3900,
+        input_charge_voltage_mv: 5000,
+        input_charge_current_ma: 1200
+    }
+}
+
+priv fn demo_wifi(ssid: str, rssi: i32) -> Option<gaffer.core.settings.WifiInfo> {
+    .Some(gaffer.core.settings.WifiInfo { ssid: ssid.clone(), frequency_mhz: 5180, rssi: rssi })
+}
+
+priv fn demo_light(
+    id: str,
+    name: str,
+    kind: gaffer.core.accessory.AccessoryKind,
+    board: u16,
+    model: str,
+    address: str,
+    online: bool,
+    state: gaffer.core.state.LightState,
+    wifi: Option<gaffer.core.settings.WifiInfo>,
+    battery: Option<gaffer.core.settings.BatteryInfo>,
+    gang: Option<gaffer.ipc.GangView>,
+) -> gaffer.ipc.LightView {
+    gaffer.ipc.LightView {
+        id: id.clone(),
+        name: name.clone(),
+        device_name: model.clone(),
+        model: model.clone(),
+        firmware: "1.0.4",
+        firmware_build: 199,
+        serial_number: "SN-STUDIO-${board}",
+        address: address.clone(),
+        board_type: board,
+        kind: kind,
+        capabilities: gaffer.core.accessory.capabilities_for_board(board),
+        online: online,
+        online_count: if online { 1 } else { 0 },
+        state: state,
+        last_error: if online { "" } else { "connection timed out" },
+        hidden: false,
+        is_group: false,
+        led_count: 1,
+        gang: gang.clone(),
+        wifi: wifi.clone(),
+        battery: battery,
+        power_info: .None,
+        remote_info: .None,
+        settings: .Some(gaffer.core.settings.LightSettings.default())
+    }
+}
+
+priv fn demo_swatch(
+    id: str,
+    st: gaffer.core.state.LightState,
+    gang_group: i32,
+) -> gaffer.ipc.SceneSwatch {
+    gaffer.ipc.SceneSwatch {
+        id: id.clone(),
+        on: st.on,
+        brightness: st.brightness,
+        kelvin: st.kelvin,
+        color_mode: st.color_mode,
+        hue: st.hue,
+        saturation: st.saturation,
+        gang_group: gang_group
+    }
+}
+
+/// Build the five-accessory mock studio desk.
+pub fn demo_desk() -> gaffer.ipc.DeskSnapshot {
+    let key_id: str = "E8:9F:6D:11:20:01"
+    let fill_id: str = "E8:9F:6D:11:20:02"
+    let strip_id: str = "E8:9F:6D:11:20:03"
+    let ring_id: str = "E8:9F:6D:11:20:04"
+    let neo_id: str = "E8:9F:6D:11:20:05"
+    let key_label: str = gaffer.core.accessory.kind_label(.KeyLightMk2)
+
+    let gang: gaffer.ipc.GangView = gaffer.ipc.GangView {
+        mode: "offset",
+        reference: key_id.clone(),
+        members: [
+            gaffer.core.link.LinkOffset { id: key_id.clone(), offset: 0 },
+            gaffer.core.link.LinkOffset { id: fill_id.clone(), offset: -14 }
+        ]
+    }
+
+    let key: gaffer.ipc.LightView = demo_light(
+        key_id, "Key Light", .KeyLightMk2, 205, key_label,
+        "192.168.1.101:9123", true,
+        gaffer.core.state.LightState.cct(true, 78, 4200),
+        demo_wifi("Studio 5G", -48), .None, .Some(gang.clone())
+    )
+    let fill: gaffer.ipc.LightView = demo_light(
+        fill_id, "Fill Light", .KeyLightMini, 202, "Key Light Mini",
+        "192.168.1.102:9123", true,
+        gaffer.core.state.LightState.cct(true, 64, 3600),
+        demo_wifi("Studio 5G", -54), .Some(demo_battery(7800)), .Some(gang.clone())
+    )
+    let strip: gaffer.ipc.LightView = demo_light(
+        strip_id, "Rim Strip", .LightStrip, 57, "Light Strip",
+        "192.168.1.103:9123", true,
+        gaffer.core.state.LightState.hsv(true, 85, 24, 100),
+        demo_wifi("Studio 5G", -61), .None, .None
+    )
+    let ring: gaffer.ipc.LightView = demo_light(
+        ring_id, "Halo Ring", .RingLight, 201, "Ring Light",
+        "192.168.1.104:9123", true,
+        gaffer.core.state.LightState.cct(false, 40, 3000),
+        demo_wifi("Studio Guest", -66), .None, .None
+    )
+    let neo: gaffer.ipc.LightView = demo_light(
+        neo_id, "Backdrop", .KeyLightNeo, 210, "Key Light Neo",
+        "192.168.1.105:9123", false,
+        gaffer.core.state.LightState.cct(false, 20, 4000),
+        .None, .None, .None
+    )
+
+    let desk: gaffer.ipc.DeskSnapshot = gaffer.ipc.DeskSnapshot {
+        version: gaffer.core.VERSION,
+        build_id: "demo",
+        protocol_version: gaffer.ipc.PROTOCOL_VERSION,
+        pid: 0,
+        platform: "demo",
+        lights: [key, fill, strip, ring, neo],
+        group: gaffer.ipc.LightView.empty_group(),
+        links: [gang],
+        scenes: ["Interview", "Product Shot"],
+        scene_previews: [
+            gaffer.ipc.ScenePreview {
+                name: "Interview",
+                swatches: [
+                    demo_swatch(key_id, gaffer.core.state.LightState.cct(true, 78, 4200), 0),
+                    demo_swatch(fill_id, gaffer.core.state.LightState.cct(true, 64, 3600), 0),
+                    demo_swatch(strip_id, gaffer.core.state.LightState.hsv(true, 85, 24, 100), -1),
+                    demo_swatch(ring_id, gaffer.core.state.LightState.cct(false, 40, 3000), -1),
+                    demo_swatch(neo_id, gaffer.core.state.LightState.cct(false, 20, 4000), -1)
+                ],
+                active: true,
+                drifted: false
+            },
+            gaffer.ipc.ScenePreview {
+                name: "Product Shot",
+                swatches: [
+                    demo_swatch(key_id, gaffer.core.state.LightState.cct(true, 92, 5600), 0),
+                    demo_swatch(fill_id, gaffer.core.state.LightState.cct(true, 78, 5600), 0),
+                    demo_swatch(strip_id, gaffer.core.state.LightState.hsv(true, 85, 217, 76), -1),
+                    demo_swatch(ring_id, gaffer.core.state.LightState.cct(true, 60, 5600), -1),
+                    demo_swatch(neo_id, gaffer.core.state.LightState.cct(false, 20, 4000), -1)
+                ],
+                active: false,
+                drifted: false
+            }
+        ],
+        options: gaffer.core.hand.Options {
+            tungsten: true,
+            fade: false,
+            soft_switch: true,
+            in_turn: false,
+            nod: true
+        },
+        light_count: 5,
+        online_count: 4,
+        revision: 1
+    }
+    desk.group.name = "All Lights"
+    desk.group.online = true
+    desk.group.online_count = 4
+    recompute_group(mut desk)
+    desk
+}
+
+// ---------------------------------------------------------------------------
+// Derived views of the desk
+
+/// Recompute the group pseudo-light from the online lamps.
+pub fn recompute_group(mut desk: gaffer.ipc.DeskSnapshot) {
+    let states: Vec<gaffer.core.state.LightState> = []
+    let online: u32 = 0
+    let total: u32 = 0
+    for i in 0..desk.lights.len() {
+        if desk.lights[i].is_group || desk.lights[i].hidden {
+            continue
+        }
+        total += 1
+        if desk.lights[i].online {
+            online += 1
+            states.push(desk.lights[i].state)
+        }
+    }
+    desk.light_count = total
+    desk.online_count = online
+    desk.group.online_count = online
+    desk.group.online = online > 0
+    if states.len() > 0 {
+        match gaffer.core.group.aggregate(states) {
+            .Some(aggregated) => { desk.group.state = aggregated },
+            .None => ()
+        }
+    }
+}
+
+/// Indices into `lights` that survive the fuzzy filter, in desk order.
+pub fn visible_light_indices(lights: [gaffer.ipc.LightView], filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let query: str = filter.trim().clone()
+    if query.is_empty() {
+        for i in 0..lights.len() {
+            if !lights[i].hidden {
+                out.push(i)
+            }
+        }
+        return out
+    }
+    for i in 0..lights.len() {
+        if lights[i].hidden {
+            continue
+        }
+        let name: str = lights[i].name.clone()
+        let hit: bool = tui.fuzzy_score(query, name) is .Some(_)
+        if !hit {
+            let kind: str = gaffer.core.accessory.kind_short(lights[i].kind)
+            hit = tui.fuzzy_score(query, kind) is .Some(_)
+        }
+        if !hit {
+            let model: str = lights[i].model.clone()
+            hit = tui.fuzzy_score(query, model) is .Some(_)
+        }
+        if !hit {
+            let address: str = lights[i].address.clone()
+            hit = tui.fuzzy_score(query, address) is .Some(_)
+        }
+        if hit {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Visible lamp indices ordered for display, keeping ganged members adjacent.
+pub fn visible_display_indices(lights: [gaffer.ipc.LightView], filter: str) -> Vec<u64> {
+    let raw: Vec<u64> = visible_light_indices(lights, filter)
+    let out: Vec<u64> = []
+    let done: Vec<u64> = []
+    for i in 0..raw.len() {
+        let idx: u64 = raw[i]
+        if done.contains(idx) {
+            continue
+        }
+        out.push(idx)
+        done.push(idx)
+        match lights[idx].gang {
+            .Some(gang) => {
+                for m in 0..gang.members.len() {
+                    let mid: str = gang.members[m].id.clone()
+                    for j in 0..raw.len() {
+                        let other: u64 = raw[j]
+                        if other != idx && !done.contains(other) && lights[other].id == mid {
+                            out.push(other)
+                            done.push(other)
+                        }
+                    }
+                }
+            },
+            .None => ()
+        }
+    }
+    out
+}
+
+/// Total rows in the desk pane: row 0 is All Lights, then visible lamps in display order.
+pub fn visible_row_count(state: AppState) -> u64 {
+    1 + visible_display_indices(state.desk.lights, state.filter).len()
+}
+
+/// Desk index of the selected lamp, or None when row 0 (All Lights) is selected.
+pub fn selected_light_index(state: AppState) -> Option<u64> {
+    if state.selected == 0 {
+        return .None
+    }
+    let visible: Vec<u64> = visible_display_indices(state.desk.lights, state.filter)
+    let row: u64 = state.selected - 1
+    if row < visible.len() {
+        .Some(visible[row])
+    } else {
+        .None
+    }
+}
+
+/// Whether the master All Lights row is selected.
+pub fn selected_is_group(state: AppState) -> bool {
+    selected_light_index(state) is .None
+}
+
+/// Refresh the id anchor from the current row cursor.
+pub fn sync_selected_id(mut state: AppState) {
+    match selected_light_index(state) {
+        .Some(index) => {
+            state.selected_id = state.desk.lights[index].id.clone()
+        },
+        .None => {
+            state.selected_id = ""
+        }
+    }
+}
+
+/// Clamp selection to the filtered list and keep the id anchor in step.
+pub fn clamp_selection(mut state: AppState) {
+    let max_row: u64 = visible_row_count(state) - 1
+    if state.selected > max_row {
+        state.selected = max_row
+    }
+    sync_selected_id(mut state)
+}
+
+/// Re-anchor the selected row by light id after a snapshot reorder/filter change.
+pub fn anchor_selection(mut state: AppState) {
+    let anchor: str = state.selected_id.clone()
+    if anchor.is_empty() {
+        if state.selected > 0 && state.desk.lights.len() == 0 {
+            state.selected = 0
+        } else if state.selected > 0 {
+            // Keep an explicit row selection made before the anchor was populated.
+            clamp_selection(mut state)
+            return
+        }
+        state.selected = 0
+        return
+    }
+    let visible: Vec<u64> = visible_display_indices(state.desk.lights, state.filter)
+    for i in 0..visible.len() {
+        if state.desk.lights[visible[i]].id == anchor {
+            state.selected = i + 1
+            return
+        }
+    }
+    // Anchor vanished (filtered out or removed): clamp row and re-sync.
+    clamp_selection(mut state)
+}
+
+/// The last confirmed brightness for a light when local optimistic state differs.
+pub fn confirmed_brightness(state: AppState, id: str) -> Option<u8> {
+    for i in 0..state.confirmed.len() {
+        if state.confirmed[i].0 == id {
+            let old: gaffer.core.state.LightState = state.confirmed[i].1
+            let current: Option<gaffer.core.state.LightState> = .None
+            for j in 0..state.desk.lights.len() {
+                if state.desk.lights[j].id == id {
+                    current = .Some(state.desk.lights[j].state)
+                }
+            }
+            match current {
+                .Some(now) => {
+                    if now != old {
+                        return .Some(old.brightness)
+                    }
+                },
+                .None => ()
+            }
+        }
+    }
+    .None
+}
+
+/// Selector string the daemon understands for the current row.
+pub fn target_selector(state: AppState) -> str {
+    match selected_light_index(state) {
+        .Some(index) => state.desk.lights[index].id.clone(),
+        .None => "all"
+    }
+}
+
+/// Human name of the current target.
+pub fn target_name(state: AppState) -> str {
+    match selected_light_index(state) {
+        .Some(index) => state.desk.lights[index].name.clone(),
+        .None => "All Lights"
+    }
+}
+
+/// Current resolved state of the target.
+pub fn target_state(state: AppState) -> gaffer.core.state.LightState {
+    match selected_light_index(state) {
+        .Some(index) => state.desk.lights[index].state,
+        .None => state.desk.group.state
+    }
+}
+
+/// Candidate desk indices for a gang partner of the selected lamp.
+pub fn gang_candidates(state: AppState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let selected: Option<u64> = selected_light_index(state)
+    for i in 0..state.desk.lights.len() {
+        if state.desk.lights[i].is_group || state.desk.lights[i].hidden {
+            continue
+        }
+        match selected {
+            .Some(index) => if i == index { continue },
+            .None => ()
+        }
+        out.push(i)
+    }
+    out
+}
+
+/// Desk index of the currently chosen gang partner.
+pub fn gang_partner_index(state: AppState) -> Option<u64> {
+    let list: Vec<u64> = gang_candidates(state)
+    if list.is_empty() {
+        return .None
+    }
+    let at: u64 = if state.gang_partner < list.len() { state.gang_partner } else { 0 }
+    .Some(list[at])
+}
+
+/// Gang membership of the selected lamp, if any.
+pub fn selected_gang(state: AppState) -> Option<gaffer.ipc.GangView> {
+    match selected_light_index(state) {
+        .Some(index) => match state.desk.lights[index].gang {
+            .Some(gang) => .Some(gang.clone()),
+            .None => .None
+        },
+        .None => .None
+    }
+}
+
+/// Gang master level derived from the selected lamp and its offset.
+pub fn selected_gang_level(state: AppState) -> Option<i32> {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let light: gaffer.ipc.LightView = state.desk.lights[index].clone()
+            match light.gang {
+                .Some(gang) => {
+                    let offset: i32 = gaffer.ipc.GangView.offset_of(gang, light.id)
+                    .Some(light.state.brightness.to_i32() - offset)
+                },
+                .None => .None
+            }
+        },
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optimistic local updates
+
+priv fn kind_supports_studio(state: AppState, index: u64) -> bool {
+    state.desk.lights[index].capabilities.supports_battery
+}
+
+priv fn apply_optimistic(mut state: AppState, patch: gaffer.core.state.StatePatch) {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let base: gaffer.core.state.LightState = state.desk.lights[index].state
+            state.desk.lights[index].state = patch.apply(base)
+        },
+        .None => {
+            let base: gaffer.core.state.LightState = state.desk.group.state
+            let next: gaffer.core.state.LightState = patch.apply(base)
+            for i in 0..state.desk.lights.len() {
+                if !state.desk.lights[i].is_group {
+                    state.desk.lights[i].state = next
+                }
+            }
+        }
+    }
+    recompute_group(mut state.desk)
+}
+
+priv fn push_patch(mut state: AppState, selector: str, patch: gaffer.core.state.StatePatch) {
+    state.pending_cmds.push(gaffer.ipc.Request.ApplyPatch {
+        selector: selector.clone(),
+        patch: patch
+    })
+}
+
+priv fn optimistic_set_gang_mode(mut state: AppState, index: u64, mode: str) {
+    let light_id: str = state.desk.lights[index].id.clone()
+    match state.desk.lights[index].gang {
+        .Some(gang) => {
+            let updated: gaffer.ipc.GangView = gaffer.ipc.GangView {
+                mode: mode.clone(),
+                reference: gang.reference.clone(),
+                members: gang.members.clone()
+            }
+            state.desk.lights[index].gang = .Some(updated)
+        },
+        .None => ()
+    }
+    for i in 0..state.desk.links.len() {
+        let contains: bool = false
+        for item in state.desk.links[i].members {
+            if item.id == light_id {
+                contains = true
+            }
+        }
+        if contains {
+            state.desk.links[i].mode = mode.clone()
+        }
+    }
+}
+
+priv fn optimistic_set_gang_level(mut state: AppState, gang: gaffer.ipc.GangView, level: i32) {
+    for m in 0..gang.members.len() {
+        let member_id: str = gang.members[m].id.clone()
+        let offset: i32 = gang.members[m].offset
+        let raw: i32 = level + offset
+        let brightness: u8 = std.num.clamp(raw, 0i32, 100i32).to_u8()
+        for i in 0..state.desk.lights.len() {
+            if state.desk.lights[i].id == member_id {
+                state.desk.lights[i].state.brightness = brightness
+            }
+        }
+    }
+    recompute_group(mut state.desk)
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+priv fn begin_power(mut state: AppState) -> tui.Action {
+    let selector: str = target_selector(state)
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch.with_power(.Toggle)
+    apply_optimistic(mut state, patch)
+    push_patch(mut state, selector, patch)
+    let next_on: bool = target_state(state).on
+    state.toast = "${target_name(state)}: ${if next_on { "on" } else { "off" }}"
+    .Redraw
+}
+
+priv fn find_light_idx(desk: gaffer.ipc.DeskSnapshot, id: str) -> Option<u64> {
+    for i in 0..desk.lights.len() {
+        if desk.lights[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn relearn_gang_offsets(mut state: AppState, light_id: str) {
+    for gi in 0..state.desk.links.len() {
+        let g: gaffer.ipc.GangView = state.desk.links[gi].clone()
+        let contains: bool = false
+        for m in 0..g.members.len() {
+            if g.members[m].id == light_id {
+                contains = true
+            }
+        }
+        if !contains {
+            continue
+        }
+        let ref_id: str = if !g.reference.is_empty() {
+            g.reference.clone()
+        } else if g.members.len() > 0 {
+            g.members[0].id.clone()
+        } else {
+            return
+        }
+        let ref_idx_opt: Option<u64> = find_light_idx(state.desk, ref_id)
+        let .Some(ref_idx) = ref_idx_opt else { return }
+        let ref_off: i32 = gaffer.ipc.GangView.offset_of(g, ref_id)
+        let level: i32 = state.desk.lights[ref_idx].state.brightness.to_i32() - ref_off
+        let new_members: Vec<gaffer.core.link.LinkOffset> = []
+        for m in 0..g.members.len() {
+            let mid: str = g.members[m].id.clone()
+            let brightness: i32 = match find_light_idx(state.desk, mid) {
+                .Some(ix) => state.desk.lights[ix].state.brightness.to_i32(),
+                .None => 0
+            }
+            new_members.push(gaffer.core.link.LinkOffset {
+                id: mid,
+                offset: brightness - level
+            })
+        }
+        let updated: gaffer.ipc.GangView = gaffer.ipc.GangView {
+            mode: g.mode.clone(),
+            reference: g.reference.clone(),
+            members: new_members
+        }
+        state.desk.links[gi] = updated.clone()
+        for m in 0..updated.members.len() {
+            let mid: str = updated.members[m].id.clone()
+            match find_light_idx(state.desk, mid) {
+                .Some(ix) => { state.desk.lights[ix].gang = .Some(updated.clone()) },
+                .None => ()
+            }
+        }
+        return
+    }
+}
+
+priv fn begin_brightness(mut state: AppState, delta: i32) -> tui.Action {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let light: gaffer.ipc.LightView = state.desk.lights[index].clone()
+            match light.gang {
+                .Some(gang) => {
+                    let offset: i32 = gaffer.ipc.GangView.offset_of(gang, light.id)
+                    let level: i32 = light.state.brightness.to_i32() - offset + delta
+                    state.pending_cmds.push(gaffer.ipc.Request.SetLinkLevel {
+                        selector: light.id.clone(),
+                        level: level
+                    })
+                    optimistic_set_gang_level(mut state, gang, level)
+                    state.toast = "${light.name}: gang level ${level}"
+                },
+                .None => {
+                    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch {
+                        brightness: .Some(.By { delta: delta })
+                    }
+                    apply_optimistic(mut state, patch)
+                    push_patch(mut state, light.id, patch)
+                    state.toast = "${light.name}: ${state.desk.lights[index].state.brightness}%"
+                }
+            }
+        },
+        .None => {
+            let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch {
+                brightness: .Some(.By { delta: delta })
+            }
+            apply_optimistic(mut state, patch)
+            push_patch(mut state, "all", patch)
+            state.toast = "${target_name(state)}: ${target_state(state).brightness}%"
+        }
+    }
+    .Redraw
+}
+
+priv fn begin_brightness_alone(mut state: AppState, delta: i32) -> tui.Action {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let light_id: str = state.desk.lights[index].id.clone()
+            let name: str = state.desk.lights[index].name.clone()
+            let raw: i32 = state.desk.lights[index].state.brightness.to_i32() + delta
+            let next: u8 = std.num.clamp(raw, 0i32, 100i32).to_u8()
+            state.desk.lights[index].state.brightness = next
+            relearn_gang_offsets(mut state, light_id)
+            recompute_group(mut state.desk)
+            state.pending_cmds.push(gaffer.ipc.Request.SetBrightnessAlone {
+                id: light_id,
+                brightness: next
+            })
+            state.toast = "Solo trim ${name}: ${next}%"
+        },
+        .None => { state.toast = "Solo trim needs a single lamp" }
+    }
+    .Redraw
+}
+
+priv fn begin_toggle_solo(mut state: AppState) -> tui.Action {
+    state.solo_trim = !state.solo_trim
+    state.toast = if state.solo_trim {
+        "Solo trim armed: ←/→ trims alone"
+    } else {
+        "Solo trim off"
+    }
+    .Redraw
+}
+
+priv fn begin_set_kelvin(mut state: AppState, kelvin: u16) -> tui.Action {
+    let selector: str = target_selector(state)
+    let k: u16 = gaffer.core.color.clamp_kelvin(kelvin)
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch {
+        kelvin: .Some(.Set { value: k.to_i32() }),
+        color_mode: .Some(.Cct)
+    }
+    apply_optimistic(mut state, patch)
+    push_patch(mut state, selector, patch)
+    state.toast = "${target_name(state)}: ${k}K"
+    .Redraw
+}
+
+priv fn begin_blackout(mut state: AppState) -> tui.Action {
+    if state.blackout_active {
+        let saved: Vec<str> = state.blackout_ids.clone()
+        for i in 0..state.desk.lights.len() {
+            if !state.desk.lights[i].is_group {
+                state.desk.lights[i].state.on = false
+            }
+        }
+        let restore: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch.with_power(.On)
+        for id in saved {
+            match find_light_idx(state.desk, id) {
+                .Some(ix) => {
+                    state.desk.lights[ix].state.on = true
+                    state.pending_cmds.push(gaffer.ipc.Request.ApplyPatch {
+                        selector: id.clone(),
+                        patch: restore
+                    })
+                },
+                .None => ()
+            }
+        }
+        recompute_group(mut state.desk)
+        state.blackout_active = false
+        state.blackout_ids.clear()
+        state.toast = "Blackout lifted"
+    } else {
+        let ids: Vec<str> = []
+        for i in 0..state.desk.lights.len() {
+            if !state.desk.lights[i].is_group && state.desk.lights[i].state.on {
+                ids.push(state.desk.lights[i].id.clone())
+            }
+        }
+        let n: u64 = ids.len()
+        state.blackout_ids = ids
+        for i in 0..state.desk.lights.len() {
+            if !state.desk.lights[i].is_group {
+                state.desk.lights[i].state.on = false
+            }
+        }
+        recompute_group(mut state.desk)
+        let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch.with_power(.Off)
+        state.pending_cmds.push(gaffer.ipc.Request.ApplyPatch {
+            selector: "all",
+            patch: patch
+        })
+        state.blackout_active = true
+        state.toast = "Blacked out ${n} lamps"
+    }
+    .Redraw
+}
+
+priv fn begin_cue_recall(mut state: AppState, index: u64) -> tui.Action {
+    if index >= state.desk.scenes.len() {
+        state.toast = "No cue F${index + 1}"
+        return .Redraw
+    }
+    let name: str = state.desk.scenes[index].clone()
+    state.pending_cmds.push(gaffer.ipc.Request.ApplyScene { name: name.clone() })
+    state.toast = "Cue F${index + 1}: ${name}"
+    .Redraw
+}
+
+priv fn begin_toggle_inspector(mut state: AppState) -> tui.Action {
+    state.show_inspector = !state.show_inspector
+    state.toast = if state.show_inspector {
+        "Inspector shown"
+    } else {
+        "Inspector hidden"
+    }
+    .Redraw
+}
+
+priv fn begin_temp(mut state: AppState, delta: i32) -> tui.Action {
+    let selector: str = target_selector(state)
+    let mode: gaffer.core.state.ColorMode = target_state(state).color_mode
+    let patch: gaffer.core.state.StatePatch = if mode is .Hsv {
+        let hue_delta: i32 = if delta > 0 { 15 } else if delta < 0 { -15 } else { 0 }
+        gaffer.core.state.StatePatch { hue: .Some(.By { delta: hue_delta }) }
+    } else {
+        gaffer.core.state.StatePatch { kelvin: .Some(.By { delta: delta }) }
+    }
+    apply_optimistic(mut state, patch)
+    push_patch(mut state, selector, patch)
+    let now: gaffer.core.state.LightState = target_state(state)
+    state.toast = if mode is .Hsv {
+        "${target_name(state)}: H${now.hue}"
+    } else {
+        "${target_name(state)}: ${now.kelvin}K"
+    }
+    .Redraw
+}
+
+priv fn begin_hue(mut state: AppState, delta: i32) -> tui.Action {
+    let selector: str = target_selector(state)
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch {
+        hue: .Some(.By { delta: delta })
+    }
+    apply_optimistic(mut state, patch)
+    push_patch(mut state, selector, patch)
+    state.toast = "${target_name(state)}: H${target_state(state).hue}"
+    .Redraw
+}
+
+priv fn begin_sat(mut state: AppState, delta: i32) -> tui.Action {
+    let selector: str = target_selector(state)
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch {
+        saturation: .Some(.By { delta: delta })
+    }
+    apply_optimistic(mut state, patch)
+    push_patch(mut state, selector, patch)
+    state.toast = "${target_name(state)}: S${target_state(state).saturation}"
+    .Redraw
+}
+
+priv fn begin_toggle_mode(mut state: AppState) -> tui.Action {
+    let selector: str = target_selector(state)
+    let next_mode: gaffer.core.state.ColorMode = if target_state(state).color_mode is .Cct { .Hsv } else { .Cct }
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch {
+        color_mode: .Some(next_mode)
+    }
+    apply_optimistic(mut state, patch)
+    push_patch(mut state, selector, patch)
+    state.toast = "${target_name(state)}: ${if next_mode is .Hsv { "HSV" } else { "CCT" }}"
+    .Redraw
+}
+
+priv fn begin_identify(mut state: AppState) -> tui.Action {
+    let selector: str = target_selector(state)
+    state.pending_cmds.push(gaffer.ipc.Request.Identify { selector: selector })
+    state.toast = "Identifying ${target_name(state)}"
+    .Redraw
+}
+
+priv fn begin_undo(mut state: AppState) -> tui.Action {
+    state.pending_cmds.push(gaffer.ipc.Request.Back)
+    state.toast = "Stepping back"
+    .Redraw
+}
+
+priv fn begin_rescan(mut state: AppState) -> tui.Action {
+    state.pending_cmds.push(gaffer.ipc.Request.Rescan)
+    state.toast = "Scanning for lights…"
+    .Redraw
+}
+
+priv fn begin_toggle_gang_mode(mut state: AppState) -> tui.Action {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let light_id: str = state.desk.lights[index].id.clone()
+            match state.desk.lights[index].gang {
+                .Some(gang) => {
+                    let next: str = if std.text.eq_ignore_ascii_case(gang.mode, "mirror") { "offset" } else { "mirror" }
+                    state.pending_cmds.push(gaffer.ipc.Request.SetLinkMode {
+                        selector: light_id,
+                        mode: next.clone()
+                    })
+                    optimistic_set_gang_mode(mut state, index, next)
+                    state.toast = "${state.desk.lights[index].name}: gang ${next}"
+                },
+                .None => { state.toast = "${state.desk.lights[index].name} is not in a gang" }
+            }
+        },
+        .None => { state.toast = "Select a lamp to change gang mode" }
+    }
+    .Redraw
+}
+
+priv fn begin_unlink(mut state: AppState) -> tui.Action {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let name: str = state.desk.lights[index].name.clone()
+            let light_id: str = state.desk.lights[index].id.clone()
+            match state.desk.lights[index].gang {
+                .Some(_) => {
+                    state.desk.lights[index].gang = .None
+                    state.pending_cmds.push(gaffer.ipc.Request.Unlink { selector: light_id })
+                    state.toast = "Unlinked ${name}"
+                },
+                .None => { state.toast = "${name} is not in a gang" }
+            }
+        },
+        .None => { state.toast = "Select a lamp to unlink" }
+    }
+    .Redraw
+}
+
+priv fn begin_toggle_studio(mut state: AppState) -> tui.Action {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let name: str = state.desk.lights[index].name.clone()
+            if !kind_supports_studio(state, index) {
+                state.toast = "${name} has no battery / studio mode"
+                return .Redraw
+            }
+            let light_id: str = state.desk.lights[index].id.clone()
+            let base: gaffer.core.settings.LightSettings = match state.desk.lights[index].settings {
+                .Some(settings) => settings.clone(),
+                .None => gaffer.core.settings.LightSettings.default()
+            }
+            let next: bool = !base.bypass_battery
+            let updated: gaffer.core.settings.LightSettings = base.clone()
+            updated.bypass_battery = next
+            state.desk.lights[index].settings = .Some(updated)
+            let patch: gaffer.core.settings.SettingsPatch = gaffer.core.settings.SettingsPatch.empty()
+            patch.bypass_battery = .Some(next)
+            state.pending_cmds.push(gaffer.ipc.Request.UpdateSettings {
+                selector: light_id,
+                patch: patch
+            })
+            state.toast = "${name}: studio mode ${if next { "on" } else { "off" }}"
+        },
+        .None => { state.toast = "Select a battery lamp for studio mode" }
+    }
+    .Redraw
+}
+
+priv fn begin_option_toggle(mut state: AppState, index: u64) -> tui.Action {
+    let names: Vec<str> = gaffer.core.hand.Options.names()
+    if index >= names.len() {
+        return .Redraw
+    }
+    let name: str = names[index].clone()
+    let current: bool = match state.desk.options.get(name) {
+        .Some(value) => value,
+        .None => false
+    }
+    let next: bool = !current
+    let opts: gaffer.core.hand.Options = state.desk.options
+    let _ = opts.set(name, next)
+    state.desk.options = opts
+    state.pending_cmds.push(gaffer.ipc.Request.SetOption { name: name.clone(), on: next })
+    let title: str = HAND_TITLES[index].clone()
+    state.toast = "${title}: ${if next { "on" } else { "off" }}"
+    .Redraw
+}
+
+priv fn clamp_modal_cursor(mut state: AppState) {
+    match state.modal {
+        .Scenes => {
+            let n: u64 = state.desk.scenes.len()
+            if n == 0 {
+                state.modal_cursor = 0
+            } else if state.modal_cursor >= n {
+                state.modal_cursor = n - 1
+            }
+        },
+        .Hand => {
+            let n: u64 = gaffer.core.hand.Options.names().len()
+            if state.modal_cursor >= n {
+                state.modal_cursor = n - 1
+            }
+        },
+        .Gang => {
+            let n: u64 = gang_candidates(state).len()
+            if n == 0 {
+                state.gang_partner = 0
+            } else {
+                if state.gang_partner >= n {
+                    state.gang_partner = n - 1
+                }
+                if state.modal_cursor >= n {
+                    state.modal_cursor = n - 1
+                }
+            }
+        },
+        _ => ()
+    }
+}
+
+priv fn begin_scene_apply(mut state: AppState) -> tui.Action {
+    let n: u64 = state.desk.scenes.len()
+    if n == 0 {
+        state.toast = "No scenes saved"
+        return .Redraw
+    }
+    let cursor: u64 = if state.modal_cursor >= n { n - 1 } else { state.modal_cursor }
+    let name: str = state.desk.scenes[cursor].clone()
+    state.pending_cmds.push(gaffer.ipc.Request.ApplyScene { name: name.clone() })
+    state.toast = "Applying scene ${name}"
+    state.modal = .None
+    .Redraw
+}
+
+priv fn begin_scene_save(mut state: AppState) -> tui.Action {
+    let raw: str = state.scene_input.text()
+    let name: str = raw.trim().clone()
+    if name.is_empty() {
+        state.toast = "Type a scene name to save"
+        return .Redraw
+    }
+    let known: bool = false
+    for i in 0..state.desk.scenes.len() {
+        if state.desk.scenes[i] == name {
+            known = true
+            state.modal_cursor = i
+        }
+    }
+    if !known {
+        state.desk.scenes.push(name.clone())
+        state.modal_cursor = state.desk.scenes.len() - 1
+    }
+    state.pending_cmds.push(gaffer.ipc.Request.SaveScene { name: name.clone() })
+    state.toast = "Saved scene ${name}"
+    state.scene_input.clear()
+    .Redraw
+}
+
+priv fn begin_scene_delete(mut state: AppState) -> tui.Action {
+    let n: u64 = state.desk.scenes.len()
+    if n == 0 {
+        state.toast = "No scenes to delete"
+        return .Redraw
+    }
+    let cursor: u64 = if state.modal_cursor >= n { n - 1 } else { state.modal_cursor }
+    let name: str = state.desk.scenes[cursor].clone()
+    let _ = state.desk.scenes.try_remove(cursor)
+    state.pending_cmds.push(gaffer.ipc.Request.DeleteScene { name: name.clone() })
+    state.toast = "Deleted scene ${name}"
+    clamp_modal_cursor(mut state)
+    .Redraw
+}
+
+priv fn begin_gang_partner(mut state: AppState, index: u64) -> tui.Action {
+    let n: u64 = gang_candidates(state).len()
+    if n > 0 {
+        state.gang_partner = if index >= n { n - 1 } else { index }
+        state.modal_cursor = state.gang_partner
+    }
+    .Redraw
+}
+
+priv fn begin_gang_link(mut state: AppState, mirror: bool) -> tui.Action {
+    let selected: Option<u64> = selected_light_index(state)
+    let .Some(index) = selected else {
+        state.toast = "Select a lamp to link"
+        return .Redraw
+    }
+    let partner_opt: Option<u64> = gang_partner_index(state)
+    let .Some(partner) = partner_opt else {
+        state.toast = "No other lamp to link with"
+        return .Redraw
+    }
+    let a: str = state.desk.lights[index].id.clone()
+    let b: str = state.desk.lights[partner].id.clone()
+    let a_name: str = state.desk.lights[index].name.clone()
+    let b_name: str = state.desk.lights[partner].name.clone()
+    let selectors: Vec<str> = [a, b]
+    state.pending_cmds.push(gaffer.ipc.Request.Link { selectors: selectors, mirror: mirror })
+    state.toast = if mirror {
+        "Mirrored ${b_name} onto ${a_name}"
+    } else {
+        "Linked ${a_name} with ${b_name}"
+    }
+    .Redraw
+}
+
+priv fn begin_gang_mode_toggle(mut state: AppState) -> tui.Action {
+    begin_toggle_gang_mode(mut state)
+}
+
+priv fn begin_gang_unlink(mut state: AppState) -> tui.Action {
+    begin_unlink(mut state)
+}
+
+priv fn begin_gang_level(mut state: AppState, delta: i32) -> tui.Action {
+    match selected_light_index(state) {
+        .Some(index) => {
+            let light_id: str = state.desk.lights[index].id.clone()
+            let name: str = state.desk.lights[index].name.clone()
+            match state.desk.lights[index].gang {
+                .Some(gang) => {
+                    let offset: i32 = gaffer.ipc.GangView.offset_of(gang, light_id)
+                    let level: i32 = state.desk.lights[index].state.brightness.to_i32() - offset + delta
+                    state.pending_cmds.push(gaffer.ipc.Request.SetLinkLevel {
+                        selector: light_id,
+                        level: level
+                    })
+                    optimistic_set_gang_level(mut state, gang.clone(), level)
+                    state.toast = "${name}: gang level ${level}"
+                },
+                .None => { state.toast = "${name} is not in a gang" }
+            }
+        },
+        .None => { state.toast = "Select a lamp to move its gang" }
+    }
+    .Redraw
+}
+
+priv fn begin_add_submit(mut state: AppState) -> tui.Action {
+    let raw_addr: str = state.add_addr.text()
+    let trimmed: str = raw_addr.trim().clone()
+    if trimmed.is_empty() {
+        state.toast = "Enter a device address"
+        return .Redraw
+    }
+    let parts: Vec<str> = trimmed.split(":")
+    if parts.len() > 2 {
+        state.toast = "Use host:port (IPv4 or hostname)"
+        return .Redraw
+    }
+    let host: str = parts[0].trim().clone()
+    if host.is_empty() {
+        state.toast = "Enter a device address"
+        return .Redraw
+    }
+    let port: u16 = 9123
+    if parts.len() == 2 {
+        let port_text: str = parts[1].trim().clone()
+        let parsed: u64 = std.num.parse_u64(port_text) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64
+        }
+        if parsed == 0 || parsed > 65535 {
+            state.toast = "Invalid port `${port_text}`"
+            return .Redraw
+        }
+        port = parsed.to_u16()
+    }
+    let raw_name: str = state.add_name.text()
+    let name_trim: str = raw_name.trim().clone()
+    let name_opt: Option<str> = if name_trim.is_empty() { .None } else { .Some(name_trim.clone()) }
+    state.pending_cmds.push(gaffer.ipc.Request.AddDevice {
+        address: host.clone(),
+        port: port,
+        name: name_opt
+    })
+    state.toast = "Adding ${host}:${port}"
+    state.modal = .None
+    state.add_addr.clear()
+    state.add_name.clear()
+    state.add_field = 0
+    .Redraw
+}
+
+// ---------------------------------------------------------------------------
+// Key handling
+
+priv fn norm_code(code: u32, mods: u8) -> u32 {
+    if (mods & terminal.MOD_SHIFT) != 0 {
+        if code >= 'a' && code <= 'z' {
+            return code - 32
+        }
+        if code == '[' {
+            return '{'
+        }
+        if code == ']' {
+            return '}'
+        }
+    }
+    code
+}
+
+priv fn is_ctrl_c(code: u32, mods: u8) -> bool {
+    let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && (code == 'c' || code == 'C' || code == 19) {
+        return true
+    }
+    code == 3 && mods == 0
+}
+
+priv fn move_selection(mut state: AppState, delta: i64) {
+    let count: i64 = visible_row_count(state).to_i64()
+    let current: i64 = state.selected.to_i64()
+    let next: i64 = std.num.clamp(current + delta, 0i64, count - 1i64)
+    state.selected = next.to_u64()
+    state.solo_trim = false
+    sync_selected_id(mut state)
+}
+
+priv fn select_row(mut state: AppState, row: u64) {
+    let max_row: u64 = visible_row_count(state) - 1
+    let next: u64 = if row > max_row { max_row } else { row }
+    if next != state.selected {
+        state.solo_trim = false
+    }
+    state.selected = next
+    sync_selected_id(mut state)
+}
+
+priv fn feed_input(mut state: AppState, target: u8, code: u32, mods: u8) {
+    let ev: tui.KeyEvent = tui.KeyEvent { code: code, mods: mods }
+    if target == 0 {
+        let _ = state.add_addr.handle_key(ev)
+    } else {
+        let _ = state.add_name.handle_key(ev)
+    }
+}
+
+priv fn handle_filter_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        state.filter_editing = false
+        state.filter = ""
+        state.filter_input.clear()
+        clamp_selection(mut state)
+        state.toast = "Filter cleared"
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        state.filter_editing = false
+        if state.filter.is_empty() {
+            state.toast = "Filter closed"
+        } else {
+            state.toast = "Filter: ${state.filter}"
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP {
+        move_selection(mut state, -1)
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        move_selection(mut state, 1)
+        return .Redraw
+    }
+    let ev: tui.KeyEvent = tui.KeyEvent { code: code, mods: mods }
+    let _ = state.filter_input.handle_key(ev)
+    let text: str = state.filter_input.text()
+    state.filter = text.trim().clone()
+    clamp_selection(mut state)
+    .Redraw
+}
+
+priv fn handle_scenes_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        state.modal = .None
+        return .Redraw
+    }
+    if code == terminal.KEY_UP {
+        if state.modal_cursor > 0 {
+            state.modal_cursor -= 1
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        let n: u64 = state.desk.scenes.len()
+        if state.modal_cursor + 1 < n {
+            state.modal_cursor += 1
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER || code == 10 {
+        return begin_scene_apply(mut state)
+    }
+    let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && (code == 's' || code == 'S' || code == 19) {
+        return begin_scene_save(mut state)
+    }
+    if ctrl && (code == 'x' || code == 'X' || code == 24) {
+        return begin_scene_delete(mut state)
+    }
+    let ev: tui.KeyEvent = tui.KeyEvent { code: code, mods: mods }
+    let _ = state.scene_input.handle_key(ev)
+    .Redraw
+}
+
+priv fn handle_hand_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    let c: u32 = norm_code(code, mods)
+    if code == terminal.KEY_ESCAPE {
+        state.modal = .None
+        return .Redraw
+    }
+    if c == 'q' || c == 'Q' {
+        state.quit = true
+        return .Quit
+    }
+    let count: u64 = gaffer.core.hand.Options.names().len()
+    if code == terminal.KEY_UP || c == 'K' || c == 'k' {
+        if state.modal_cursor > 0 {
+            state.modal_cursor -= 1
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN || c == 'J' || c == 'j' {
+        if state.modal_cursor + 1 < count {
+            state.modal_cursor += 1
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER || code == 32 {
+        return begin_option_toggle(mut state, state.modal_cursor)
+    }
+    if code >= '1' && code <= '5' {
+        return begin_option_toggle(mut state, (code - '1').to_u64())
+    }
+    .Redraw
+}
+
+priv fn handle_gang_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    let c: u32 = norm_code(code, mods)
+    if code == terminal.KEY_ESCAPE {
+        state.modal = .None
+        return .Redraw
+    }
+    if c == 'q' || c == 'Q' {
+        state.quit = true
+        return .Quit
+    }
+    let count: u64 = gang_candidates(state).len()
+    if code == terminal.KEY_UP || c == 'K' || c == 'k' {
+        if state.gang_partner > 0 {
+            state.gang_partner -= 1
+        }
+        state.modal_cursor = state.gang_partner
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN || c == 'J' || c == 'j' {
+        if state.gang_partner + 1 < count {
+            state.gang_partner += 1
+        }
+        state.modal_cursor = state.gang_partner
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        return begin_gang_link(mut state, false)
+    }
+    if code == terminal.KEY_LEFT {
+        return begin_gang_level(mut state, -5)
+    }
+    if code == terminal.KEY_RIGHT {
+        return begin_gang_level(mut state, 5)
+    }
+    if code == 'm' || c == 'M' {
+        return begin_gang_mode_toggle(mut state)
+    }
+    if code == 'u' || c == 'U' {
+        return begin_gang_unlink(mut state)
+    }
+    if code == 'l' || c == 'L' {
+        return begin_gang_link(mut state, false)
+    }
+    .Redraw
+}
+
+priv fn handle_add_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        state.modal = .None
+        return .Redraw
+    }
+    if code == terminal.KEY_UP {
+        state.add_field = 0
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        state.add_field = 1
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER || code == 10 {
+        return begin_add_submit(mut state)
+    }
+    feed_input(mut state, state.add_field, code, mods)
+    .Redraw
+}
+
+priv fn handle_help_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    let c: u32 = norm_code(code, mods)
+    if c == 'q' || c == 'Q' {
+        state.quit = true
+        return .Quit
+    }
+    if code == terminal.KEY_ESCAPE || c == '?' {
+        state.modal = .None
+    }
+    .Redraw
+}
+
+// ---------------------------------------------------------------------------
+// The reducer
+
+/// Apply one message: updates local state optimistically and queues any outbound request.
+pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
+    state.toast_error = false
+    match move msg {
+        .Key { code, mods } => {
+            let m: u8 = mods & tui.engine.KEY_MOD_MASK
+            if is_ctrl_c(code, m) {
+                state.quit = true
+                return .Quit
+            }
+            match state.modal {
+                .Scenes => return handle_scenes_key(mut state, code, m),
+                .Hand => return handle_hand_key(mut state, code, m),
+                .Gang => return handle_gang_key(mut state, code, m),
+                .AddDevice => return handle_add_key(mut state, code, m),
+                .Help => return handle_help_key(mut state, code, m),
+                .None => ()
+            }
+            if state.filter_editing {
+                return handle_filter_key(mut state, code, m)
+            }
+            if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 9 {
+                return begin_cue_recall(mut state, (code - terminal.KEY_F1).to_u64())
+            }
+            let c: u32 = norm_code(code, m)
+            let alt: bool = (m & terminal.MOD_ALT) != 0
+            let shift: bool = (m & terminal.MOD_SHIFT) != 0
+            match c {
+                _ if code == terminal.KEY_UP || c == 'k' || c == 'K' => { move_selection(mut state, -1); .Redraw },
+                _ if code == terminal.KEY_DOWN || c == 'j' || c == 'J' => { move_selection(mut state, 1); .Redraw },
+                _ if code == terminal.KEY_TAB => begin_toggle_inspector(mut state),
+                _ if code == 32 || code == terminal.KEY_ENTER => begin_power(mut state),
+                _ if code == terminal.KEY_LEFT && alt => begin_brightness_alone(mut state, if shift { -1 } else { -5 }),
+                _ if code == terminal.KEY_RIGHT && alt => begin_brightness_alone(mut state, if shift { 1 } else { 5 }),
+                _ if state.solo_trim && (code == terminal.KEY_LEFT || c == 'h') => begin_brightness_alone(mut state, if shift { -1 } else { -5 }),
+                _ if state.solo_trim && (code == terminal.KEY_RIGHT || c == 'l') => begin_brightness_alone(mut state, if shift { 1 } else { 5 }),
+                _ if state.solo_trim && c == 'H' => begin_brightness_alone(mut state, -1),
+                _ if state.solo_trim && c == 'L' => begin_brightness_alone(mut state, 1),
+                _ if code == terminal.KEY_LEFT || c == 'h' => begin_brightness(mut state, if shift { -1 } else { -5 }),
+                _ if code == terminal.KEY_RIGHT || c == 'l' => begin_brightness(mut state, if shift { 1 } else { 5 }),
+                _ if c == 'H' => begin_brightness(mut state, -1),
+                _ if c == 'L' => begin_brightness(mut state, 1),
+                _ if c >= '0' && c <= '9' => {
+                    let row: u64 = (c - '0').to_u64()
+                    select_row(mut state, row)
+                    .Redraw
+                },
+                _ if c == '[' => begin_temp(mut state, -100),
+                _ if c == ']' => begin_temp(mut state, 100),
+                _ if c == '{' => begin_sat(mut state, -10),
+                _ if c == '}' => begin_sat(mut state, 10),
+                _ if c == 'c' || c == 'C' => begin_toggle_mode(mut state),
+                _ if c == 'i' || c == 'I' => begin_identify(mut state),
+                _ if c == 'u' || c == 'U' => begin_undo(mut state),
+                _ if c == 'B' => begin_blackout(mut state),
+                _ if c == 'a' => begin_toggle_solo(mut state),
+                _ if c == 'A' => {
+                    state.modal = .AddDevice
+                    state.add_field = 0
+                    state.add_addr.clear()
+                    state.add_name.clear()
+                    .Redraw
+                },
+                _ if c == 'r' || c == 'R' => begin_rescan(mut state),
+                _ if c == 'q' || c == 'Q' => {
+                    state.quit = true
+                    .Quit
+                },
+                _ if c == 's' || c == 'S' => {
+                    state.modal = .Scenes
+                    state.modal_cursor = 0
+                    state.scene_input.clear()
+                    .Redraw
+                },
+                _ if c == 'o' || c == 'O' => {
+                    state.modal = .Hand
+                    state.modal_cursor = 0
+                    .Redraw
+                },
+                _ if c == 'g' || c == 'G' => {
+                    state.modal = .Gang
+                    state.modal_cursor = 0
+                    state.gang_partner = 0
+                    .Redraw
+                },
+                _ if c == '/' => {
+                    state.filter_editing = true
+                    state.filter_input.set_text(state.filter.clone())
+                    .Redraw
+                },
+                _ if c == '?' => {
+                    state.modal = .Help
+                    .Redraw
+                },
+                _ if code == terminal.KEY_ESCAPE => {
+                    if !state.filter.is_empty() {
+                        state.filter = ""
+                        state.filter_input.clear()
+                        clamp_selection(mut state)
+                        state.toast = "Filter cleared"
+                    }
+                    .Redraw
+                },
+                _ => .None
+            }
+        },
+        .SelectRow { row } => {
+            select_row(mut state, row)
+            .Redraw
+        },
+        .TogglePower => begin_power(mut state),
+        .AdjustBrightness { delta } => begin_brightness(mut state, delta),
+        .AdjustBrightnessAlone { delta } => begin_brightness_alone(mut state, delta),
+        .ToggleSoloTrim => begin_toggle_solo(mut state),
+        .ToggleBlackout => begin_blackout(mut state),
+        .ToggleInspector => begin_toggle_inspector(mut state),
+        .SetKelvin { kelvin } => begin_set_kelvin(mut state, kelvin),
+        .CueApply { index } => begin_cue_recall(mut state, index),
+        .AdjustTemp { delta } => begin_temp(mut state, delta),
+        .AdjustHue { delta } => begin_hue(mut state, delta),
+        .AdjustSat { delta } => begin_sat(mut state, delta),
+        .ToggleMode => begin_toggle_mode(mut state),
+        .Identify => begin_identify(mut state),
+        .Undo => begin_undo(mut state),
+        .Rescan => begin_rescan(mut state),
+        .ToggleLinkMode => begin_toggle_gang_mode(mut state),
+        .Unlink => begin_unlink(mut state),
+        .ToggleStudio => begin_toggle_studio(mut state),
+        .OpenScenes => {
+            state.modal = .Scenes
+            state.modal_cursor = 0
+            state.scene_input.clear()
+            .Redraw
+        },
+        .OpenHand => {
+            state.modal = .Hand
+            state.modal_cursor = 0
+            .Redraw
+        },
+        .OpenGang => {
+            state.modal = .Gang
+            state.modal_cursor = 0
+            state.gang_partner = 0
+            .Redraw
+        },
+        .OpenAddDevice => {
+            state.modal = .AddDevice
+            state.add_field = 0
+            state.add_addr.clear()
+            state.add_name.clear()
+            .Redraw
+        },
+        .OpenHelp => {
+            state.modal = .Help
+            .Redraw
+        },
+        .CloseModal => {
+            state.modal = .None
+            .Redraw
+        },
+        .SceneSelect { index } => {
+            state.modal_cursor = index
+            clamp_modal_cursor(mut state)
+            .Redraw
+        },
+        .SceneApply => begin_scene_apply(mut state),
+        .SceneSave => begin_scene_save(mut state),
+        .SceneDelete => begin_scene_delete(mut state),
+        .OptionToggle { index } => begin_option_toggle(mut state, index),
+        .GangPartner { index } => begin_gang_partner(mut state, index),
+        .GangLink { mirror } => begin_gang_link(mut state, mirror),
+        .GangModeToggle => begin_gang_mode_toggle(mut state),
+        .GangUnlink => begin_gang_unlink(mut state),
+        .GangLevel { delta } => begin_gang_level(mut state, delta),
+        .AddField { field } => {
+            state.add_field = if field == 1 { 1 } else { 0 }
+            .Redraw
+        },
+        .AddSubmit => begin_add_submit(mut state),
+        .DeskSnapshot { desk } => {
+            let had_lights: bool = state.desk.lights.len() > 0
+            let incoming: u64 = desk.lights.len()
+            state.desk = desk
+            let confirmed: Vec<(str, gaffer.core.state.LightState)> = []
+            for i in 0..state.desk.lights.len() {
+                confirmed.push((state.desk.lights[i].id.clone(), state.desk.lights[i].state))
+            }
+            state.confirmed = confirmed
+            if !(state.status is .Demo) {
+                state.status = .Connected
+            }
+            if !had_lights && state.selected == 0 && incoming > 0 {
+                state.selected = 1
+                let visible: Vec<u64> = visible_display_indices(state.desk.lights, state.filter)
+                state.selected_id = if visible.len() > 0 {
+                    state.desk.lights[visible[0]].id.clone()
+                } else {
+                    ""
+                }
+            }
+            anchor_selection(mut state)
+            clamp_modal_cursor(mut state)
+            .Redraw
+        },
+        .Connected => {
+            if !(state.status is .Demo) {
+                state.status = .Connected
+            }
+            state.toast = "Connected to gafferd"
+            .Redraw
+        },
+        .Disconnected { reason } => {
+            if !(state.status is .Demo) {
+                state.status = .Reconnecting
+            }
+            state.toast = reason
+            state.toast_error = true
+            .Redraw
+        },
+        .Toast { text } => {
+            state.toast = text
+            .Redraw
+        },
+        .CommandFailed { text } => {
+            state.toast = text
+            state.toast_error = true
+            .Redraw
+        }
+    }
+}

@@ -1,0 +1,216 @@
+# Runs when scripts/release.sh pushes a v* tag. Each job has only the power it needs:
+# `build` and `app` run all the code but have no keys, `sign` has Apple's keys but runs
+# nothing that was built, `try` runs Gaffer.app on other Macs, and `publish` can write
+# releases but runs none of our code. Nothing is cached, so nothing can be planted there.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions: {}
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      matrix:
+        include:
+          # Builds both Mac archives: Blood cross-builds Intel ones on Apple silicon.
+          - target: macos
+            runner: macos-26
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Match the tag to main and every package
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          ver="${GITHUB_REF_NAME#v}"
+          for pkg in packages/*/package.blood; do
+            grep -qxF "    version: \"$ver\"" "$pkg"
+          done
+          grep -qxF "pub const VERSION: str = \"$ver\"" packages/core/lib.blood
+      - name: Install Clang and musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang musl-dev
+      - run: scripts/install-blood.sh "$RUNNER_TEMP/blood"
+      - run: echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: scripts/check
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$TARGET" = macos ]; then
+            scripts/package.sh macos-arm64
+            scripts/package.sh macos-x86_64
+          else
+            scripts/package.sh "$TARGET"
+          fi
+      - name: Extract release notes from CHANGELOG.md
+        if: matrix.target == 'macos'
+        run: .github/release-notes.sh "${GITHUB_REF_NAME#v}" > build/notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            build/gaffer-*.tar.gz
+            build/gaffer-*.tar.gz.sha256
+            build/notes.md
+          if-no-files-found: error
+          retention-days: 1
+  app:
+    name: Build the app
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Match the tag to main and the GUI package
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          ver="${GITHUB_REF_NAME#v}"
+          grep -qxF "    version: \"$ver\"" packages/gui/package.blood
+          grep -qxF "    version: \"$ver\"" packages/daemon/package.blood
+          grep -qxF "pub const VERSION: str = \"$ver\"" packages/core/lib.blood
+      - run: scripts/install-blood.sh "$RUNNER_TEMP/blood"
+      - run: echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      # The other builds fetch Blood's packages through scripts/check; this one checks nothing.
+      - run: blood pkg fetch
+      - run: scripts/app.sh --universal
+      - name: Pack it
+        # An artifact alone would lose which files can run.
+        run: tar -cf build/unsigned.tar -C build Gaffer.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: build/unsigned.tar
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    name: Sign the app
+    needs: app
+    runs-on: macos-26
+    timeout-minutes: 75
+    # Holds the keys, and only lets version tags use them.
+    environment: release
+    permissions:
+      contents: read # to check out scripts/sign.sh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: build
+      - run: tar -xf build/unsigned.tar -C build
+      - name: Put the certificate in a keychain of its own
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain=$RUNNER_TEMP/release.keychain-db
+          password=$(openssl rand -hex 24)
+          base64 -d <<< "$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 5400 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+      - name: Sign it, and have Apple check it
+        env:
+          SIGN_ID: Developer ID Application
+          NOTARY_KEY_TEXT: ${{ secrets.APPLE_API_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          export NOTARY_KEY=$RUNNER_TEMP/notary.p8
+          (umask 077 && printf '%s\n' "$NOTARY_KEY_TEXT" > "$NOTARY_KEY")
+          scripts/sign.sh
+      - name: Forget the keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/certificate.p12"
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: build/release/Gaffer-*
+          if-no-files-found: error
+          retention-days: 1
+  try:
+    name: Try on ${{ matrix.runner }}
+    needs: sign
+    strategy:
+      matrix:
+        # The oldest macOS it runs on, on both kinds of Mac, and the one it was built on.
+        runner: [macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out scripts/try.sh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: release
+      - run: scripts/try.sh release "${GITHUB_REF_NAME#v}"
+  publish:
+    name: Publish
+    needs: [build, try]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # to create the release
+      id-token: write # to sign the attestation
+      attestations: write # to store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+      - name: Check every archive is there and intact
+        run: |
+          for t in macos-arm64 macos-x86_64 linux-x86_64 linux-arm64; do
+            sha256sum -c "gaffer-$t.tar.gz.sha256"
+          done
+          sha256sum -c Gaffer-*.sha256
+      # GitHub offers this only for public repos on personal plans.
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            gaffer-*.tar.gz
+            Gaffer-*.dmg
+            Gaffer-*.zip
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "gaffer ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md gaffer-*.tar.gz gaffer-*.tar.gz.sha256 Gaffer-*

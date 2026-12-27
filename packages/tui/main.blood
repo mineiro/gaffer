@@ -1,0 +1,151 @@
+namespace gaffer.tui
+
+priv const USAGE: str = "gaffer-tui — terminal studio lighting desk\n\nUsage: gaffer-tui [OPTIONS]\n\nOptions:\n  --socket PATH   Connect to gafferd at PATH (default: $$GAFFER_SOCKET or XDG path)\n  --demo          Launch the offline five-accessory demo studio desk\n  -h, --help      Show this help and exit\n  -V, --version   Show version and exit\n\nKeys:\n  ↑/↓, j/k        Select light or All Lights  (0 master, 1-9 rows)\n  Space/Enter     Toggle power\n  ←/→, h/l        Brightness -/+ 5%  (H/L or Shift+←/→: 1%)\n  Alt+←/→, a      Solo trim: trim a ganged lamp alone (a arms mode)\n  [ / ]           Kelvin -/+ 100K  (HSV: hue ±15°)\n  { / }           Saturation -/+ 10%\n  c               Toggle CCT / HSV colour mode\n  i               Identify lamp    B: blackout    u: back    r: rescan\n  F1-F9           Instant cue recall\n  s o g A / ?     Scenes, Hand, Gangs, Add device, Filter, Help\n  Tab             Toggle Inspector pane\n  Esc             Close modal / clear filter\n  q, Ctrl-C       Quit\n\nMouse: click any light row or on-screen button.\n"
+
+/// Parse options, print help/version, and run the demo or live console.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        let args: Vec<str> = std.os.args()
+        let opts: CliOptions = parse_args(args)
+        if opts.help {
+            let ok: bool = try {
+                std.sys.Stdio.write_out(USAGE)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if opts.version {
+            let line: str = "gaffer-tui ${gaffer.core.VERSION}\n"
+            let ok: bool = try {
+                std.sys.Stdio.write_out(line)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if opts.error is .Some(message) {
+            let line: str = "gaffer-tui: ${message}\nRun `gaffer-tui --help` for usage.\n"
+            let _ = try {
+                std.sys.Stdio.write_out(line)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return 2
+        }
+        let socket_path: str = match opts.socket {
+            .Some(path) => path.clone(),
+            .None => gaffer.ipc.default_socket_path()
+        }
+        let state: AppState = if opts.demo {
+            AppState.demo()
+        } else {
+            AppState.live(socket_path)
+        }
+        let status: i32 = run_console(mut state, opts, socket_path)
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+priv fn run_console(mut state: AppState, opts: CliOptions, socket_path: str) -> i32 needs {
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix,
+    std.tasks.Tasks,
+} {
+    let config: tui.RunConfig = tui.RunConfig {
+        title: "gaffer-tui"
+        probes: false
+        kitty: false
+    }
+    let rt: tui.Runtime<Msg> = tui.Runtime.new<Msg>(
+        80,
+        24,
+        ui.tokens.Theme.Dark,
+        terminal.caps_from_env(),
+        config,
+    )
+    let wake: terminal.WakeChannel = terminal.WakeChannel.open()
+    let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(256)
+    let status: i32 = 0
+
+    if opts.demo {
+        status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => on_msg_demo(mut s, move msg) },
+            { mut s, ev, _ => on_event_demo(mut s, ev) },
+        )
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.release<Msg>(move inbox)
+    } else {
+        let inbox_sub: std.sync.Sink<Msg> = inbox.sink()
+        let inbox_cmd: std.sync.Sink<Msg> = inbox.sink()
+        let cmd_ch: std.sync.Channel<gaffer.ipc.Request> = std.sync.Channel.new<gaffer.ipc.Request>(64)
+        let cmd_sink_msg: std.sync.Sink<gaffer.ipc.Request> = cmd_ch.sink()
+        let cmd_sink_ev: std.sync.Sink<gaffer.ipc.Request> = cmd_ch.sink()
+        let stop_sub: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+        let stop_cmd: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+        let sock_sub: str = socket_path.clone()
+        let sock_cmd: str = socket_path.clone()
+        let waker_sub: terminal.Waker = wake.waker()
+        let waker_cmd: terminal.Waker = wake.waker()
+
+        scope {
+            let sub_task = fork {
+                worker_subscription(sock_sub, inbox_sub, waker_sub, stop_sub)
+            }
+            let cmd_task = fork {
+                worker_commands(sock_cmd, cmd_ch, inbox_cmd, waker_cmd, stop_cmd)
+            }
+            status = tui.run(
+                mut rt,
+                mut state,
+                config,
+                wake,
+                inbox,
+                { mut s, mut v => draw(s, mut v) },
+                { mut s, move msg => on_msg(mut s, move msg, cmd_sink_msg) },
+                { mut s, ev, _ => on_event(mut s, ev, cmd_sink_ev) },
+            )
+            std.sync.Channel.close(stop_sub)
+            std.sync.Channel.close(stop_cmd)
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(inbox)
+            let _ = std.tasks.Task.join(move sub_task)
+            let _ = std.tasks.Task.join(move cmd_task)
+        }
+
+        std.sync.Sink.release<gaffer.ipc.Request>(move cmd_sink_msg)
+        std.sync.Sink.release<gaffer.ipc.Request>(move cmd_sink_ev)
+        std.sync.Sink.release<Msg>(move inbox_sub)
+        std.sync.Sink.release<Msg>(move inbox_cmd)
+        std.sync.Channel.release<gaffer.ipc.Request>(move cmd_ch)
+        std.sync.Channel.release<u8>(move stop_sub)
+        std.sync.Channel.release<u8>(move stop_cmd)
+        std.sync.Channel.release<Msg>(move inbox)
+    }
+
+    terminal.WakeChannel.close(move wake)
+    status
+}

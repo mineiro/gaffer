@@ -1,0 +1,187 @@
+namespace gaffer.gui
+
+// Native macOS studio palette. Surfaces stay neutral Graphite/white; the control accent is
+// always the live OS accent colour so gaffer-gui feels at home on every Mac.
+
+pub struct Look {
+    pub dark: bool
+    pub canvas: ui.Color
+    pub deck: ui.Color
+    pub card: ui.Color
+    pub master_card: ui.Color
+    pub selected_card: ui.Color
+    pub elevated: ui.Color
+    pub well: ui.Color
+    pub slider_well: ui.Color
+    pub hairline: ui.Color
+    pub ink: ui.Color
+    pub muted: ui.Color
+    pub tick: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_press: ui.Color
+    pub on_accent: ui.Color
+    pub accent_ink: ui.Color
+    pub accent_soft: ui.Color
+    pub online: ui.Color
+    pub daylight: ui.Color
+    pub warn: ui.Color
+    pub danger: ui.Color
+    pub on_danger: ui.Color
+    pub shadow: ui.Color
+}
+
+priv fn channel_linear(v: u8) -> f32 {
+    let s: f32 = v.to_f32() / 255.0
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        std.f32.pow((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// WCAG relative luminance of an sRGB triple.
+pub fn relative_luminance(r: u8, g: u8, b: u8) -> f32 {
+    0.2126 * channel_linear(r) + 0.7152 * channel_linear(g) + 0.0722 * channel_linear(b)
+}
+
+/// Perceived lightness of an sRGB triple, used for picking ink over an accent fill.
+pub fn perceived_luma(r: u8, g: u8, b: u8) -> f32 {
+    (0.2126 * r.to_f32() + 0.7152 * g.to_f32() + 0.0722 * b.to_f32()) / 255.0
+}
+
+priv fn unpack(rgb: u32) -> (u8, u8, u8) {
+    (((rgb >> 16) & 255u32).to_u8(), ((rgb >> 8) & 255u32).to_u8(), (rgb & 255u32).to_u8())
+}
+
+priv fn packed(r: u8, g: u8, b: u8) -> u32 {
+    (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+priv fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let (ar, ag, ab) = unpack(a)
+    let (br, bg, bb) = unpack(b)
+    let tt: f32 = ui.clamp01(t)
+    let r: u8 = (ar.to_f32() + (br.to_f32() - ar.to_f32()) * tt).to_u8()
+    let g: u8 = (ag.to_f32() + (bg.to_f32() - ag.to_f32()) * tt).to_u8()
+    let bl: u8 = (ab.to_f32() + (bb.to_f32() - ab.to_f32()) * tt).to_u8()
+    packed(r, g, bl)
+}
+
+/// Lift dark accents gently so small text hits >=4.5:1 even over elevated neutral charcoal cards.
+priv fn legible_on_dark(rgb: u32) -> u32 {
+    let out: u32 = rgb
+    let i: u32 = 0u32
+    let done = false
+    while i < 10u32 && !done {
+        let (r, g, b) = unpack(out)
+        if relative_luminance(r, g, b) >= 0.28 {
+            done = true
+        } else {
+            out = mix_rgb(out, 0xFFFFFFu32, 0.12)
+        }
+        i += 1u32
+    }
+    out
+}
+
+/// Deepen the accent for text/icons resting on white or light surfaces.
+priv fn legible_on_light(rgb: u32) -> u32 {
+    let out: u32 = rgb
+    let i: u32 = 0u32
+    let done = false
+    while i < 10u32 && !done {
+        let (r, g, b) = unpack(out)
+        if relative_luminance(r, g, b) <= 0.14 {
+            done = true
+        } else {
+            out = mix_rgb(out, 0x14181Fu32, 0.14)
+        }
+        i += 1u32
+    }
+    out
+}
+
+pub fn Look.from_system(dark: bool, accent_rgb: Option<u32>) -> Look {
+    let fallback: u32 = if dark { 0x0A84FFu32 } else { 0x007AFFu32 }
+    let seed: u32 = match accent_rgb {
+        .Some(v) => v & 0x00FFFFFFu32,
+        .None => fallback,
+    }
+    let acc_rgb: u32 = if dark { legible_on_dark(seed) } else { seed }
+    let (ar, ag, ab) = unpack(acc_rgb)
+    let (ir, ig, ib) = unpack(if dark { acc_rgb } else { legible_on_light(acc_rgb) })
+    let (hr, hg, hb) = unpack(mix_rgb(acc_rgb, 0xFFFFFFu32, 0.12))
+    let (pr, pg, pb) = unpack(mix_rgb(acc_rgb, 0x000000u32, 0.14))
+    let dark_ink: bool = perceived_luma(ar, ag, ab) > 0.60
+    let on_rgb: u32 = if dark_ink { 0x120D05u32 } else { 0xFFFFFFu32 }
+    let (orr, og, ob) = unpack(on_rgb)
+    let soft_a: f32 = if dark { 0.18 } else { 0.13 }
+    if dark {
+        Look {
+            dark: true
+            canvas: ui.Color.from_rgb(0x19191Au32, 1.0)
+            deck: ui.Color.from_rgb(0x212124u32, 1.0)
+            card: ui.Color.from_rgb(0x2A2A2Du32, 1.0)
+            master_card: ui.Color.from_rgb(0x2F2F33u32, 1.0)
+            selected_card: ui.Color.from_rgb(0x3A3A3Fu32, 1.0)
+            elevated: ui.Color.from_rgb(0x2D2D31u32, 1.0)
+            well: ui.Color.from_rgb(0x141518u32, 1.0)
+            slider_well: ui.Color.from_rgb(0x121316u32, 1.0)
+            hairline: ui.Color.from_rgb(0xFFFFFFu32, 0.085)
+            ink: ui.Color.from_rgb(0xF2F4F8u32, 1.0)
+            muted: ui.Color.from_rgb(0xA0A6B2u32, 1.0)
+            tick: ui.Color.from_rgb(0x757C8Au32, 1.0)
+            accent: ui.Color.srgb(ar, ag, ab, 1.0)
+            accent_hover: ui.Color.srgb(hr, hg, hb, 1.0)
+            accent_press: ui.Color.srgb(pr, pg, pb, 1.0)
+            on_accent: ui.Color.srgb(orr, og, ob, 1.0)
+            accent_ink: ui.Color.srgb(ir, ig, ib, 1.0)
+            accent_soft: ui.Color.srgb(ar, ag, ab, soft_a)
+            online: ui.Color.from_rgb(0x52D196u32, 1.0)
+            daylight: ui.Color.from_rgb(0x6CB6FFu32, 1.0)
+            warn: ui.Color.from_rgb(0xF29D52u32, 1.0)
+            danger: ui.Color.from_rgb(0xE5534Bu32, 1.0)
+            on_danger: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            shadow: ui.Color.from_rgb(0x000000u32, 1.0)
+        }
+    } else {
+        Look {
+            dark: false
+            canvas: ui.Color.from_rgb(0xECEFF4u32, 1.0)
+            deck: ui.Color.from_rgb(0xF7F8FAu32, 1.0)
+            card: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            master_card: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            selected_card: ui.Color.from_rgb(0xE4E9F1u32, 1.0)
+            elevated: ui.Color.from_rgb(0xF2F4F8u32, 1.0)
+            well: ui.Color.from_rgb(0xE2E6EEu32, 1.0)
+            slider_well: ui.Color.from_rgb(0x5F6876u32, 1.0)
+            hairline: ui.Color.from_rgb(0x000000u32, 0.09)
+            ink: ui.Color.from_rgb(0x14181Fu32, 1.0)
+            muted: ui.Color.from_rgb(0x525B6Bu32, 1.0)
+            tick: ui.Color.from_rgb(0x7A8496u32, 1.0)
+            accent: ui.Color.srgb(ar, ag, ab, 1.0)
+            accent_hover: ui.Color.srgb(hr, hg, hb, 1.0)
+            accent_press: ui.Color.srgb(pr, pg, pb, 1.0)
+            on_accent: ui.Color.srgb(orr, og, ob, 1.0)
+            accent_ink: ui.Color.srgb(ir, ig, ib, 1.0)
+            accent_soft: ui.Color.srgb(ar, ag, ab, soft_a)
+            online: ui.Color.from_rgb(0x1B7F4Eu32, 1.0)
+            daylight: ui.Color.from_rgb(0x1D63B8u32, 1.0)
+            warn: ui.Color.from_rgb(0xB25E00u32, 1.0)
+            danger: ui.Color.from_rgb(0xC62F28u32, 1.0)
+            on_danger: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            shadow: ui.Color.from_rgb(0x000000u32, 1.0)
+        }
+    }
+}
+
+/// Legacy default palette for blue accents.
+pub fn look_of(dark: bool) -> Look {
+    Look.from_system(dark, .None)
+}
+
+/// A tinted translucent fill for pills and chips.
+pub fn tint_over(base: ui.Color, tint: ui.Color, alpha: f32) -> ui.Color {
+    ui.Color.over_srgb(base, tint, alpha)
+}

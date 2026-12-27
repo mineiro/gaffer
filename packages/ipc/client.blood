@@ -1,0 +1,556 @@
+namespace gaffer.ipc
+
+// Request/response client, auto-start helper and live event subscription.
+
+priv fn classify_connect_error(path: str, err: std.sys.IoError) -> IpcError {
+    let detail: str = err.kind.message()
+    let refused: bool = match err.kind {
+        .NotFound => true,
+        .Other { code } => code == std.os.ECONNREFUSED,
+        _ => false
+    }
+    if refused {
+        IpcError.NotRunning { path: path.clone() }
+    } else {
+        IpcError.ConnectFailed { path: path.clone(), msg: detail }
+    }
+}
+
+priv fn connect_unix(sock_path: str) -> std.os.Fd needs { std.sys.Unix } fails { IpcError } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(sock_path)?)
+    } catch {
+        e => fail classify_connect_error(sock_path, e)
+    }
+    let .Some(fd) = fd_opt else {
+        fail IpcError.ConnectFailed { path: sock_path.clone(), msg: "connect returned no socket" }
+    }
+    fd
+}
+
+priv fn find_gafferd() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.Env.var_non_empty("GAFFERD_BIN") {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    let self_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match self_opt {
+        .Some(self_path) => {
+            let parent_opt: Option<str> = try {
+                .Some(std.path.parent(self_path)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match parent_opt {
+                .Some(parent) => {
+                    let candidate: str = std.path.join(parent, "gafferd${std.os.EXE_SUFFIX}")
+                    let present: bool = try {
+                        std.sys.Fs.exists(candidate)?
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if present {
+                        return .Some(candidate)
+                    }
+                },
+                .None => ()
+            }
+        },
+        .None => ()
+    }
+    std.sys.which("gafferd", .BinaryOnly)
+}
+
+priv fn start_daemon(sock_path: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { IpcError } {
+    let bin_opt: Option<str> = find_gafferd()
+    let .Some(bin) = bin_opt else {
+        fail IpcError.ConnectFailed {
+            path: sock_path.clone(),
+            msg: "gafferd binary not found"
+        }
+    }
+
+    let cmd: std.sys.Command = std.sys.command(bin)
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "GAFFER_SOCKET" {
+            entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    entries.push("GAFFER_SOCKET=${sock_path}")
+    cmd.env = .Some(entries)
+
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Null
+    opts.detached = true
+
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => fail IpcError.ConnectFailed {
+            path: sock_path.clone(),
+            msg: "cannot start gafferd: ${e.kind.message()}"
+        }
+    }
+    let .Some(child) = child_opt else {
+        fail IpcError.ConnectFailed {
+            path: sock_path.clone(),
+            msg: "spawn returned no child"
+        }
+    }
+    match child.detach() {
+        .Ok(_pid) => (),
+        .Err(det) => {
+            let std.sys.IoDetachError { child: orphan, error: err } = det
+            std.sys.IoChild.abort(move orphan)
+            fail IpcError.ConnectFailed {
+                path: sock_path.clone(),
+                msg: "cannot detach gafferd: ${err.kind.message()}"
+            }
+        }
+    }
+}
+
+/// A correlated request/response session with gafferd.
+pub linear struct Client {
+    priv fd: std.os.Fd,
+    priv rx: LineBuffer,
+    priv next_id: u64
+}
+
+pub fn Client.from_fd(move fd: std.os.Fd) -> Client {
+    Client {
+        fd: fd,
+        rx: LineBuffer.new(),
+        next_id: 1
+    }
+}
+
+pub fn Client.connect(sock_path: str) -> Client needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let fd: std.os.Fd = connect_unix(sock_path)?
+    let _ = std.sys.Net.native_fd(fd)
+    Client.from_fd(move fd)
+}
+
+pub fn Client.connect_default() -> Client needs { std.sys.Env, std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let path: str = default_socket_path()
+    Client.connect(path)?
+}
+
+/// Connect, launching gafferd detached when nothing is listening yet.
+pub fn Client.connect_or_start(sock_path: str) -> Client needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { IpcError } {
+    let initial: Option<Client> = try {
+        .Some(Client.connect(sock_path)?)
+    } catch {
+        IpcError.NotRunning { .. } => .None,
+        e => fail e
+    }
+    match initial {
+        .Some(c) => return c,
+        .None => ()
+    }
+
+    start_daemon(sock_path)?
+
+    let attempts: u64 = 40
+    let attempt: u64 = 0
+    while attempt < attempts {
+        attempt += 1
+        std.sys.Clock.sleep(std.time.millis(50))
+        let connected: Option<Client> = try {
+            .Some(Client.connect(sock_path)?)
+        } catch {
+            IpcError.NotRunning { .. } => .None,
+            IpcError.ConnectFailed { .. } => .None,
+            e => fail e
+        }
+        match connected {
+            .Some(c) => return c,
+            .None => ()
+        }
+    }
+    fail IpcError.NotRunning { path: sock_path.clone() }
+}
+
+pub fn Client.connect_default_or_start() -> Client needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { IpcError } {
+    let path: str = default_socket_path()
+    Client.connect_or_start(path)?
+}
+
+/// Send one request and wait for its correlated response payload.
+pub fn Client.call(mut c: Client, move req: Request) -> ResponsePayload needs { std.sys.Net } fails { IpcError } {
+    let id: u64 = c.next_id
+    c.next_id += 1
+    let envelope: RequestEnvelope = RequestEnvelope { id: id, req: req }
+    send_json(c.fd, envelope)?
+    let line: str = recv_line_blocking(c.fd, mut c.rx)?
+    let decoded: Option<ResponseEnvelope> = try {
+        .Some(std.json.decode<ResponseEnvelope>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(env) = decoded else {
+        fail IpcError.Protocol { msg: "response is not a valid envelope" }
+    }
+    if env.id != id {
+        fail IpcError.Protocol { msg: "response id ${env.id} does not match request ${id}" }
+    }
+    if !env.ok {
+        let message: str = match env.error.clone() {
+            .Some(m) => m,
+            .None => "daemon reported an error"
+        }
+        fail IpcError.Remote { msg: message }
+    }
+    env.payload
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn expect_unit(move payload: ResponsePayload) -> () fails { IpcError } {
+    match payload {
+        .Unit => (),
+        .Pong => (),
+        _ => fail IpcError.Protocol { msg: "expected an acknowledgement" }
+    }
+}
+
+priv fn expect_desk(move payload: ResponsePayload) -> DeskSnapshot fails { IpcError } {
+    match payload {
+        .Desk { desk } => desk,
+        .Matched { desk, .. } => desk,
+        .BackResult { desk, .. } => desk,
+        .Subscribed { desk } => desk,
+        _ => fail IpcError.Protocol { msg: "expected a desk snapshot" }
+    }
+}
+
+priv fn expect_light(move payload: ResponsePayload) -> LightView fails { IpcError } {
+    match payload {
+        .Light { light } => light,
+        _ => fail IpcError.Protocol { msg: "expected a light" }
+    }
+}
+
+pub fn Client.ping(mut c: Client) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Ping)?
+    expect_unit(move payload)?
+}
+
+pub fn Client.get_version(mut c: Client) -> VersionInfo needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .GetVersion)?
+    match payload {
+        .Version { version, build_id, protocol_version, pid, platform } => VersionInfo {
+            version: version,
+            build_id: build_id,
+            protocol_version: protocol_version,
+            pid: pid,
+            platform: platform
+        },
+        _ => fail IpcError.Protocol { msg: "expected version info" }
+    }
+}
+
+pub fn Client.get_desk(mut c: Client, include_hidden: bool) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .GetDesk { include_hidden: include_hidden })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.get_light(mut c: Client, selector: str) -> LightView needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .GetLight { selector: selector.clone() })?
+    expect_light(move payload)?
+}
+
+pub fn Client.set_state(mut c: Client, selector: str, move tokens: Vec<str>) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .SetState {
+        selector: selector.clone(),
+        tokens: tokens
+    })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.apply_patch(mut c: Client, selector: str, patch: gaffer.core.state.StatePatch) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .ApplyPatch {
+        selector: selector.clone(),
+        patch: patch
+    })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.set_brightness_alone(mut c: Client, id: str, brightness: u8) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .SetBrightnessAlone {
+        id: id.clone(),
+        brightness: brightness
+    })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.identify(mut c: Client, selector: str) -> Vec<str> needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Identify { selector: selector.clone() })?
+    match payload {
+        .Matched { ids, .. } => ids,
+        .Unit => [],
+        _ => fail IpcError.Protocol { msg: "expected matched ids" }
+    }
+}
+
+pub fn Client.rescan(mut c: Client) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Rescan)?
+    expect_unit(move payload)?
+}
+
+pub fn Client.refresh(mut c: Client, selector: str) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Refresh { selector: selector.clone() })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.link(mut c: Client, move selectors: Vec<str>, mirror: bool) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Link {
+        selectors: selectors,
+        mirror: mirror
+    })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.unlink(mut c: Client, selector: str) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Unlink { selector: selector.clone() })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.set_link_mode(mut c: Client, selector: str, mode: str) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .SetLinkMode {
+        selector: selector.clone(),
+        mode: mode.clone()
+    })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.set_link_level(mut c: Client, selector: str, level: i32) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .SetLinkLevel {
+        selector: selector.clone(),
+        level: level
+    })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.get_link_level(mut c: Client, selector: str) -> i32 needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .GetLinkLevel { selector: selector.clone() })?
+    match payload {
+        .LinkLevel { level } => level,
+        _ => fail IpcError.Protocol { msg: "expected a link level" }
+    }
+}
+
+pub fn Client.save_scene(mut c: Client, name: str) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .SaveScene { name: name.clone() })?
+    expect_unit(move payload)?
+}
+
+pub fn Client.apply_scene(mut c: Client, name: str) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .ApplyScene { name: name.clone() })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.delete_scene(mut c: Client, name: str) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .DeleteScene { name: name.clone() })?
+    expect_unit(move payload)?
+}
+
+pub fn Client.back(mut c: Client) -> BackOutcome needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Back)?
+    match payload {
+        .BackResult { moved, desk } => BackOutcome { moved: moved, desk: desk },
+        _ => fail IpcError.Protocol { msg: "expected a back result" }
+    }
+}
+
+pub fn Client.set_option(mut c: Client, name: str, on: bool) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .SetOption {
+        name: name.clone(),
+        on: on
+    })?
+    expect_unit(move payload)?
+}
+
+pub fn Client.get_settings(mut c: Client, selector: str) -> gaffer.core.settings.LightSettings needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .GetSettings { selector: selector.clone() })?
+    match payload {
+        .Settings { settings, .. } => settings,
+        _ => fail IpcError.Protocol { msg: "expected settings" }
+    }
+}
+
+pub fn Client.update_settings(mut c: Client, selector: str, move patch: gaffer.core.settings.SettingsPatch) -> gaffer.core.settings.LightSettings needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .UpdateSettings {
+        selector: selector.clone(),
+        patch: patch
+    })?
+    match payload {
+        .Settings { settings, .. } => settings,
+        _ => fail IpcError.Protocol { msg: "expected settings" }
+    }
+}
+
+pub fn Client.add_device(mut c: Client, address: str, port: u16, name: Option<str>) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .AddDevice {
+        address: address.clone(),
+        port: port,
+        name: name.clone()
+    })?
+    expect_desk(move payload)?
+}
+
+pub fn Client.remove_device(mut c: Client, selector: str) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .RemoveDevice { selector: selector.clone() })?
+    expect_unit(move payload)?
+}
+
+pub fn Client.rename_device(mut c: Client, selector: str, name: str) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .RenameDevice {
+        selector: selector.clone(),
+        name: name.clone()
+    })?
+    expect_unit(move payload)?
+}
+
+pub fn Client.set_hidden(mut c: Client, selector: str, hidden: bool) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .SetHidden {
+        selector: selector.clone(),
+        hidden: hidden
+    })?
+    expect_unit(move payload)?
+}
+
+pub fn Client.shutdown(mut c: Client) -> () needs { std.sys.Net } fails { IpcError } {
+    let payload: ResponsePayload = Client.call(mut c, .Shutdown)?
+    expect_unit(move payload)?
+}
+
+/// A live stream of unsolicited desk snapshots and control events.
+pub linear struct Subscription {
+    priv fd: std.os.Fd,
+    priv rx: LineBuffer
+}
+
+pub fn Subscription.from_fd(move fd: std.os.Fd) -> Subscription {
+    Subscription { fd: fd, rx: LineBuffer.new() }
+}
+
+priv fn handshake_fd(fd: std.os.Fd, mut rx: LineBuffer) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let envelope: RequestEnvelope = RequestEnvelope { id: 1, req: .Subscribe }
+    send_json(fd, envelope)?
+    let line: str = recv_line_blocking(fd, mut rx)?
+    let decoded: Option<ResponseEnvelope> = try {
+        .Some(std.json.decode<ResponseEnvelope>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(env) = decoded else {
+        fail IpcError.Protocol { msg: "subscribe response is not a valid envelope" }
+    }
+    if !env.ok {
+        let message: str = match env.error.clone() {
+            .Some(m) => m,
+            .None => "subscribe failed"
+        }
+        fail IpcError.Remote { msg: message }
+    }
+    match env.payload {
+        .Subscribed { desk } => desk,
+        .Desk { desk } => desk,
+        _ => fail IpcError.Protocol { msg: "expected subscribed snapshot" }
+    }
+}
+
+/// Send the initial Subscribe request and read its desk snapshot.
+pub fn Subscription.handshake(mut s: Subscription) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    handshake_fd(s.fd, mut s.rx)?
+}
+
+pub fn Subscription.connect(sock_path: str) -> (Subscription, DeskSnapshot) needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let fd: std.os.Fd = connect_unix(sock_path)?
+    let rx: LineBuffer = LineBuffer.new()
+    let desk: DeskSnapshot = try {
+        handshake_fd(fd, mut rx)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    (Subscription { fd: fd, rx: rx }, desk)
+}
+
+/// Raw descriptor for poll loops that wait on many subscriptions at once.
+pub fn Subscription.raw_fd(s: Subscription) -> i32 {
+    std.os.Fd.borrow(s.fd).raw_fd()
+}
+
+pub fn Subscription.set_nonblocking(mut s: Subscription, on: bool) needs { std.sys.Net } fails { IpcError } {
+    try {
+        std.sys.Net.set_nonblocking(s.fd, on)?
+    } catch {
+        e => fail io_error(e)
+    }
+}
+
+pub fn Subscription.next_event(mut s: Subscription) -> Event needs { std.sys.Net } fails { IpcError } {
+    let line: str = recv_line_blocking(s.fd, mut s.rx)?
+    let decoded: Option<Event> = try {
+        .Some(std.json.decode<Event>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(event) = decoded else {
+        fail IpcError.Protocol { msg: "event is not valid JSON" }
+    }
+    event
+}
+
+pub fn Subscription.try_next_event(mut s: Subscription) -> Option<Event> needs { std.sys.Net } fails { IpcError } {
+    let line_opt: Option<str> = try_recv_line(s.fd, mut s.rx)?
+    let .Some(line) = line_opt else {
+        return .None
+    }
+    let decoded: Option<Event> = try {
+        .Some(std.json.decode<Event>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(event) = decoded else {
+        fail IpcError.Protocol { msg: "event is not valid JSON" }
+    }
+    .Some(event)
+}
+
+pub fn Subscription.close(move s: Subscription) needs { std.sys.Net } {
+    let Subscription { fd, .. } = s
+    std.sys.Net.close_quiet(move fd)
+}

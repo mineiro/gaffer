@@ -1,0 +1,856 @@
+/// Command-line parsing: pure, so every command and error path is unit-tested.
+namespace gaffer.cli
+
+/// A user-facing command-line error.
+@derive(Eq, Show)
+pub struct CliError {
+    pub msg: str
+}
+
+/// One user-facing failure by message.
+pub fn err(msg: str) -> CliError {
+    CliError { msg: msg.clone() }
+}
+
+/// How `watch` renders each snapshot.
+@derive(Copy, Eq, Show)
+pub enum WatchMode {
+    Human,
+    Waybar,
+    Sketchybar,
+    Json
+}
+
+/// What `scene` was asked to do.
+@derive(Eq, Show)
+pub enum SceneAction {
+    List { pub json: bool },
+    Save { pub name: str },
+    Apply { pub name: str },
+    Delete { pub name: str }
+}
+
+/// Which daemon lifecycle action was requested.
+@derive(Copy, Eq, Show)
+pub enum DaemonAction {
+    Status,
+    Start,
+    Stop,
+    Socket
+}
+
+/// Flags for `gaffer settings <selector> [flags]`.
+@derive(Eq, Show)
+pub struct SettingsArgs {
+    pub selector: str,
+    pub json: bool = false,
+    pub power_on: Option<u8> = .None,
+    pub default_brightness: Option<u8> = .None,
+    pub default_kelvin: Option<u16> = .None,
+    pub studio_mode: Option<bool> = .None,
+    pub energy_saving: Option<bool> = .None,
+    pub min_battery: Option<u8> = .None,
+    pub disable_wifi_on_low: Option<bool> = .None,
+    pub wifi_led: Option<u8> = .None
+}
+
+/// True when any flag asks to change the accessory's settings.
+pub fn SettingsArgs.has_edit(a: SettingsArgs) -> bool {
+    a.power_on.is_some()
+        || a.default_brightness.is_some()
+        || a.default_kelvin.is_some()
+        || a.studio_mode.is_some()
+        || a.energy_saving.is_some()
+        || a.min_battery.is_some()
+        || a.disable_wifi_on_low.is_some()
+        || a.wifi_led.is_some()
+}
+
+/// Every subcommand, already reduced to validated arguments.
+@derive(Eq, Show)
+pub enum Command {
+    Help { pub topic: str },
+    CliVersion,
+    List { pub json: bool, pub all: bool },
+    Set {
+        pub alone: bool,
+        pub selector: str,
+        pub tokens: Vec<str>,
+        pub patch: gaffer.core.state.StatePatch
+    },
+    Identify { pub selector: str },
+    Info { pub selector: str, pub json: bool },
+    Settings { pub args: SettingsArgs },
+    Link { pub mirror: bool, pub selectors: Vec<str> },
+    LinkList,
+    LinkMode { pub selector: str, pub mode: str },
+    LinkLevel { pub selector: str, pub level: Option<i32> },
+    Unlink { pub selector: str },
+    Scene { pub action: SceneAction },
+    Back,
+    Blackout,
+    Option { pub name: Option<str>, pub state: Option<bool>, pub json: bool },
+    Rescan,
+    Refresh { pub selector: str },
+    DeviceAdd { pub address: str, pub port: u16, pub name: Option<str> },
+    DeviceRemove { pub selector: str },
+    DeviceRename { pub selector: str, pub name: str },
+    DeviceHide { pub selector: str, pub hidden: bool },
+    Watch { pub mode: WatchMode, pub once: bool },
+    Daemon { pub action: DaemonAction },
+    Version { pub json: bool },
+    Completions { pub shell: str }
+}
+
+/// A parsed command plus the global socket override.
+@derive(Eq, Show)
+pub struct Parsed {
+    pub socket: Option<str> = .None,
+    pub command: Command
+}
+
+pub fn parse_bool_flag(raw: str) -> Option<bool> {
+    let value: str = std.text.lower(raw.trim())
+    if value == "on" || value == "true" || value == "1" || value == "yes" {
+        .Some(true)
+    } else if value == "off" || value == "false" || value == "0" || value == "no" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parse a signed decimal integer, accepting a leading `+`.
+pub fn parse_signed(raw: str) -> Option<i32> {
+    let value: str = raw.trim()
+    if value.is_empty() {
+        return .None
+    }
+    if value.starts_with("+") {
+        let body: view str = value[1..]
+        let n: u64 = try { std.num.parse_u64(body)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None
+        }
+        if n > 2147483647 {
+            return .None
+        }
+        .Some(n.to_i32())
+    } else {
+        let n: i64 = try { std.num.parse_i64(value)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None
+        }
+        if n < -2147483648 || n > 2147483647 {
+            return .None
+        }
+        .Some(n.to_i32())
+    }
+}
+
+pub fn parse_u8_in(raw: str, lo: u8, hi: u8) -> Option<u8> {
+    let n: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None
+    }
+    if n < lo.to_u64() || n > hi.to_u64() {
+        .None
+    } else {
+        .Some(n.to_u8())
+    }
+}
+
+pub fn parse_u16_in(raw: str, lo: u16, hi: u16) -> Option<u16> {
+    let n: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None
+    }
+    if n < lo.to_u64() || n > hi.to_u64() {
+        .None
+    } else {
+        .Some(n.to_u16())
+    }
+}
+
+/// Split `host[:port]`, accepting bracketed IPv6 and defaulting to 9123.
+pub fn parse_host_port(raw: str) -> (str, u16) fails { CliError } {
+    let value: str = raw.trim()
+    if value.is_empty() {
+        fail err("device address must not be empty")
+    }
+    if value.starts_with("[") {
+        let close: u64 = std.text.find(value, "]") catch {
+            std.NotFound { .. } => fail err("`${value}` has an unclosed IPv6 bracket")
+        }
+        if close <= 1 {
+            fail err("`${value}` has no IPv6 address")
+        }
+        let host: str = value[1..close].clone()
+        let rest: view str = value[close + 1..]
+        if rest.is_empty() {
+            return (host, 9123)
+        }
+        if !rest.starts_with(":") {
+            fail err("`${value}` has trailing characters after the IPv6 address")
+        }
+        let port_text: view str = rest[1..]
+        let .Some(port) = parse_u16_in(port_text, 1, 65535) else {
+            fail err("`${value}` has an invalid port")
+        }
+        return (host, port)
+    }
+
+    let colons: u64 = std.text.count(value, ":")
+    if colons == 1 {
+        let idx: u64 = std.text.find(value, ":") catch {
+            std.NotFound { .. } => fail err("`${value}` has an invalid address")
+        }
+        let host: str = value[..idx].clone()
+        if host.is_empty() {
+            fail err("`${value}` has no host")
+        }
+        let port_text: view str = value[idx + 1..]
+        let .Some(port) = parse_u16_in(port_text, 1, 65535) else {
+            fail err("`${value}` has an invalid port")
+        }
+        return (host, port)
+    }
+    if colons > 1 {
+        // Bare IPv6 without brackets uses the default port.
+        return (value, 9123)
+    }
+    (value, 9123)
+}
+
+priv fn tail(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = start
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn has_help(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wired_tokens(selector: str, tokens: Vec<str>, implied: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    match implied {
+        .Some(power) => out.push(power.clone()),
+        .None => ()
+    }
+    for token in tokens {
+        out.push(token.clone())
+    }
+    out
+}
+
+priv fn parse_apply(
+    rest: Vec<str>,
+    alone: bool,
+    implied: Option<str>,
+) -> Command fails { CliError } {
+    let cleaned: Vec<str> = []
+    let found_alone: bool = alone
+    for arg in rest {
+        if arg == "--alone" {
+            if implied.is_some() {
+                fail err("`--alone` is only valid with `gaffer set`")
+            }
+            found_alone = true
+        } else if arg.starts_with("--") {
+            fail err("unknown option `${arg}`; try `gaffer set --help`")
+        } else {
+            cleaned.push(arg.clone())
+        }
+    }
+    let split = gaffer.core.units.split_selector(cleaned.view_of())
+    let selector: str = if split.selector.is_empty() {
+        "all"
+    } else {
+        split.selector.clone()
+    }
+    let tokens: Vec<str> = wired_tokens(selector, split.tokens, implied)
+    if tokens.is_empty() {
+        fail err("nothing to set — try `gaffer set ${selector} 42%`")
+    }
+    let patch: gaffer.core.state.StatePatch = gaffer.core.units.parse_patch(
+        tokens.view_of()
+    ) catch {
+        e => fail err(gaffer.core.units.ParseError.message(e))
+    }
+    if found_alone && patch.brightness.is_none() {
+        fail err("`--alone` needs a brightness value (e.g. 50%)")
+    }
+    Command.Set {
+        alone: found_alone,
+        selector: selector,
+        tokens: tokens,
+        patch: patch
+    }
+}
+
+priv fn parse_settings(rest: Vec<str>) -> Command fails { CliError } {
+    let selector: str = ""
+    let has_selector: bool = false
+    let json: bool = false
+    let power_on: Option<u8> = .None
+    let default_brightness: Option<u8> = .None
+    let default_kelvin: Option<u16> = .None
+    let studio_mode: Option<bool> = .None
+    let energy_saving: Option<bool> = .None
+    let min_battery: Option<u8> = .None
+    let disable_wifi_on_low: Option<bool> = .None
+    let wifi_led: Option<u8> = .None
+
+    let i: u64 = 0
+    while i < rest.len() {
+        let arg: str = rest[i].clone()
+        if arg == "--json" {
+            json = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("--") {
+            let flag: str = ""
+            let inline: Option<str> = .None
+            let eq_opt: Option<u64> = try {
+                .Some(std.text.find(arg, "=")?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match eq_opt {
+                .Some(eq) => {
+                    flag = arg[..eq].clone()
+                    inline = .Some(arg[eq + 1..].clone())
+                },
+                .None => {
+                    flag = arg.clone()
+                }
+            }
+            let takes_value: bool = flag == "--power-on"
+                || flag == "--default-brightness"
+                || flag == "--default-kelvin"
+                || flag == "--studio-mode"
+                || flag == "--energy-saving"
+                || flag == "--min-battery"
+                || flag == "--disable-wifi-on-low"
+                || flag == "--wifi-led"
+            if !takes_value {
+                fail err("unknown option `${arg}`; try `gaffer settings --help`")
+            }
+            let value: str = match inline {
+                .Some(v) => v,
+                .None => {
+                    if i + 1 >= rest.len() {
+                        fail err("`${flag}` needs a value")
+                    }
+                    i += 1
+                    rest[i].clone()
+                }
+            }
+            match flag {
+                "--power-on" => {
+                    let lower: str = std.text.lower(value.trim())
+                    if lower == "defaults" || lower == "default" || lower == "0" {
+                        power_on = .Some(0)
+                    } else if lower == "last" || lower == "1" {
+                        power_on = .Some(1)
+                    } else {
+                        fail err("`--power-on` expects defaults or last")
+                    }
+                },
+                "--default-brightness" => {
+                    let .Some(n) = parse_u8_in(value, 0, 100) else {
+                        fail err("`--default-brightness` expects a number from 0 to 100")
+                    }
+                    default_brightness = .Some(n)
+                },
+                "--default-kelvin" => {
+                    let .Some(n) = parse_u16_in(value, 2900, 7000) else {
+                        fail err("`--default-kelvin` expects a number from 2900 to 7000")
+                    }
+                    default_kelvin = .Some(n)
+                },
+                "--studio-mode" => {
+                    let .Some(v) = parse_bool_flag(value) else {
+                        fail err("`${value}` is neither on nor off")
+                    }
+                    studio_mode = .Some(v)
+                },
+                "--energy-saving" => {
+                    let .Some(v) = parse_bool_flag(value) else {
+                        fail err("`${value}` is neither on nor off")
+                    }
+                    energy_saving = .Some(v)
+                },
+                "--min-battery" => {
+                    let .Some(n) = parse_u8_in(value, 0, 100) else {
+                        fail err("`--min-battery` expects a number from 0 to 100")
+                    }
+                    min_battery = .Some(n)
+                },
+                "--disable-wifi-on-low" => {
+                    let .Some(v) = parse_bool_flag(value) else {
+                        fail err("`${value}` is neither on nor off")
+                    }
+                    disable_wifi_on_low = .Some(v)
+                },
+                "--wifi-led" => {
+                    let .Some(n) = parse_u8_in(value, 0, 100) else {
+                        fail err("`--wifi-led` expects a number from 0 to 100")
+                    }
+                    wifi_led = .Some(n)
+                },
+                _ => fail err("unknown option `${flag}`; try `gaffer settings --help`")
+            }
+            i += 1
+            continue
+        }
+        if has_selector {
+            fail err("`settings` takes exactly one selector")
+        }
+        selector = arg.clone()
+        has_selector = true
+        i += 1
+    }
+
+    if !has_selector {
+        fail err("`settings` needs a selector")
+    }
+    Command.Settings {
+        args: SettingsArgs {
+            selector: selector,
+            json: json,
+            power_on: power_on,
+            default_brightness: default_brightness,
+            default_kelvin: default_kelvin,
+            studio_mode: studio_mode,
+            energy_saving: energy_saving,
+            min_battery: min_battery,
+            disable_wifi_on_low: disable_wifi_on_low,
+            wifi_led: wifi_led
+        }
+    }
+}
+
+priv fn parse_link(rest: Vec<str>) -> Command fails { CliError } {
+    if rest.is_empty() {
+        fail err("`link` needs at least one selector")
+    }
+    let first: str = rest[0].clone()
+    if first == "list" {
+        if rest.len() != 1 {
+            fail err("`link list` takes no arguments")
+        }
+        return Command.LinkList
+    }
+    if first == "mode" {
+        if rest.len() != 3 {
+            fail err("`link mode` needs a selector and a mode (mirror or offset)")
+        }
+        let selector: str = rest[1].clone()
+        let raw_mode: str = rest[2].clone()
+        let .Some(parsed) = gaffer.core.link.LinkMode.parse(raw_mode) else {
+            fail err("`${raw_mode}` is neither `mirror` nor `offset`")
+        }
+        return Command.LinkMode {
+            selector: selector,
+            mode: gaffer.core.link.LinkMode.as_str(parsed).clone()
+        }
+    }
+    if first == "level" {
+        if rest.len() < 2 || rest.len() > 3 {
+            fail err("`link level` needs a selector and optionally a signed level")
+        }
+        let selector: str = rest[1].clone()
+        if rest.len() == 2 {
+            return Command.LinkLevel { selector: selector, level: .None }
+        }
+        let raw_level: str = rest[2].clone()
+        let .Some(level) = parse_signed(raw_level) else {
+            fail err("`${raw_level}` is not a signed level")
+        }
+        return Command.LinkLevel { selector: selector, level: .Some(level) }
+    }
+
+    let mirror: bool = false
+    let selectors: Vec<str> = []
+    for arg in rest {
+        if arg == "--mirror" {
+            mirror = true
+        } else if arg.starts_with("--") {
+            fail err("unknown option `${arg}`; try `gaffer link --help`")
+        } else {
+            selectors.push(arg.clone())
+        }
+    }
+    if selectors.is_empty() {
+        fail err("`link` needs at least one selector")
+    }
+    Command.Link { mirror: mirror, selectors: selectors }
+}
+
+priv fn parse_scene(rest: Vec<str>) -> Command fails { CliError } {
+    let json: bool = false
+    let positional: Vec<str> = []
+    for arg in rest {
+        if arg == "--json" {
+            json = true
+        } else if arg.starts_with("--") {
+            fail err("unknown option `${arg}`; try `gaffer scene --help`")
+        } else {
+            positional.push(arg.clone())
+        }
+    }
+    if positional.is_empty() {
+        return Command.Scene { action: SceneAction.List { json: json } }
+    }
+    if json {
+        fail err("`--json` is only valid when listing scenes")
+    }
+    let verb: str = positional[0].clone()
+    let is_verb: bool = verb == "save"
+        || verb == "rm"
+        || verb == "delete"
+        || verb == "forget"
+        || verb == "apply"
+    if is_verb {
+        if positional.len() != 2 {
+            fail err("`gaffer scene ${verb}` takes exactly one name")
+        }
+        let name: str = positional[1].clone()
+        let valid: str = match gaffer.core.text.validate_scene_name(name) {
+            .Ok(v) => v,
+            .Err(msg) => fail err(msg)
+        }
+        match verb {
+            "save" => return Command.Scene { action: SceneAction.Save { name: valid } },
+            "apply" => return Command.Scene { action: SceneAction.Apply { name: valid } },
+            "rm" | "delete" | "forget" => {
+                return Command.Scene { action: SceneAction.Delete { name: valid } }
+            },
+            _ => fail err("unreachable scene verb")
+        }
+    }
+    if positional.len() > 1 {
+        fail err("too many arguments; try `gaffer scene --help`")
+    }
+    let valid: str = match gaffer.core.text.validate_scene_name(verb) {
+        .Ok(v) => v,
+        .Err(msg) => fail err(msg)
+    }
+    Command.Scene { action: SceneAction.Apply { name: valid } }
+}
+
+priv fn parse_option(rest: Vec<str>) -> Command fails { CliError } {
+    let json: bool = false
+    let positional: Vec<str> = []
+    for arg in rest {
+        if arg == "--json" {
+            json = true
+        } else if arg.starts_with("--") {
+            fail err("unknown option `${arg}`; try `gaffer option --help`")
+        } else {
+            positional.push(arg.clone())
+        }
+    }
+    if positional.len() > 2 {
+        fail err("too many arguments; try `gaffer option --help`")
+    }
+    if positional.is_empty() {
+        return Command.Option { name: .None, state: .None, json: json }
+    }
+    let raw_name: str = positional[0].clone()
+    let normalized: str = std.text.replace(std.text.lower(raw_name.trim()), "_", "-")
+    let known = gaffer.core.hand.Options.default().get(normalized)
+    if known.is_none() {
+        fail err("there is no option `${raw_name}`; `gaffer option` lists them")
+    }
+    if positional.len() == 1 {
+        return Command.Option { name: .Some(normalized), state: .None, json: json }
+    }
+    let raw_state: str = positional[1].clone()
+    let .Some(state) = parse_bool_flag(raw_state) else {
+        fail err("`${raw_state}` is neither `on` nor `off`")
+    }
+    Command.Option { name: .Some(normalized), state: .Some(state), json: json }
+}
+
+priv fn parse_device(rest: Vec<str>) -> Command fails { CliError } {
+    if rest.is_empty() {
+        fail err("`device` needs a subcommand: add, remove, rename, hide or unhide")
+    }
+    let verb: str = rest[0].clone()
+    match verb {
+        "add" => {
+            if rest.len() < 2 || rest.len() > 3 {
+                fail err("`device add` takes <ip[:port]> and an optional name")
+            }
+            let raw_address: str = rest[1].clone()
+            let parsed = parse_host_port(raw_address)?
+            let name: Option<str> = if rest.len() == 3 {
+                let n: str = rest[2].clone()
+                if n.trim().is_empty() {
+                    fail err("device name must not be empty")
+                }
+                .Some(n)
+            } else {
+                .None
+            }
+            Command.DeviceAdd {
+                address: parsed.0,
+                port: parsed.1,
+                name: name
+            }
+        },
+        "remove" => {
+            if rest.len() != 2 {
+                fail err("`device remove` takes exactly one selector")
+            }
+            Command.DeviceRemove { selector: rest[1].clone() }
+        },
+        "rename" => {
+            if rest.len() != 3 {
+                fail err("`device rename` takes a selector and a name")
+            }
+            let name: str = rest[2].clone()
+            if name.trim().is_empty() {
+                fail err("device name must not be empty")
+            }
+            Command.DeviceRename { selector: rest[1].clone(), name: name }
+        },
+        "hide" => {
+            if rest.len() != 2 {
+                fail err("`device hide` takes exactly one selector")
+            }
+            Command.DeviceHide { selector: rest[1].clone(), hidden: true }
+        },
+        "unhide" => {
+            if rest.len() != 2 {
+                fail err("`device unhide` takes exactly one selector")
+            }
+            Command.DeviceHide { selector: rest[1].clone(), hidden: false }
+        },
+        _ => fail err("unknown device subcommand `${verb}`; try `gaffer device --help`")
+    }
+}
+
+priv fn parse_watch(rest: Vec<str>) -> Command fails { CliError } {
+    let mode: WatchMode = .Human
+    let modes: u64 = 0
+    let once: bool = false
+    for arg in rest {
+        if arg == "--waybar" {
+            mode = .Waybar
+            modes += 1
+        } else if arg == "--sketchybar" {
+            mode = .Sketchybar
+            modes += 1
+        } else if arg == "--json" {
+            mode = .Json
+            modes += 1
+        } else if arg == "--once" {
+            once = true
+        } else {
+            fail err("unknown argument `${arg}` for `watch`; try `gaffer watch --help`")
+        }
+    }
+    if modes > 1 {
+        fail err("choose one of --waybar, --sketchybar or --json")
+    }
+    Command.Watch { mode: mode, once: once }
+}
+
+priv fn parse_one_selector(rest: Vec<str>, verb: str) -> str fails { CliError } {
+    if rest.len() > 1 {
+        fail err("`${verb}` takes at most one selector")
+    }
+    if rest.len() == 1 {
+        rest[0].clone()
+    } else {
+        "all"
+    }
+}
+
+priv fn parse_flags_selector(rest: Vec<str>, verb: str) -> Command fails { CliError } {
+    let json: bool = false
+    let selector: str = ""
+    let has_selector: bool = false
+    for arg in rest {
+        if arg == "--json" {
+            json = true
+        } else if arg.starts_with("--") {
+            fail err("unknown option `${arg}`; try `gaffer ${verb} --help`")
+        } else if has_selector {
+            fail err("`${verb}` takes at most one selector")
+        } else {
+            selector = arg.clone()
+            has_selector = true
+        }
+    }
+    let final_selector: str = if has_selector { selector } else { "all" }
+    if verb == "info" {
+        Command.Info { selector: final_selector, json: json }
+    } else {
+        Command.Refresh { selector: final_selector }
+    }
+}
+
+/// Parse everything after the program name.
+pub fn parse_args(args: [str]) -> Parsed fails { CliError } {
+    let argv: Vec<str> = []
+    for arg in args {
+        argv.push(arg.clone())
+    }
+
+    let socket: Option<str> = .None
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg: str = argv[i].clone()
+        if arg == "--socket" {
+            if i + 1 >= argv.len() {
+                fail err("`--socket` needs a path")
+            }
+            let path: str = argv[i + 1].trim().clone()
+            if path.is_empty() {
+                fail err("`--socket` needs a path")
+            }
+            socket = .Some(path)
+            i += 2
+        } else if arg.starts_with("--socket=") {
+            let path: str = arg[9..].trim().clone()
+            if path.is_empty() {
+                fail err("`--socket` needs a path")
+            }
+            socket = .Some(path)
+            i += 1
+        } else if arg == "--help" || arg == "-h" {
+            return Parsed { socket: socket, command: Command.Help { topic: "" } }
+        } else if arg == "--version" || arg == "-V" {
+            return Parsed { socket: socket, command: Command.CliVersion }
+        } else if arg.starts_with("-") {
+            fail err("unknown option `${arg}`; try `gaffer --help`")
+        } else {
+            break
+        }
+    }
+
+    if i >= argv.len() {
+        return Parsed {
+            socket: socket,
+            command: Command.List { json: false, all: false }
+        }
+    }
+
+    let verb: str = argv[i].clone()
+    let rest: Vec<str> = tail(argv.view_of(), i + 1)
+    if has_help(rest.view_of()) && verb != "help" {
+        return Parsed {
+            socket: socket,
+            command: Command.Help { topic: verb }
+        }
+    }
+
+    let command: Command = match verb {
+        "help" => {
+            let topic: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+            Command.Help { topic: topic }
+        },
+        "list" => {
+            let json: bool = false
+            let all: bool = false
+            for arg in rest {
+                if arg == "--json" {
+                    json = true
+                } else if arg == "--all" {
+                    all = true
+                } else {
+                    fail err("unknown argument `${arg}` for `list`")
+                }
+            }
+            Command.List { json: json, all: all }
+        },
+        "set" => parse_apply(rest, false, .None)?,
+        "on" => parse_apply(rest, false, .Some("on"))?,
+        "off" => parse_apply(rest, false, .Some("off"))?,
+        "toggle" => parse_apply(rest, false, .Some("toggle"))?,
+        "identify" => Command.Identify {
+            selector: parse_one_selector(rest, "identify")?
+        },
+        "info" => parse_flags_selector(rest, "info")?,
+        "settings" => parse_settings(rest)?,
+        "link" => parse_link(rest)?,
+        "unlink" => Command.Unlink {
+            selector: parse_one_selector(rest, "unlink")?
+        },
+        "scene" => parse_scene(rest)?,
+        "back" => {
+            if !rest.is_empty() {
+                fail err("`back` takes no arguments")
+            }
+            Command.Back
+        },
+        "blackout" => {
+            if !rest.is_empty() {
+                fail err("`blackout` takes no arguments")
+            }
+            Command.Blackout
+        },
+        "option" => parse_option(rest)?,
+        "rescan" => {
+            if !rest.is_empty() {
+                fail err("`rescan` takes no arguments")
+            }
+            Command.Rescan
+        },
+        "refresh" => parse_flags_selector(rest, "refresh")?,
+        "device" => parse_device(rest)?,
+        "watch" => parse_watch(rest)?,
+        "daemon" => {
+            if rest.len() != 1 {
+                fail err("`daemon` needs one of: status, start, stop, socket")
+            }
+            let action: DaemonAction = match std.text.lower(rest[0].clone()) {
+                "status" => .Status,
+                "start" => .Start,
+                "stop" => .Stop,
+                "socket" => .Socket,
+                other => fail err("unknown daemon action `${other}`; try `gaffer daemon --help`")
+            }
+            Command.Daemon { action: action }
+        },
+        "version" => {
+            let json: bool = false
+            for arg in rest {
+                if arg == "--json" {
+                    json = true
+                } else {
+                    fail err("unknown argument `${arg}` for `version`")
+                }
+            }
+            Command.Version { json: json }
+        },
+        "completions" => {
+            if rest.len() != 1 {
+                fail err("`completions` needs a shell: bash, zsh or fish")
+            }
+            let shell: str = std.text.lower(rest[0].clone())
+            if shell != "bash" && shell != "zsh" && shell != "fish" {
+                fail err("unsupported shell `${rest[0]}`; expected bash, zsh or fish")
+            }
+            Command.Completions { shell: shell }
+        },
+        other => fail err("unknown command `${other}`; try `gaffer --help`")
+    }
+
+    Parsed { socket: socket, command: command }
+}

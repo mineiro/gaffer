@@ -1,0 +1,170 @@
+namespace gaffer.mcp
+
+/// Strict arguments for tools that take no parameters.
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct EmptyArgs {}
+
+/// Strict arguments for tools that address lights through a selector.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SelectorArgs {
+    pub selector: str = "all"
+}
+
+/// Strict arguments for `get_light_info` (selector is still required).
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct GetLightArgs {
+    pub selector: str
+}
+
+/// Strict arguments for `set_light`: either structured value fields or raw tokens.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SetLightArgs {
+    pub selector: str = "all"
+    pub power: Option<str> = .None
+    pub brightness: Option<i32> = .None
+    pub brightness_delta: Option<i32> = .None
+    pub kelvin: Option<i32> = .None
+    pub kelvin_delta: Option<i32> = .None
+    pub hue: Option<i32> = .None
+    pub hue_delta: Option<i32> = .None
+    pub saturation: Option<i32> = .None
+    pub saturation_delta: Option<i32> = .None
+    pub hex: Option<str> = .None
+    pub color_mode: Option<str> = .None
+    pub tokens: Vec<str> = []
+}
+
+/// Strict arguments for `set_brightness_alone`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SetBrightnessAloneArgs {
+    pub id: str
+    pub brightness: u8
+}
+
+/// Strict arguments for `identify_light`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct IdentifyArgs {
+    pub selector: str = "all"
+}
+
+/// Strict arguments for `link_lights`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct LinkLightsArgs {
+    pub selectors: Vec<str>
+    pub mirror: bool = false
+}
+
+/// Strict arguments for `unlink_lights`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct UnlinkArgs {
+    pub selector: str
+}
+
+/// Strict arguments for `set_link_mode`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SetLinkModeArgs {
+    pub selector: str
+    pub mode: str
+}
+
+/// Strict arguments for `set_link_level`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SetLinkLevelArgs {
+    pub selector: str
+    pub level: i32
+}
+
+/// Strict arguments for scene operations that name a scene.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SceneNameArgs {
+    pub name: str
+}
+
+/// Strict arguments for `set_option`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SetOptionArgs {
+    pub name: str
+    pub on: bool
+}
+
+/// Strict arguments for `get_settings`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct GetSettingsArgs {
+    pub selector: str = "all"
+}
+
+/// Strict arguments for `update_settings`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct UpdateSettingsArgs {
+    pub selector: str = "all"
+    pub power_on_behavior: Option<u8> = .None
+    pub power_on_brightness: Option<u8> = .None
+    pub power_on_kelvin: Option<u16> = .None
+    pub power_on_hue: Option<u16> = .None
+    pub power_on_saturation: Option<u8> = .None
+    pub switch_on_duration_ms: Option<u32> = .None
+    pub switch_off_duration_ms: Option<u32> = .None
+    pub color_change_duration_ms: Option<u32> = .None
+    pub bypass_battery: Option<bool> = .None
+    pub energy_saving: Option<gaffer.core.settings.EnergySavingSettings> = .None
+    pub wifi_led: Option<gaffer.core.settings.LedIndicator> = .None
+    pub fav1_led: Option<gaffer.core.settings.LedIndicator> = .None
+    pub fav2_led: Option<gaffer.core.settings.LedIndicator> = .None
+}
+
+/// Strict arguments for `add_device`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct AddDeviceArgs {
+    pub address: str
+    pub port: u16 = 9123
+    pub name: Option<str> = .None
+}
+
+/// Strict arguments for `rename_device`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct RenameDeviceArgs {
+    pub selector: str
+    pub name: str
+}
+
+/// Strict arguments for `set_hidden`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SetHiddenArgs {
+    pub selector: str
+    pub hidden: bool
+}
+
+/// Output envelope for id-list replies.
+@derive(std.Json, Eq, Show)
+pub struct IdsOut {
+    pub ids: Vec<str>
+}
+
+/// Output envelope for scene-list replies.
+@derive(std.Json, Eq, Show)
+pub struct ScenesOut {
+    pub scenes: Vec<str>
+}
+
+/// Output envelope for acknowledgements.
+@derive(Copy, std.Json, Eq, Show)
+pub struct OkOut {
+    pub ok: bool
+}

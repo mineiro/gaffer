@@ -1,0 +1,655 @@
+namespace gaffer.mcp
+
+priv fn sample_light() -> gaffer.ipc.LightView {
+    gaffer.ipc.LightView {
+        id: "AA:BB:CC:DD:EE:FF",
+        name: "Desk Left",
+        device_name: "Elgato Key Light",
+        model: "Key Light MK.2",
+        firmware: "1.0.4",
+        firmware_build: 199,
+        serial_number: "SN-123",
+        address: "192.168.1.20:9123",
+        board_type: 205,
+        kind: .KeyLightMk2,
+        capabilities: gaffer.core.accessory.capabilities_for_board(205),
+        online: true,
+        online_count: 1,
+        state: gaffer.core.state.LightState.cct(true, 55, 4200),
+        last_error: "",
+        hidden: false,
+        is_group: false,
+        led_count: 1,
+        gang: .None,
+        wifi: .Some(gaffer.core.settings.WifiInfo {
+            ssid: "Desk",
+            frequency_mhz: 5180,
+            rssi: -48,
+        }),
+        battery: .None,
+        power_info: .None,
+        remote_info: .None,
+        settings: .Some(gaffer.core.settings.LightSettings.default()),
+    }
+}
+
+priv fn sample_desk() -> gaffer.ipc.DeskSnapshot {
+    gaffer.ipc.DeskSnapshot {
+        version: "0.1.0",
+        build_id: "gitabcdef",
+        protocol_version: gaffer.ipc.PROTOCOL_VERSION,
+        pid: 4321,
+        platform: "macos",
+        lights: [sample_light()],
+        group: gaffer.ipc.LightView.empty_group(),
+        links: [],
+        scenes: ["evening", "reading"],
+        options: gaffer.core.hand.Options {
+            tungsten: true,
+            fade: false,
+            soft_switch: true,
+            in_turn: false,
+            nod: true,
+        },
+        light_count: 1,
+        online_count: 1,
+        revision: 7,
+    }
+}
+
+priv fn rpc_req(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn init_msg(id: str, version: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id)
+    b.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"")
+    b.push_str(version)
+    b.push_str("\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}")
+    b.into_str_lossy()
+}
+
+priv fn take_one_response(mut session: mcp.Session) -> jsonrpc.Response fails { jsonrpc.Error } {
+    let out = session.take_outbound()
+    assert out.len() == 1
+    jsonrpc.parse_response_bytes(out[0].bytes.view_of())?
+}
+
+priv fn serve_no_ipc(mut session: mcp.Session, move event: mcp.Event) -> bool
+    needs { std.sys.Net, std.sys.Unix }
+{
+    let pair_opt: Option<(std.os.Fd, std.os.Fd)> = try {
+        .Some(std.sys.Unix.pair()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(pair) = pair_opt else { return false }
+    let (client_fd, server_fd) = pair
+    let client = gaffer.ipc.Client.from_fd(move client_fd)
+    serve_event_client(mut session, move event, move client)
+    std.sys.Net.close_quiet(move server_fd)
+    true
+}
+
+priv fn mock_call(
+    mut session: mcp.Session,
+    move event: mcp.Event,
+    response: gaffer.ipc.ResponseEnvelope,
+    expected: gaffer.ipc.Request,
+) -> bool needs { std.sys.Net, std.sys.Unix } {
+    let pair_opt: Option<(std.os.Fd, std.os.Fd)> = try {
+        .Some(std.sys.Unix.pair()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(pair) = pair_opt else { return false }
+    let (client_fd, server_fd) = pair
+    let client = gaffer.ipc.Client.from_fd(move client_fd)
+    let sent_ok: bool = try {
+        gaffer.ipc.send_json(server_fd, response)?
+        true
+    } catch {
+        gaffer.ipc.IpcError.NotRunning { .. }
+        | gaffer.ipc.IpcError.ConnectFailed { .. }
+        | gaffer.ipc.IpcError.Io { .. }
+        | gaffer.ipc.IpcError.Protocol { .. }
+        | gaffer.ipc.IpcError.Remote { .. }
+        | gaffer.ipc.IpcError.Closed => false,
+    }
+    if !sent_ok {
+        gaffer.ipc.Client.close(move client)
+        std.sys.Net.close_quiet(move server_fd)
+        return false
+    }
+    serve_event_client(mut session, move event, move client)
+    let rx = gaffer.ipc.LineBuffer.new()
+    let line_opt: Option<str> = try {
+        .Some(gaffer.ipc.recv_line_blocking(server_fd, mut rx)?)
+    } catch {
+        gaffer.ipc.IpcError.NotRunning { .. }
+        | gaffer.ipc.IpcError.ConnectFailed { .. }
+        | gaffer.ipc.IpcError.Io { .. }
+        | gaffer.ipc.IpcError.Protocol { .. }
+        | gaffer.ipc.IpcError.Remote { .. }
+        | gaffer.ipc.IpcError.Closed => .None,
+    }
+    std.sys.Net.close_quiet(move server_fd)
+    let .Some(line) = line_opt else { return false }
+    let decoded: Option<gaffer.ipc.RequestEnvelope> = try {
+        .Some(std.json.decode<gaffer.ipc.RequestEnvelope>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(envelope) = decoded else { return false }
+    envelope == gaffer.ipc.RequestEnvelope { id: 1, req: expected.clone() }
+}
+
+priv fn tool_result_parts(resp: jsonrpc.Response) -> (bool, str) {
+    let parts: (bool, str) = try {
+        let val = resp.decode_result<std.json.Value>()?
+        let is_err: bool = match val.get_view("isError") {
+            .Some(flag) => flag.as_bool() == .Some(true),
+            .None => false,
+        }
+        let text: str = match val.get_view("content") {
+            .Some(content) => match content.at_view(0) {
+                .Some(first) => match first.get_view("text") {
+                    .Some(t) => match t.as_str() {
+                        .Some(s) => s.clone(),
+                        .None => "",
+                    },
+                    .None => "",
+                },
+                .None => "",
+            },
+            .None => "",
+        }
+        (is_err, text)
+    } catch {
+        jsonrpc.Error { .. } => (false, ""),
+    }
+    parts
+}
+
+test "build_catalog validates all 22 strict tool schemas" {
+    let catalog = build_catalog()?
+    let tools = catalog.tools()
+    assert tools.len() == 22
+    let expected: [str; 22] = [
+        "list_lights",
+        "get_light_info",
+        "set_light",
+        "set_brightness_alone",
+        "identify_light",
+        "link_lights",
+        "unlink_lights",
+        "set_link_mode",
+        "set_link_level",
+        "list_scenes",
+        "save_scene",
+        "apply_scene",
+        "delete_scene",
+        "undo",
+        "get_options",
+        "set_option",
+        "get_settings",
+        "update_settings",
+        "rescan",
+        "add_device",
+        "rename_device",
+        "set_hidden",
+    ]
+    for i in 0..tools.len() {
+        let tool = tools[i]
+        let parsed = mcp.Schema.parse(tool.input_schema.as_str())?
+        assert parsed.as_str().contains("\"type\":\"object\"")
+        assert parsed.as_str().contains("\"additionalProperties\":false")
+        assert tool.description.is_some()
+        assert tool.annotations.is_some()
+        let matched = false
+        for j in 0..expected.len() {
+            if tool.name == expected[j] {
+                matched = true
+            }
+        }
+        assert matched
+    }
+
+    // The catalog also serves 3 resources and 1 prompt through Session.
+    let session = new_session()?
+    assert session.feed(init_msg("1", "2025-11-25")) is .None
+    let _ = take_one_response(mut session)?
+    let init_ev = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert init_ev is .Some(.Initialized { .. })
+    assert session.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}") is .None
+    let res_val = take_one_response(mut session)?.decode_result<std.json.Value>()?
+    let .Some(resources) = res_val.get_view("resources") else { assert false; return }
+    assert resources.len() == 3
+    for i in 0..resources.len() {
+        let .Some(item) = resources.at_view(i) else { assert false; return }
+        let .Some(uri_node) = item.get_view("uri") else { assert false; return }
+        let .Some(uri) = uri_node.as_str() else { assert false; return }
+        assert uri.starts_with("gaffer://")
+        let .Some(mt_node) = item.get_view("mimeType") else { assert false; return }
+        assert mt_node.as_str() == .Some("application/json")
+    }
+    assert session.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}") is .None
+    let prompt_val = take_one_response(mut session)?.decode_result<std.json.Value>()?
+    let .Some(prompts) = prompt_val.get_view("prompts") else { assert false; return }
+    assert prompts.len() == 1
+    let .Some(p0) = prompts.at_view(0) else { assert false; return }
+    let .Some(pname) = p0.get_view("name") else { assert false; return }
+    assert pname.as_str() == .Some("studio-lighting-setup")
+    let .Some(args) = p0.get_view("arguments") else { assert false; return }
+    assert args.len() == 1
+}
+
+test "mcp.Session end-to-end over a mock gaffer.ipc server" {
+    provide { std.sys.Host } {
+        let session = new_session()?
+        assert session.feed(init_msg("1", "2025-11-25")) is .None
+        let init = take_one_response(mut session)?
+        assert init.is_ok()
+        let init_val = init.decode_result<std.json.Value>()?
+        let .Some(pv) = init_val.get_view("protocolVersion") else { assert false; return }
+        assert pv.as_str() == .Some("2025-11-25")
+        let .Some(server_info) = init_val.get_view("serverInfo") else { assert false; return }
+        let .Some(sname) = server_info.get_view("name") else { assert false; return }
+        assert sname.as_str() == .Some("gaffer")
+        let .Some(sver) = server_info.get_view("version") else { assert false; return }
+        assert sver.as_str() == .Some(gaffer.core.VERSION)
+        let .Some(ins) = init_val.get_view("instructions") else { assert false; return }
+        let .Some(ins_text) = ins.as_str() else { assert false; return }
+        assert !ins_text.is_empty()
+        let .Some(caps) = init_val.get_view("capabilities") else { assert false; return }
+        assert caps.get_view("tools").is_some()
+        assert caps.get_view("resources").is_some()
+        assert caps.get_view("prompts").is_some()
+
+        let init_ev = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert init_ev is .Some(.Initialized { .. })
+
+        // tools/list exposes all 22 strict schemas.
+        assert session.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") is .None
+        let list_val = take_one_response(mut session)?.decode_result<std.json.Value>()?
+        let .Some(tools) = list_val.get_view("tools") else { assert false; return }
+        assert tools.len() == 22
+        for i in 0..tools.len() {
+            let .Some(tool) = tools.at_view(i) else { assert false; return }
+            let .Some(schema) = tool.get_view("inputSchema") else { assert false; return }
+            let .Some(ttype) = schema.get_view("type") else { assert false; return }
+            assert ttype.as_str() == .Some("object")
+            let .Some(ap) = schema.get_view("additionalProperties") else { assert false; return }
+            assert ap.as_bool() == .Some(false)
+            let raw_schema = schema.encode()
+            let _ = mcp.Schema.parse(raw_schema)?
+            assert tool.get_view("annotations").is_some()
+        }
+
+        // prompts/get works through the session with a preset.
+        let prompt_event = session.feed(rpc_req(
+            "3",
+            "prompts/get",
+            r#"{"name":"studio-lighting-setup","arguments":{"preset":"reading"}}"#,
+        ))
+        let .Some(.GetPrompt(prompt)) = move prompt_event else { assert false; return }
+        assert prompt.name == "studio-lighting-setup"
+        assert serve_no_ipc(mut session, .GetPrompt(prompt))
+        let p_resp = take_one_response(mut session)?
+        let p_val = p_resp.decode_result<std.json.Value>()?
+        let .Some(msgs) = p_val.get_view("messages") else { assert false; return }
+        assert msgs.len() == 1
+        let .Some(m0) = msgs.at_view(0) else { assert false; return }
+        let .Some(role) = m0.get_view("role") else { assert false; return }
+        assert role.as_str() == .Some("user")
+        let .Some(mc) = m0.get_view("content") else { assert false; return }
+        let .Some(ctype) = mc.get_view("type") else { assert false; return }
+        assert ctype.as_str() == .Some("text")
+        let .Some(mtext) = mc.get_view("text") else { assert false; return }
+        assert mtext.as_str().is_some()
+
+        // Invalid preset is rejected by the prompt handler.
+        let bad_prompt_ev = session.feed(rpc_req(
+            "4",
+            "prompts/get",
+            r#"{"name":"studio-lighting-setup","arguments":{"preset":"disco"}}"#,
+        ))
+        let .Some(.GetPrompt(bad_prompt)) = move bad_prompt_ev else { assert false; return }
+        assert serve_no_ipc(mut session, .GetPrompt(bad_prompt))
+        let bad_prompt_resp = take_one_response(mut session)?
+        let .Some(bad_err) = bad_prompt_resp.error() else { assert false; return }
+        assert bad_err.code == jsonrpc.ERR_INVALID_PARAMS
+
+        // Live tool call: list_lights -> GetDesk over the mock IPC server.
+        let desk = sample_desk()
+        let ev_list = session.feed(rpc_req("5", "tools/call", r#"{"name":"list_lights"}"#))
+        let .Some(.CallTool(call_list)) = move ev_list else { assert false; return }
+        assert mock_call(
+            mut session,
+            .CallTool(call_list),
+            gaffer.ipc.ResponseEnvelope.ok(1, .Desk { desk: desk.clone() }),
+            .GetDesk { include_hidden: true },
+        )
+        let (list_err, list_text) = tool_result_parts(take_one_response(mut session)?)
+        assert !list_err
+        assert list_text.contains("evening")
+
+        // Live set_light builds CLI tokens and sends SetState.
+        let ev_set = session.feed(rpc_req(
+            "6",
+            "tools/call",
+            r#"{"name":"set_light","arguments":{"selector":"all","power":"on","brightness":42,"kelvin":4200}}"#,
+        ))
+        let .Some(.CallTool(call_set)) = move ev_set else { assert false; return }
+        assert mock_call(
+            mut session,
+            .CallTool(call_set),
+            gaffer.ipc.ResponseEnvelope.ok(1, .Matched {
+                ids: ["AA:BB:CC:DD:EE:FF"],
+                desk: desk.clone(),
+            }),
+            .SetState {
+                selector: "all",
+                tokens: ["on", "42%", "4200k"],
+            },
+        )
+        let (set_err, set_text) = tool_result_parts(take_one_response(mut session)?)
+        assert !set_err
+        assert set_text.contains("AA:BB:CC:DD:EE:FF")
+
+        // Live undo returns BackOutcome JSON.
+        let ev_undo = session.feed(rpc_req("7", "tools/call", r#"{"name":"undo"}"#))
+        let .Some(.CallTool(call_undo)) = move ev_undo else { assert false; return }
+        assert mock_call(
+            mut session,
+            .CallTool(call_undo),
+            gaffer.ipc.ResponseEnvelope.ok(1, .BackResult {
+                moved: true,
+                desk: desk.clone(),
+            }),
+            .Back,
+        )
+        let (undo_err, undo_text) = tool_result_parts(take_one_response(mut session)?)
+        assert !undo_err
+        assert undo_text.contains("\"moved\":true")
+
+        // Live resource read gaffer://desk.
+        let ev_read = session.feed(rpc_req(
+            "8",
+            "resources/read",
+            r#"{"uri":"gaffer://desk"}"#,
+        ))
+        let .Some(.ReadResource(read_req)) = move ev_read else { assert false; return }
+        assert mock_call(
+            mut session,
+            .ReadResource(read_req),
+            gaffer.ipc.ResponseEnvelope.ok(1, .Desk { desk: desk.clone() }),
+            .GetDesk { include_hidden: true },
+        )
+        let read_resp = take_one_response(mut session)?
+        let read_val = read_resp.decode_result<std.json.Value>()?
+        let .Some(contents) = read_val.get_view("contents") else { assert false; return }
+        assert contents.len() == 1
+        let .Some(c0) = contents.at_view(0) else { assert false; return }
+        let .Some(curi) = c0.get_view("uri") else { assert false; return }
+        assert curi.as_str() == .Some("gaffer://desk")
+        let .Some(cmt) = c0.get_view("mimeType") else { assert false; return }
+        assert cmt.as_str() == .Some("application/json")
+        let .Some(dt) = c0.get_view("text") else { assert false; return }
+        let desk_text = dt.as_str() ?? ""
+        assert desk_text.contains("\"build_id\"")
+        assert desk_text.contains("\"lights\"")
+
+        // Unknown resource is rejected with -32002.
+        let ev_bad_read = session.feed(rpc_req(
+            "9",
+            "resources/read",
+            r#"{"uri":"gaffer://nope"}"#,
+        ))
+        let .Some(.ReadResource(bad_read_req)) = move ev_bad_read else { assert false; return }
+        assert serve_no_ipc(mut session, .ReadResource(bad_read_req))
+        let bad_read_resp = take_one_response(mut session)?
+        let .Some(bad_read_err) = bad_read_resp.error() else { assert false; return }
+        assert bad_read_err.code == mcp.ERROR_RESOURCE_NOT_FOUND
+
+        // Unknown tool is rejected at the protocol layer.
+        assert session.feed(rpc_req(
+            "10",
+            "tools/call",
+            r#"{"name":"no_such_tool"}"#,
+        )) is .None
+        let unknown_resp = take_one_response(mut session)?
+        let .Some(unknown_err) = unknown_resp.error() else { assert false; return }
+        assert unknown_err.code == jsonrpc.ERR_INVALID_PARAMS
+
+        // Bad tool arguments produce a crisp tool-level error without IPC.
+        let ev_bad = session.feed(rpc_req(
+            "11",
+            "tools/call",
+            r#"{"name":"set_brightness_alone","arguments":{}}"#,
+        ))
+        let .Some(.CallTool(call_bad)) = move ev_bad else { assert false; return }
+        assert serve_no_ipc(mut session, .CallTool(call_bad))
+        let (bad_err_flag, bad_text) = tool_result_parts(take_one_response(mut session)?)
+        assert bad_err_flag
+        assert !bad_text.is_empty()
+
+        // Unknown argument fields are rejected by strict schemas.
+        let ev_extra = session.feed(rpc_req(
+            "12",
+            "tools/call",
+            r#"{"name":"list_lights","arguments":{"bogus":true}}"#,
+        ))
+        let .Some(.CallTool(call_extra)) = move ev_extra else { assert false; return }
+        assert serve_no_ipc(mut session, .CallTool(call_extra))
+        let (extra_err, _extra_text) = tool_result_parts(take_one_response(mut session)?)
+        assert extra_err
+
+        // Contradictory set_light fields produce a tool error before IPC.
+        let ev_conflict = session.feed(rpc_req(
+            "13",
+            "tools/call",
+            r#"{"name":"set_light","arguments":{"brightness":10,"brightness_delta":5}}"#,
+        ))
+        let .Some(.CallTool(call_conflict)) = move ev_conflict else { assert false; return }
+        assert serve_no_ipc(mut session, .CallTool(call_conflict))
+        let (conflict_err, conflict_text) = tool_result_parts(take_one_response(mut session)?)
+        assert conflict_err
+        assert conflict_text.contains("not both")
+
+        // A daemon-side error surfaces as a tool error.
+        let ev_remote = session.feed(rpc_req(
+            "14",
+            "tools/call",
+            r#"{"name":"get_light_info","arguments":{"selector":"missing"}}"#,
+        ))
+        let .Some(.CallTool(call_remote)) = move ev_remote else { assert false; return }
+        assert mock_call(
+            mut session,
+            .CallTool(call_remote),
+            gaffer.ipc.ResponseEnvelope.err(1, "no such light"),
+            .GetLight { selector: "missing" },
+        )
+        let (remote_err, remote_text) = tool_result_parts(take_one_response(mut session)?)
+        assert remote_err
+        assert remote_text.contains("no such light")
+    }
+}
+
+test "handshake 2025-06-18 and modern 2026-07-28 discovery both work" {
+    let older = new_session()?
+    assert older.feed(init_msg("1", "2025-06-18")) is .None
+    let resp = take_one_response(mut older)?
+    let val = resp.decode_result<std.json.Value>()?
+    let .Some(pv) = val.get_view("protocolVersion") else { assert false; return }
+    assert pv.as_str() == .Some("2025-06-18")
+
+    let modern = new_session()?
+    let msg = r#"{"jsonrpc":"2.0","id":7,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    assert modern.feed(msg) is .None
+    let d_resp = take_one_response(mut modern)?
+    let d_val = d_resp.decode_result<std.json.Value>()?
+    let .Some(rt) = d_val.get_view("resultType") else { assert false; return }
+    assert rt.as_str() == .Some("complete")
+    let .Some(sv) = d_val.get_view("supportedVersions") else { assert false; return }
+    assert sv.len() == 3
+    let .Some(ins) = d_val.get_view("instructions") else { assert false; return }
+    let .Some(ins_str) = ins.as_str() else { assert false; return }
+    assert !ins_str.is_empty()
+}
+
+test "set_light accepts raw tokens and structured hex/color fields" {
+    let raw = SetLightArgs {
+        selector: "left",
+        power: .None,
+        brightness: .None,
+        brightness_delta: .None,
+        kelvin: .None,
+        kelvin_delta: .None,
+        hue: .None,
+        hue_delta: .None,
+        saturation: .None,
+        saturation_delta: .None,
+        hex: .None,
+        color_mode: .None,
+        tokens: ["on", "50%"],
+    }
+    let raw_tokens = match set_light_tokens(raw) {
+        .Ok(t) => t,
+        .Err(_) => [],
+    }
+    assert raw_tokens.len() == 2
+    assert raw_tokens[0] == "on"
+    assert raw_tokens[1] == "50%"
+
+    let structured = SetLightArgs {
+        selector: "all",
+        power: .Some("toggle"),
+        brightness: .None,
+        brightness_delta: .Some(-10),
+        kelvin: .None,
+        kelvin_delta: .Some(250),
+        hue: .None,
+        hue_delta: .Some(30),
+        saturation: .None,
+        saturation_delta: .Some(-5),
+        hex: .Some("ff8800"),
+        color_mode: .Some("Hsv"),
+        tokens: [],
+    }
+    let tokens = match set_light_tokens(structured) {
+        .Ok(t) => t,
+        .Err(_) => [],
+    }
+    assert tokens.len() == 7
+    assert tokens[0] == "toggle"
+    assert tokens[1] == "-10%"
+    assert tokens[2] == "+250k"
+    assert tokens[3] == "hue:+30"
+    assert tokens[4] == "sat:-5%"
+    assert tokens[5] == "#ff8800"
+    assert tokens[6] == "hsv"
+
+    let mixed = SetLightArgs {
+        selector: "all",
+        power: .Some("on"),
+        brightness: .None,
+        brightness_delta: .None,
+        kelvin: .None,
+        kelvin_delta: .None,
+        hue: .None,
+        hue_delta: .None,
+        saturation: .None,
+        saturation_delta: .None,
+        hex: .None,
+        color_mode: .None,
+        tokens: ["on"],
+    }
+    match set_light_tokens(mixed) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("combined"),
+    }
+}
+
+test "read_resource serves scenes and options JSON" {
+    provide { std.sys.Host } {
+        let session = new_session()?
+        assert session.feed(init_msg("1", "2025-11-25")) is .None
+        let _ = take_one_response(mut session)?
+        let init_ev = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert init_ev is .Some(.Initialized { .. })
+
+        let desk = sample_desk()
+        let ev_scenes = session.feed(rpc_req(
+            "2",
+            "resources/read",
+            r#"{"uri":"gaffer://scenes"}"#,
+        ))
+        let .Some(.ReadResource(scenes_req)) = move ev_scenes else { assert false; return }
+        assert mock_call(
+            mut session,
+            .ReadResource(scenes_req),
+            gaffer.ipc.ResponseEnvelope.ok(1, .Desk { desk: desk.clone() }),
+            .GetDesk { include_hidden: true },
+        )
+        let scenes_resp = take_one_response(mut session)?
+        let scenes_val = scenes_resp.decode_result<std.json.Value>()?
+        let .Some(contents) = scenes_val.get_view("contents") else { assert false; return }
+        let .Some(c0) = contents.at_view(0) else { assert false; return }
+        let .Some(st) = c0.get_view("text") else { assert false; return }
+        let scenes_text = st.as_str() ?? ""
+        assert scenes_text.contains("evening")
+        assert scenes_text.contains("reading")
+
+        let ev_opts = session.feed(rpc_req(
+            "3",
+            "resources/read",
+            r#"{"uri":"gaffer://options"}"#,
+        ))
+        let .Some(.ReadResource(opts_req)) = move ev_opts else { assert false; return }
+        assert mock_call(
+            mut session,
+            .ReadResource(opts_req),
+            gaffer.ipc.ResponseEnvelope.ok(1, .Desk { desk: desk.clone() }),
+            .GetDesk { include_hidden: true },
+        )
+        let opts_resp = take_one_response(mut session)?
+        let opts_val = opts_resp.decode_result<std.json.Value>()?
+        let .Some(opts_contents) = opts_val.get_view("contents") else { assert false; return }
+        let .Some(o0) = opts_contents.at_view(0) else { assert false; return }
+        let .Some(ot) = o0.get_view("text") else { assert false; return }
+        let opts_text = ot.as_str() ?? ""
+        assert opts_text.contains("\"tungsten\":true")
+        assert opts_text.contains("\"nod\":true")
+    }
+}
+
+test "prompt_for accepts every preset and rejects bad arguments" {
+    let presets: [str; 4] = ["camera", "reading", "focus", "ambient"]
+    for i in 0..presets.len() {
+        let args: Vec<(str, str)> = [("preset", presets[i].clone())]
+        match prompt_for("studio-lighting-setup", args) {
+            .Ok(result) => {
+                assert result.description.is_some()
+                assert result.messages.len() == 1
+            }
+            .Err(_) => assert false,
+        }
+    }
+    let empty_args: Vec<(str, str)> = []
+    match prompt_for("studio-lighting-setup", empty_args) {
+        .Ok(result) => assert result.messages.len() == 1,
+        .Err(_) => assert false,
+    }
+    let unknown_arg: Vec<(str, str)> = [("mode", "disco")]
+    match prompt_for("studio-lighting-setup", unknown_arg) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.code == jsonrpc.ERR_INVALID_PARAMS,
+    }
+    match prompt_for("no-such-prompt", empty_args) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.code == jsonrpc.ERR_INVALID_PARAMS,
+    }
+}

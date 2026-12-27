@@ -1,0 +1,258 @@
+namespace gaffer.core.scene
+
+// Named looks you return to: topology plus values.
+
+/// A gang, as a scene remembers it.
+@derive(Eq, Show, std.Json)
+pub struct SceneGang {
+    pub members: Vec<str>,
+    pub mode: gaffer.core.link.LinkMode,
+    pub offsets: Vec<gaffer.core.link.LinkOffset>,
+    pub level: i32,
+    pub kelvin: u16,
+    pub on: bool,
+    pub color_mode: gaffer.core.state.ColorMode = .Cct,
+    pub hue: u16 = 0,
+    pub saturation: u8 = 0
+}
+
+/// A lamp that belongs to no gang.
+@derive(Eq, Show, std.Json)
+pub struct SceneLamp {
+    pub id: str,
+    pub brightness: u8,
+    pub kelvin: u16,
+    pub on: bool,
+    pub color_mode: gaffer.core.state.ColorMode = .Cct,
+    pub hue: u16 = 0,
+    pub saturation: u8 = 0
+}
+
+/// A named look.
+@derive(Eq, Show, std.Json)
+pub struct Scene {
+    pub gangs: Vec<SceneGang>,
+    pub lamps: Vec<SceneLamp>
+}
+
+/// What applying a scene requires, in the order it must happen.
+@derive(Eq, Show, std.Json)
+pub struct ScenePlan {
+    pub detach: Vec<str>,
+    pub form: Vec<SceneGang>,
+    pub lamps: Map<str, gaffer.core.state.LightState>
+}
+
+pub fn Scene.empty() -> Scene {
+    Scene { gangs: [], lamps: [] }
+}
+
+pub fn ScenePlan.empty() -> ScenePlan {
+    let lamps: Map<str, gaffer.core.state.LightState> = Map.new()
+    ScenePlan { detach: [], form: [], lamps: lamps }
+}
+
+priv fn scene_offset(items: [gaffer.core.link.LinkOffset], id: str) -> Option<i32> {
+    for item in items {
+        if item.id == id {
+            return .Some(item.offset)
+        }
+    }
+    .None
+}
+
+priv fn clamp_u8(value: i64) -> u8 {
+    std.num.clamp(value, 0, 100).to_u8()
+}
+
+/// Capture the current look of the given lamps.
+pub fn Scene.capture(
+    states: Map<str, gaffer.core.state.LightState>,
+    links: [gaffer.core.link.Link],
+) -> Scene {
+    let scene: Scene = Scene.empty()
+    let spoken: Set<str> = Set.new()
+
+    for li in 0..links.len() {
+        let current: gaffer.core.link.Link = links[li].clone()
+        let members: Vec<str> = []
+        for m in current.members() {
+            if states.contains_str(m) {
+                members.push(m.clone())
+            }
+        }
+        if members.len() < 2 {
+            continue
+        }
+
+        let reference: str = current.reference()
+        let ordered: Vec<str> = [reference.clone()]
+        for m in members {
+            if m != reference {
+                ordered.push(m.clone())
+            }
+        }
+
+        let .Some(level) = current.level(states) else {
+            continue
+        }
+        let .Some(template) = states.get_cloned_str(ordered[0]) else {
+            continue
+        }
+
+        let offsets: Vec<gaffer.core.link.LinkOffset> = []
+        for m in ordered {
+            if current.offset_of(m) is .Some(o) {
+                offsets.push(gaffer.core.link.LinkOffset { id: m.clone(), offset: o })
+            }
+        }
+        offsets.sort()
+        for m in ordered {
+            let _ = spoken.insert(m.clone())
+        }
+
+        scene.gangs.push(SceneGang {
+            members: ordered,
+            mode: current.mode,
+            offsets: offsets,
+            level: level,
+            kelvin: template.kelvin,
+            on: template.on,
+            color_mode: template.color_mode,
+            hue: template.hue,
+            saturation: template.saturation
+        })
+    }
+
+    let keys: Vec<str> = states.keys()
+    keys.sort()
+    for id in keys {
+        if spoken.contains_str(id) {
+            continue
+        }
+        if states.get_cloned_str(id) is .Some(st) {
+            scene.lamps.push(SceneLamp {
+                id: id.clone(),
+                brightness: st.brightness,
+                kelvin: st.kelvin,
+                on: st.on,
+                color_mode: st.color_mode,
+                hue: st.hue,
+                saturation: st.saturation
+            })
+        }
+    }
+
+    scene
+}
+
+/// Every lamp this scene names, sorted and deduplicated.
+pub fn Scene.names(s: Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for gang in s.gangs {
+        for m in gang.members {
+            out.push(m.clone())
+        }
+    }
+    for lamp in s.lamps {
+        out.push(lamp.id.clone())
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Work out what applying this scene requires.
+pub fn Scene.plan(s: Scene, present: Set<str>) -> ScenePlan {
+    let detach: Vec<str> = []
+    for id in s.names() {
+        if present.contains_str(id) {
+            detach.push(id.clone())
+        }
+    }
+
+    let form: Vec<SceneGang> = []
+    let lamps: Map<str, gaffer.core.state.LightState> = Map.new()
+
+    for gang in s.gangs {
+        let members: Vec<str> = []
+        for m in gang.members {
+            if present.contains_str(m) {
+                members.push(m.clone())
+            }
+        }
+        if members.len() < 2 {
+            if members.len() == 1 {
+                let only: str = members[0].clone()
+                let offset: i32 = scene_offset(gang.offsets, only) ?? 0
+                let brightness: u8 = clamp_u8(gang.level.to_i64() + offset.to_i64())
+                let state = gaffer.core.state.LightState {
+                    on: gang.on,
+                    brightness: brightness,
+                    kelvin: gang.kelvin,
+                    color_mode: gang.color_mode,
+                    hue: gang.hue,
+                    saturation: gang.saturation
+                }
+                lamps.insert(only, state)
+            }
+            continue
+        }
+        form.push(SceneGang {
+            members: members,
+            mode: gang.mode,
+            offsets: gang.offsets.clone(),
+            level: gang.level,
+            kelvin: gang.kelvin,
+            on: gang.on,
+            color_mode: gang.color_mode,
+            hue: gang.hue,
+            saturation: gang.saturation
+        })
+    }
+
+    for lamp in s.lamps {
+        if !present.contains_str(lamp.id) {
+            continue
+        }
+        let state = gaffer.core.state.LightState {
+            on: lamp.on,
+            brightness: lamp.brightness,
+            kelvin: lamp.kelvin,
+            color_mode: lamp.color_mode,
+            hue: lamp.hue,
+            saturation: lamp.saturation
+        }
+        lamps.insert(lamp.id.clone(), state)
+    }
+
+    ScenePlan { detach: detach, form: form, lamps: lamps }
+}
+
+/// The link this gang describes, ready to be installed.
+pub fn SceneGang.to_link(g: SceneGang) -> gaffer.core.link.Link {
+    let offsets: Vec<gaffer.core.link.LinkOffset> = []
+    for m in g.members {
+        if scene_offset(g.offsets, m) is .Some(o) {
+            offsets.push(gaffer.core.link.LinkOffset { id: m.clone(), offset: o })
+        }
+    }
+    let reference: Option<str> = if g.members.len() > 0 {
+        .Some(g.members[0].clone())
+    } else {
+        .None
+    }
+    gaffer.core.link.Link.from_parts(g.mode, reference, offsets)
+}
+
+/// The state to drive the formed gang to, as a template for its level.
+pub fn SceneGang.template(g: SceneGang) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState {
+        on: g.on,
+        brightness: clamp_u8(g.level.to_i64()),
+        kelvin: g.kelvin,
+        color_mode: g.color_mode,
+        hue: g.hue,
+        saturation: g.saturation
+    }
+}

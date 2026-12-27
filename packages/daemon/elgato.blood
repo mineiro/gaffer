@@ -1,0 +1,1244 @@
+// The Elgato Key Light HTTP protocol: plain HTTP on port 9123, no TLS and no
+// redirects. Wire parsing is lenient because firmware omits fields it does not
+// know; a missing `on` must never be read as "turn off".
+namespace gafferd
+
+pub const ELGATO_PORT: u16 = 9123u16
+pub const MAX_BODY_BYTES: u64 = 1_048_576u64
+pub const HTTP_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const MAX_RESPONSE_BYTES: u64 = 1_056_768u64
+
+@derive(Eq, Show)
+pub enum ElgatoError {
+    InvalidAddress { msg: str },
+    Net { msg: str },
+    Timeout,
+    TooLarge,
+    BadStatus { status: u16, message: str },
+    BadResponse { msg: str },
+    Device { code: str, message: str },
+    InvalidJson
+}
+
+pub fn ElgatoError.message(e: ElgatoError) -> str {
+    match e {
+        .InvalidAddress { msg } => "invalid device address: ${msg}",
+        .Net { msg } => "network error: ${msg}",
+        .Timeout => "device did not answer within 5 seconds",
+        .TooLarge => "device response exceeded 1 MiB",
+        .BadStatus { status, message } => "device answered HTTP ${status}: ${message}",
+        .BadResponse { msg } => "malformed HTTP response: ${msg}",
+        .Device { code, message } => if code.is_empty() { message.clone() } else { "${code}: ${message}" },
+        .InvalidJson => "device sent invalid JSON"
+    }
+}
+
+/// State read back from a light. Every field is optional because a missing
+/// field must stay missing until merged into a known-complete state.
+@derive(Copy, Eq, Show)
+pub struct PartialState {
+    pub on: Option<bool>,
+    pub brightness: Option<u8>,
+    pub kelvin: Option<u16>,
+    pub color_mode: Option<gaffer.core.state.ColorMode>,
+    pub hue: Option<u16>,
+    pub saturation: Option<u8>
+}
+
+pub fn PartialState.empty() -> PartialState {
+    PartialState {
+        on: .None,
+        brightness: .None,
+        kelvin: .None,
+        color_mode: .None,
+        hue: .None,
+        saturation: .None
+    }
+}
+
+/// Overlay whatever the device reported onto a known-complete state.
+pub fn PartialState.merge_into(p: PartialState, base: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
+    let on = match p.on {
+        .Some(v) => v,
+        .None => base.on
+    }
+    let brightness = match p.brightness {
+        .Some(v) => v,
+        .None => base.brightness
+    }
+    let mode = match p.color_mode {
+        .Some(m) => m,
+        .None => base.color_mode
+    }
+    let kelvin = match p.kelvin {
+        .Some(v) => v,
+        .None => base.kelvin
+    }
+    let hue = match p.hue {
+        .Some(v) => v,
+        .None => base.hue
+    }
+    let saturation = match p.saturation {
+        .Some(v) => v,
+        .None => base.saturation
+    }
+    gaffer.core.state.LightState {
+        on: on,
+        brightness: brightness,
+        kelvin: kelvin,
+        color_mode: mode,
+        hue: hue,
+        saturation: saturation
+    }.clamped()
+}
+
+/// Identity, firmware and accessory details. Every field is optional so an
+/// older or newer firmware that omits one still yields a usable record.
+pub struct AccessoryInfo {
+    pub display_name: Option<str> = .None,
+    pub product_name: Option<str> = .None,
+    pub hardware_board_type: Option<u16> = .None,
+    pub firmware_version: Option<str> = .None,
+    pub firmware_build_number: Option<u32> = .None,
+    pub serial_number: Option<str> = .None,
+    pub led_count: Option<u32> = .None,
+    pub wifi: Option<gaffer.core.settings.WifiInfo> = .None,
+    pub power_info: Option<gaffer.core.settings.PowerInfo> = .None,
+    pub remote_info: Option<gaffer.core.settings.RemoteInfo> = .None
+}
+
+pub fn AccessoryInfo.empty() -> AccessoryInfo {
+    AccessoryInfo {
+        display_name: .None,
+        product_name: .None,
+        hardware_board_type: .None,
+        firmware_version: .None,
+        firmware_build_number: .None,
+        serial_number: .None,
+        led_count: .None,
+        wifi: .None,
+        power_info: .None,
+        remote_info: .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tolerant JSON node readers
+// ---------------------------------------------------------------------------
+
+priv fn node_bool(n: std.json.DocNode, key: str) -> Option<bool> {
+    if n.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+        if v.as_u64() is .Some(x) {
+            return .Some(x != 0u64)
+        }
+        if v.as_i64() is .Some(x) {
+            return .Some(x != 0i64)
+        }
+        if v.as_f64() is .Some(x) {
+            return .Some(x != 0.0)
+        }
+        if v.as_str() is .Some(s) {
+            if std.text.eq_ignore_ascii_case(s, "true") || s == "1" || std.text.eq_ignore_ascii_case(s, "on") {
+                return .Some(true)
+            }
+            if std.text.eq_ignore_ascii_case(s, "false") || s == "0" || std.text.eq_ignore_ascii_case(s, "off") {
+                return .Some(false)
+            }
+        }
+    }
+    .None
+}
+
+priv fn node_u64(n: std.json.DocNode, key: str) -> Option<u64> {
+    if n.get(key) is .Some(v) {
+        if v.as_u64() is .Some(x) {
+            return .Some(x)
+        }
+        if v.as_i64() is .Some(x) && x >= 0i64 {
+            return .Some(x.to_u64())
+        }
+        if v.as_f64() is .Some(x) && x >= 0.0 {
+            if x >= 18_446_744_073_709_551_615.0 {
+                return .Some(std.u64.MAX)
+            }
+            return .Some(std.f64.round(x).to_u64())
+        }
+        if v.as_str() is .Some(s) {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(s.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn node_i64(n: std.json.DocNode, key: str) -> Option<i64> {
+    if n.get(key) is .Some(v) {
+        if v.as_i64() is .Some(x) {
+            return .Some(x)
+        }
+        if v.as_u64() is .Some(x) {
+            return .Some(x.to_i64())
+        }
+        if v.as_f64() is .Some(x) {
+            return .Some(std.f64.clamp(x, -9.0e18, 9.0e18).to_i64())
+        }
+        if v.as_str() is .Some(s) {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(s.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn node_f64(n: std.json.DocNode, key: str) -> Option<f64> {
+    if n.get(key) is .Some(v) {
+        if v.as_f64() is .Some(x) {
+            return .Some(x)
+        }
+        if v.as_u64() is .Some(x) {
+            return .Some(x.to_f64())
+        }
+        if v.as_i64() is .Some(x) {
+            return .Some(x.to_f64())
+        }
+        if v.as_str() is .Some(s) {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(s.trim())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn node_str(n: std.json.DocNode, key: str) -> Option<str> {
+    if n.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn clamp_u8_f64(x: f64) -> u8 {
+    let r = std.f64.round(x)
+    if std.f64.is_nan(r) {
+        0u8
+    } else {
+        std.f64.clamp(r, 0.0, 100.0).to_u8()
+    }
+}
+
+priv fn clamp_u16_f64(x: f64) -> u16 {
+    let r = std.f64.round(x)
+    if std.f64.is_nan(r) {
+        0u16
+    } else {
+        std.f64.clamp(r, 0.0, 360.0).to_u16()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire parsing
+// ---------------------------------------------------------------------------
+
+priv fn root_errors(root: std.json.DocNode) -> Option<ElgatoError> {
+    if root.get("errors") is .Some(errs) {
+        if errs.is_array() && errs.len() > 0u64 {
+            if errs.at(0u64) is .Some(first) {
+                if first.is_object() {
+                    let code = node_str(first, "code") ?? ""
+                    let message = node_str(first, "message") ?? "device reported an error"
+                    return .Some(.Device {
+                        code: gaffer.core.text.sanitize(code),
+                        message: gaffer.core.text.sanitize(message)
+                    })
+                }
+                if first.as_str() is .Some(s) {
+                    return .Some(.Device { code: "", message: gaffer.core.text.sanitize(s) })
+                }
+            }
+            return .Some(.Device { code: "", message: "device reported an error" })
+        }
+    }
+    .None
+}
+
+priv fn parse_json_doc(body: str) -> std.json.Doc fails { ElgatoError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson
+    }
+    let root = doc.root()
+    match root_errors(root) {
+        .Some(e) => fail e,
+        .None => ()
+    }
+    doc
+}
+
+/// Parse a `GET/PUT /elgato/lights` response into the first light's partial state.
+pub fn parse_lights_json(body: str) -> PartialState fails { ElgatoError } {
+    let doc = parse_json_doc(body)?
+    let root = doc.root()
+    let entry_opt: Option<std.json.DocNode> = match root.get("lights") {
+        .Some(ls) => {
+            if ls.is_array() && ls.len() > 0u64 {
+                ls.at(0u64)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+    let .Some(entry) = entry_opt else {
+        return PartialState.empty()
+    }
+    let out = PartialState.empty()
+    out.on = node_bool(entry, "on")
+    if node_f64(entry, "brightness") is .Some(x) {
+        out.brightness = .Some(clamp_u8_f64(x))
+    }
+    let temp = node_f64(entry, "temperature")
+    if temp is .Some(t) {
+        let mired = std.f64.clamp(std.f64.round(t), 143.0, 344.0).to_u16()
+        out.kelvin = .Some(gaffer.core.color.mired_to_kelvin(mired))
+    }
+    let hue = node_f64(entry, "hue")
+    let sat = node_f64(entry, "saturation")
+    if hue is .Some(h) {
+        out.hue = .Some(clamp_u16_f64(h))
+    }
+    if sat is .Some(s) {
+        out.saturation = .Some(clamp_u8_f64(s))
+    }
+    if hue.is_some() || sat.is_some() {
+        out.color_mode = .Some(.Hsv)
+    } else if temp.is_some() {
+        out.color_mode = .Some(.Cct)
+    }
+    out
+}
+
+pub fn parse_info_json(body: str) -> AccessoryInfo fails { ElgatoError } {
+    let doc = parse_json_doc(body)?
+    let root = doc.root()
+    let out = AccessoryInfo.empty()
+    if node_str(root, "displayName") is .Some(s) {
+        out.display_name = .Some(s)
+    }
+    if node_str(root, "productName") is .Some(s) {
+        out.product_name = .Some(s)
+    }
+    if node_u64(root, "hardwareBoardType") is .Some(v) {
+        out.hardware_board_type = .Some(std.num.min(v, 65535u64).to_u16())
+    }
+    if node_str(root, "firmwareVersion") is .Some(s) {
+        out.firmware_version = .Some(s)
+    }
+    if node_u64(root, "firmwareBuildNumber") is .Some(v) {
+        out.firmware_build_number = .Some(std.num.min(v, 4_294_967_295u64).to_u32())
+    }
+    if node_str(root, "serialNumber") is .Some(s) {
+        out.serial_number = .Some(s)
+    }
+    if node_u64(root, "ledCount") is .Some(v) {
+        out.led_count = .Some(std.num.min(v, 4_294_967_295u64).to_u32())
+    }
+    if root.get("wifi-info") is .Some(w) {
+        if w.is_object() {
+            let info = gaffer.core.settings.WifiInfo {
+                ssid: gaffer.core.text.sanitize(node_str(w, "ssid") ?? ""),
+                frequency_mhz: match node_u64(w, "frequency") {
+                    .Some(v) => v.to_u32(),
+                    .None => 0u32
+                },
+                rssi: match node_i64(w, "rssi") {
+                    .Some(v) => std.num.clamp(v, -2_147_483_648i64, 2_147_483_647i64).to_i32(),
+                    .None => 0i32
+                }
+            }
+            out.wifi = .Some(info)
+        }
+    }
+    if root.get("power-info") is .Some(p) {
+        if p.is_object() {
+            let info = gaffer.core.settings.PowerInfo {
+                operation_mode: match node_u64(p, "operationMode") {
+                    .Some(v) => std.num.min(v, 255u64).to_u8(),
+                    .None => 0u8
+                },
+                maximum_brightness: match node_u64(p, "maximumBrightness") {
+                    .Some(v) => std.num.min(v, 100u64).to_u8(),
+                    .None => 0u8
+                },
+                maximum_lumen: match node_u64(p, "maximumLumen") {
+                    .Some(v) => std.num.min(v, 4_294_967_295u64).to_u32(),
+                    .None => 0u32
+                }
+            }
+            out.power_info = .Some(info)
+        }
+    }
+    if root.get("bt-info") is .Some(bt) {
+        if bt.is_object() {
+            let enabled = node_bool(bt, "enabled") ?? false
+            let info = gaffer.core.settings.RemoteInfo {
+                paired: enabled,
+                pairing_status: if enabled { 1u8 } else { 0u8 },
+                broadcast_mode: 0u8
+            }
+            out.remote_info = .Some(info)
+        }
+    }
+    if root.get("remote-info") is .Some(ri) {
+        if ri.is_object() {
+            let info = gaffer.core.settings.RemoteInfo {
+                paired: node_bool(ri, "paired") ?? false,
+                pairing_status: match node_u64(ri, "pairingStatus") {
+                    .Some(v) => std.num.min(v, 255u64).to_u8(),
+                    .None => 0u8
+                },
+                broadcast_mode: match node_u64(ri, "broadcastMode") {
+                    .Some(v) => std.num.min(v, 255u64).to_u8(),
+                    .None => 0u8
+                }
+            }
+            out.remote_info = .Some(info)
+        }
+    }
+    out
+}
+
+priv fn parse_led(node: std.json.DocNode) -> gaffer.core.settings.LedIndicator {
+    gaffer.core.settings.LedIndicator {
+        brightness: match node_u64(node, "brightness") {
+            .Some(v) => std.num.min(v, 100u64).to_u8(),
+            .None => 0u8
+        },
+        color: gaffer.core.text.sanitize(node_str(node, "color") ?? "")
+    }
+}
+
+pub fn parse_settings_json(body: str) -> gaffer.core.settings.LightSettings fails { ElgatoError } {
+    let doc = parse_json_doc(body)?
+    let root = doc.root()
+    let out = gaffer.core.settings.LightSettings.default()
+    if node_u64(root, "powerOnBehavior") is .Some(v) {
+        out.power_on_behavior = std.num.min(v, 255u64).to_u8()
+    }
+    if node_u64(root, "powerOnBrightness") is .Some(v) {
+        out.power_on_brightness = std.num.min(v, 100u64).to_u8()
+    }
+    if node_f64(root, "powerOnTemperature") is .Some(t) {
+        let mired = std.f64.clamp(std.f64.round(t), 143.0, 344.0).to_u16()
+        out.power_on_kelvin = gaffer.core.color.mired_to_kelvin(mired)
+    }
+    if node_u64(root, "powerOnHue") is .Some(v) {
+        out.power_on_hue = std.num.min(v, 360u64).to_u16()
+    }
+    if node_u64(root, "powerOnSaturation") is .Some(v) {
+        out.power_on_saturation = std.num.min(v, 100u64).to_u8()
+    }
+    if node_u64(root, "switchOnDurationMs") is .Some(v) {
+        out.switch_on_duration_ms = std.num.min(v, 4_294_967_295u64).to_u32()
+    }
+    if node_u64(root, "switchOffDurationMs") is .Some(v) {
+        out.switch_off_duration_ms = std.num.min(v, 4_294_967_295u64).to_u32()
+    }
+    if node_u64(root, "colorChangeDurationMs") is .Some(v) {
+        out.color_change_duration_ms = std.num.min(v, 4_294_967_295u64).to_u32()
+    }
+    if root.get("battery") is .Some(b) {
+        if b.is_object() {
+            let es = out.energy_saving
+            if b.get("energySaving") is .Some(es_node) && es_node.is_object() {
+                if node_bool(es_node, "enable") is .Some(v) {
+                    es.enabled = v
+                }
+                if node_u64(es_node, "minimumBatteryLevel") is .Some(v) {
+                    es.minimum_battery_level = std.num.min(v, 100u64).to_u8()
+                }
+                if node_bool(es_node, "disableWifi") is .Some(v) {
+                    es.disable_wifi = v
+                }
+                if es_node.get("adjustBrightness") is .Some(ab) && ab.is_object() {
+                    if node_bool(ab, "enable") is .Some(v) {
+                        es.adjust_brightness_enabled = v
+                    }
+                    if node_u64(ab, "brightness") is .Some(v) {
+                        es.adjust_brightness = std.num.min(v, 100u64).to_u8()
+                    }
+                }
+            } else {
+                if node_bool(b, "energySaving") is .Some(v) {
+                    es.enabled = v
+                }
+                if node_u64(b, "minimumBatteryLevel") is .Some(v) {
+                    es.minimum_battery_level = std.num.min(v, 100u64).to_u8()
+                }
+                if node_bool(b, "disableWifi") is .Some(v) {
+                    es.disable_wifi = v
+                }
+                if node_bool(b, "adjustBrightnessEnabled") is .Some(v) {
+                    es.adjust_brightness_enabled = v
+                }
+                if node_u64(b, "adjustBrightness") is .Some(v) {
+                    es.adjust_brightness = std.num.min(v, 100u64).to_u8()
+                }
+            }
+            out.energy_saving = es
+            if node_bool(b, "bypass") is .Some(v) {
+                out.bypass_battery = v
+            }
+        }
+    }
+    if root.get("ledIndicator") is .Some(li) {
+        if li.is_object() {
+            if li.get("wifi") is .Some(w) {
+                if w.is_object() { out.wifi_led = .Some(parse_led(w)) }
+            }
+            if li.get("favourite1") is .Some(w) && w.is_object() {
+                out.fav1_led = .Some(parse_led(w))
+            } else if li.get("fav1") is .Some(w) && w.is_object() {
+                out.fav1_led = .Some(parse_led(w))
+            }
+            if li.get("favourite2") is .Some(w) && w.is_object() {
+                out.fav2_led = .Some(parse_led(w))
+            } else if li.get("fav2") is .Some(w) && w.is_object() {
+                out.fav2_led = .Some(parse_led(w))
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_battery_json(body: str) -> gaffer.core.settings.BatteryInfo fails { ElgatoError } {
+    let doc = parse_json_doc(body)?
+    let root = doc.root()
+    let out = gaffer.core.settings.BatteryInfo {
+        power_source: 0u8,
+        level_hundredths: 0u16,
+        status: 0u8,
+        current_battery_voltage_mv: 0u32,
+        input_charge_voltage_mv: 0u32,
+        input_charge_current_ma: 0u32
+    }
+    if node_u64(root, "powerSource") is .Some(v) {
+        out.power_source = std.num.min(v, 255u64).to_u8()
+    }
+    if node_f64(root, "level") is .Some(l) {
+        let clamped = std.f64.clamp(l, 0.0, 100.0)
+        out.level_hundredths = std.f64.round(clamped * 100.0).to_u16()
+    }
+    if node_u64(root, "status") is .Some(v) {
+        out.status = std.num.min(v, 255u64).to_u8()
+    }
+    if node_u64(root, "currentBatteryVoltage") is .Some(v) {
+        out.current_battery_voltage_mv = std.num.min(v, 4_294_967_295u64).to_u32()
+    }
+    if node_u64(root, "inputChargeVoltage") is .Some(v) {
+        out.input_charge_voltage_mv = std.num.min(v, 4_294_967_295u64).to_u32()
+    }
+    if node_u64(root, "inputChargeCurrent") is .Some(v) {
+        out.input_charge_current_ma = std.num.min(v, 4_294_967_295u64).to_u32()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding
+// ---------------------------------------------------------------------------
+
+priv fn push_on_int(mut out: std.bytes.Bytes, on: bool) {
+    out.push_str(if on { "1" } else { "0" })
+}
+
+/// CCT JSON for ordinary lamps, HSV JSON for colour-capable ones in HSV mode.
+pub fn put_state_body(
+    state: gaffer.core.state.LightState,
+    caps: gaffer.core.accessory.Capabilities
+) -> str {
+    let clamped = state.clamped()
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"numberOfLights\":1,\"lights\":[{\"on\":")
+    push_on_int(mut out, clamped.on)
+    out.push_str(",\"brightness\":")
+    out.push_u64(clamped.brightness.to_u64())
+    if caps.supports_color && clamped.color_mode is gaffer.core.state.ColorMode.Hsv {
+        out.push_str(",\"hue\":")
+        out.push_u64(clamped.hue.to_u64())
+        out.push_str(",\"saturation\":")
+        out.push_u64(clamped.saturation.to_u64())
+    } else {
+        out.push_str(",\"temperature\":")
+        out.push_u64(gaffer.core.color.kelvin_to_mired(clamped.kelvin).to_u64())
+    }
+    out.push_str("}]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn put_settings_body(
+    settings: gaffer.core.settings.LightSettings,
+    caps: gaffer.core.accessory.Capabilities
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"powerOnBehavior\":")
+    out.push_u64(settings.power_on_behavior.to_u64())
+    out.push_str(",\"powerOnBrightness\":")
+    out.push_u64(settings.power_on_brightness.to_u64())
+    if settings.power_on_kelvin > 0u16 {
+        out.push_str(",\"powerOnTemperature\":")
+        out.push_u64(gaffer.core.color.kelvin_to_mired(settings.power_on_kelvin).to_u64())
+    }
+    out.push_str(",\"powerOnHue\":")
+    out.push_u64(settings.power_on_hue.to_u64())
+    out.push_str(",\"powerOnSaturation\":")
+    out.push_u64(settings.power_on_saturation.to_u64())
+    out.push_str(",\"switchOnDurationMs\":")
+    out.push_u64(settings.switch_on_duration_ms.to_u64())
+    out.push_str(",\"switchOffDurationMs\":")
+    out.push_u64(settings.switch_off_duration_ms.to_u64())
+    out.push_str(",\"colorChangeDurationMs\":")
+    out.push_u64(settings.color_change_duration_ms.to_u64())
+    if caps.supports_battery {
+        let es = settings.energy_saving
+        out.push_str(",\"battery\":{\"energySaving\":{\"enable\":")
+        out.push_str(if es.enabled { "true" } else { "false" })
+        out.push_str(",\"minimumBatteryLevel\":")
+        out.push_u64(es.minimum_battery_level.to_u64())
+        out.push_str(",\"disableWifi\":")
+        out.push_str(if es.disable_wifi { "true" } else { "false" })
+        out.push_str(",\"adjustBrightness\":{\"enable\":")
+        out.push_str(if es.adjust_brightness_enabled { "true" } else { "false" })
+        out.push_str(",\"brightness\":")
+        out.push_u64(es.adjust_brightness.to_u64())
+        out.push_str("}},\"bypass\":")
+        out.push_str(if settings.bypass_battery { "true" } else { "false" })
+        out.push_str("}")
+    }
+    if caps.supports_wifi_led {
+        out.push_str(",\"ledIndicator\":{")
+        let wrote = false
+        if settings.wifi_led is .Some(w) {
+            out.push_str("\"wifi\":{\"brightness\":")
+            out.push_u64(w.brightness.to_u64())
+            out.push_str(",\"color\":")
+            std.json.push_str(mut out, w.color)
+            out.push_str("}")
+            wrote = true
+        }
+        if caps.supports_fav_leds && settings.fav1_led is .Some(f) {
+            if wrote { out.push_str(",") }
+            out.push_str("\"favourite1\":{\"brightness\":")
+            out.push_u64(f.brightness.to_u64())
+            out.push_str(",\"color\":")
+            std.json.push_str(mut out, f.color)
+            out.push_str("}")
+            wrote = true
+        }
+        if caps.supports_fav_leds && settings.fav2_led is .Some(f) {
+            if wrote { out.push_str(",") }
+            out.push_str("\"favourite2\":{\"brightness\":")
+            out.push_u64(f.brightness.to_u64())
+            out.push_str(",\"color\":")
+            std.json.push_str(mut out, f.color)
+            out.push_str("}")
+        }
+        out.push_str("}")
+    }
+    if caps.supports_remote {
+        out.push_str(",\"remoteControl\":{\"enabled\":true}")
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 framing
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: str
+}
+
+pub enum HttpParse {
+    Incomplete,
+    Invalid { msg: str },
+    Complete { response: HttpResponse, consumed: u64 }
+}
+
+pub struct HttpRequestSpec {
+    pub method: str,
+    pub host: str,
+    pub path: str,
+    pub body: str
+}
+
+pub fn build_request(spec: HttpRequestSpec) -> str {
+    let out = ""
+    out.push("${spec.method} ${spec.path} HTTP/1.1\r\n")
+    out.push("Host: ${spec.host}\r\n")
+    out.push("User-Agent: gafferd/${gaffer.core.VERSION}\r\n")
+    out.push("Accept: application/json\r\n")
+    out.push("Content-Type: application/json\r\n")
+    out.push("Content-Length: ${spec.body.len()}\r\n")
+    out.push("Connection: close\r\n")
+    out.push("\r\n")
+    out.push(spec.body)
+    out
+}
+
+priv fn header_name_eq(name: str, want: str) -> bool {
+    std.text.eq_ignore_ascii_case(name.trim(), want)
+}
+
+priv fn parse_hex_size(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    let cut: u64 = if text.contains(";") {
+        let found: Option<u64> = try {
+            .Some(std.text.find(text, ";")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match found {
+            .Some(idx) => idx,
+            .None => text.len()
+        }
+    } else {
+        text.len()
+    }
+    let hexpart = text[0u64..cut].trim()
+    if hexpart.is_empty() || hexpart.len() > 16u64 {
+        return .None
+    }
+    let out: u64 = 0u64
+    for c: u32 in hexpart.chars() {
+        let digit: u64 = if c >= 48u32 && c <= 57u32 {
+            (c - 48u32).to_u64()
+        } else if c >= 97u32 && c <= 102u32 {
+            (c - 97u32 + 10u32).to_u64()
+        } else if c >= 65u32 && c <= 70u32 {
+            (c - 65u32 + 10u32).to_u64()
+        } else {
+            return .None
+        }
+        if out > (std.u64.MAX >> 4u64) {
+            return .None
+        }
+        out = (out << 4u64) | digit
+    }
+    .Some(out)
+}
+
+priv fn decode_chunked(
+    bytes: [u8],
+    body_start: u64,
+    eof: bool
+) -> Result<(str, u64), HttpParse> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let pos = body_start
+    let finished = false
+    let final_consumed = 0u64
+    while !finished {
+        // Find the end of the size line.
+        let cr_byte: u8 = '\r'
+        let line_end_opt: Option<u64> = if pos < bytes.len() {
+            let idx = std.bytes.find_byte(bytes, pos, bytes.len(), cr_byte)
+            if idx < bytes.len() { .Some(idx) } else { .None }
+        } else {
+            .None
+        }
+        let line_end: u64 = 0u64
+        match line_end_opt {
+            .Some(idx) => {
+                if idx + 1u64 >= bytes.len() {
+                    if eof { return .Err(.Invalid { msg: "truncated chunk line" }) }
+                    return .Err(.Incomplete)
+                }
+                if bytes[idx + 1u64] != '\n' {
+                    return .Err(.Invalid { msg: "chunk line missing LF" })
+                }
+                line_end = idx
+            },
+            .None => {
+                if eof { return .Err(.Invalid { msg: "truncated chunk line" }) }
+                return .Err(.Incomplete)
+            }
+        }
+        let size_text = try {
+            std.text.from_utf8_slice(bytes[pos..line_end])?
+        } catch {
+            std.Malformed { .. } => return .Err(.Invalid { msg: "chunk size is not text" })
+        }
+        let .Some(size) = parse_hex_size(size_text) else {
+            return .Err(.Invalid { msg: "invalid chunk size" })
+        }
+        let next = line_end + 2u64
+        if size == 0u64 {
+            // Trailer section ends with an empty line.
+            let cursor = next
+            let done = false
+            while !done {
+                let cr_byte2: u8 = '\r'
+                let cr_opt: Option<u64> = if cursor < bytes.len() {
+                    let idx2 = std.bytes.find_byte(bytes, cursor, bytes.len(), cr_byte2)
+                    if idx2 < bytes.len() { .Some(idx2) } else { .None }
+                } else {
+                    .None
+                }
+                let cr: u64 = match cr_opt {
+                    .Some(idx) => idx,
+                    .None => {
+                        if eof { return .Err(.Invalid { msg: "truncated chunk trailer" }) }
+                        return .Err(.Incomplete)
+                    }
+                }
+                if cr + 1u64 >= bytes.len() {
+                    if eof { return .Err(.Invalid { msg: "truncated chunk trailer" }) }
+                    return .Err(.Incomplete)
+                }
+                if bytes[cr + 1u64] != '\n' {
+                    return .Err(.Invalid { msg: "chunk trailer missing LF" })
+                }
+                if cr == cursor {
+                    final_consumed = cr + 2u64
+                    done = true
+                } else {
+                    cursor = cr + 2u64
+                }
+            }
+            finished = true
+        } else {
+            if size > MAX_BODY_BYTES || out.len() + size > MAX_BODY_BYTES {
+                return .Err(.Invalid { msg: "body exceeds 1 MiB" })
+            }
+            let chunk_start = next
+            if chunk_start + size + 2u64 > bytes.len() {
+                if eof { return .Err(.Invalid { msg: "truncated chunk body" }) }
+                return .Err(.Incomplete)
+            }
+            if bytes[chunk_start + size] != '\r' || bytes[chunk_start + size + 1u64] != '\n' {
+                return .Err(.Invalid { msg: "chunk body missing CRLF" })
+            }
+            out.push_bytes(bytes[chunk_start..chunk_start + size])
+            pos = chunk_start + size + 2u64
+        }
+    }
+    let body = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(.Invalid { msg: "response body is not UTF-8" })
+    }
+    .Ok((body, final_consumed))
+}
+
+priv fn parse_response_impl(bytes: [u8], eof: bool) -> HttpParse {
+    let marker = std.bytes.find(bytes, 0u64, bytes.len(), b"\r\n\r\n")
+    if marker == bytes.len() {
+        if eof {
+            return .Invalid { msg: "response ended before headers" }
+        }
+        return .Incomplete
+    }
+    if marker > 65536u64 {
+        return .Invalid { msg: "response headers too large" }
+    }
+    let head = try {
+        std.text.from_utf8_slice(bytes[0u64..marker])?
+    } catch {
+        std.Malformed { .. } => return .Invalid { msg: "response headers are not UTF-8" }
+    }
+    let lines = head.split("\r\n")
+    if lines.len() == 0u64 {
+        return .Invalid { msg: "empty response" }
+    }
+    let status_parts = lines[0u64].split_whitespace()
+    if status_parts.len() < 2u64 {
+        return .Invalid { msg: "missing status line" }
+    }
+    if !status_parts[0u64].starts_with("HTTP/") {
+        return .Invalid { msg: "not an HTTP response" }
+    }
+    let status_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(status_parts[1u64])?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None
+    }
+    let .Some(status_raw) = status_opt else {
+        return .Invalid { msg: "invalid status code" }
+    }
+    if status_raw < 100u64 || status_raw > 999u64 {
+        return .Invalid { msg: "status code out of range" }
+    }
+    let status = status_raw.to_u16()
+
+    let content_length: Option<u64> = .None
+    let chunked = false
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let pair_opt: Option<std.text.Pair> = try {
+            .Some(line.split_once(":")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(pair) = pair_opt else { continue }
+        if header_name_eq(pair.before, "transfer-encoding") {
+            if std.text.lower(pair.after).contains("chunked") {
+                chunked = true
+            }
+        } else if header_name_eq(pair.before, "content-length") {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(pair.after.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None
+            }
+            let .Some(n) = parsed else {
+                return .Invalid { msg: "invalid Content-Length" }
+            }
+            if n > MAX_BODY_BYTES {
+                return .Invalid { msg: "body exceeds 1 MiB" }
+            }
+            content_length = .Some(n)
+        }
+    }
+    let body_start = marker + 4u64
+    if chunked {
+        match decode_chunked(bytes, body_start, eof) {
+            .Ok(pair) => .Complete {
+                response: HttpResponse { status: status, body: pair.0 },
+                consumed: pair.1
+            },
+            .Err(p) => p
+        }
+    } else if content_length is .Some(n) {
+        let have = bytes.len() - body_start
+        if have < n {
+            if eof {
+                return .Invalid { msg: "response body is shorter than Content-Length" }
+            }
+            return .Incomplete
+        }
+        let body = try {
+            std.text.from_utf8_slice(bytes[body_start..body_start + n])?
+        } catch {
+            std.Malformed { .. } => return .Invalid { msg: "response body is not UTF-8" }
+        }
+        .Complete {
+            response: HttpResponse { status: status, body: body },
+            consumed: body_start + n
+        }
+    } else {
+        if !eof {
+            return .Incomplete
+        }
+        if bytes.len() - body_start > MAX_BODY_BYTES {
+            return .Invalid { msg: "body exceeds 1 MiB" }
+        }
+        let body = try {
+            std.text.from_utf8_slice(bytes[body_start..bytes.len()])?
+        } catch {
+            std.Malformed { .. } => return .Invalid { msg: "response body is not UTF-8" }
+        }
+        .Complete {
+            response: HttpResponse { status: status, body: body },
+            consumed: bytes.len()
+        }
+    }
+}
+
+/// Parse a complete HTTP/1.1 response (Content-Length, chunked, or close-delimited).
+pub fn parse_http_response(bytes: [u8]) -> Result<HttpResponse, ElgatoError> {
+    match parse_response_impl(bytes, true) {
+        .Complete { response, consumed: _ } => .Ok(response),
+        .Incomplete => .Err(.BadResponse { msg: "incomplete response" }),
+        .Invalid { msg } => .Err(.BadResponse { msg: msg })
+    }
+}
+
+/// Incremental parse: `.Incomplete` means more bytes may complete the response.
+pub fn try_parse_http_response(bytes: [u8]) -> HttpParse {
+    parse_response_impl(bytes, false)
+}
+
+// ---------------------------------------------------------------------------
+// Socket-backed client
+// ---------------------------------------------------------------------------
+
+priv fn io_blocked(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false
+    }
+}
+
+priv fn wait_one(raw: i32, readable: bool, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poll) = poll_opt else { return false }
+    let token = std.sys.Token { raw: 1u64 }
+    let interest = if readable {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return false
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let got: u64 = try {
+        std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    got > 0u64
+}
+
+pub fn http_request(
+    addr: str,
+    port: u16,
+    method: str,
+    path: str,
+    body: str
+) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let parsed: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(addr)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(ip) = parsed else {
+        fail .InvalidAddress { msg: addr.clone() }
+    }
+    let sock_addr = std.sys.SocketAddr.v4(ip, port)
+    let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let connect_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(sock_addr, .Some(timeout))?)
+    } catch {
+        err => fail .Net { msg: ElgatoError.message(.Net { msg: io_message(err) }) }
+    }
+    let .Some(fd) = connect_opt else {
+        fail .Net { msg: "connect returned no descriptor" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        err => fail .Net { msg: io_message(err) }
+    }
+    if !nb {
+        fail .Net { msg: "could not make socket non-blocking" }
+    }
+    let deadline = std.sys.Clock.now() + HTTP_TIMEOUT_NS
+    let host = if port == 80u16 { addr.clone() } else { "${addr}:${port}" }
+    let request_text = build_request(HttpRequestSpec {
+        method: method.clone(),
+        host: host,
+        path: path.clone(),
+        body: body.clone()
+    })
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(request_text))
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        let step = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            err => {
+                if io_blocked(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        fail .Timeout
+                    }
+                    let wait_ns = deadline - now
+                    if !wait_one(std.os.Fd.borrow(fd).raw_fd(), false, wait_ns) {
+                        fail .Timeout
+                    }
+                    0u64
+                } else {
+                    fail .Net { msg: io_message(err) }
+                }
+            }
+        }
+        if step == 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                fail .Timeout
+            }
+            continue
+        }
+        sent += step
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let eof = false
+    let result: Option<HttpResponse> = .None
+    while result.is_none() && !eof {
+        if rx.len() > MAX_RESPONSE_BYTES {
+            fail .TooLarge
+        }
+        let parse = try_parse_http_response(rx.view_of())
+        match parse {
+            .Complete { response, consumed: _ } => {
+                result = .Some(response)
+                break
+            },
+            .Invalid { msg } => fail .BadResponse { msg: msg },
+            .Incomplete => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail .Timeout
+                }
+                let read_opt: Option<u64> = try {
+                    let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+                    .Some(n)
+                } catch {
+                    err => {
+                        if io_blocked(err) {
+                            .None
+                        } else {
+                            fail .Net { msg: io_message(err) }
+                        }
+                    }
+                }
+                match read_opt {
+                    .Some(n) => {
+                        if n == 0u64 {
+                            eof = true
+                        }
+                    },
+                    .None => {
+                        let now2 = std.sys.Clock.now()
+                        if now2 >= deadline {
+                            fail .Timeout
+                        }
+                        let wait_ns = deadline - now2
+                        if !wait_one(std.os.Fd.borrow(fd).raw_fd(), true, wait_ns) {
+                            fail .Timeout
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if result is .Some(r) {
+        return r
+    }
+    match parse_http_response(rx.view_of()) {
+        .Ok(response) => response,
+        .Err(e) => fail e
+    }
+}
+
+priv fn io_message(err: std.sys.IoError) -> str {
+    let detail = err.kind.message()
+    if err.path.is_empty() {
+        detail
+    } else {
+        "${detail} (${err.path})"
+    }
+}
+
+priv fn require_ok(resp: HttpResponse) -> () fails { ElgatoError } {
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return
+    }
+    let message = try {
+        let _ = parse_lights_json(resp.body)?
+        ""
+    } catch {
+        e => e.message()
+    }
+    if !message.is_empty() {
+        fail .BadStatus { status: resp.status, message: message }
+    }
+    fail .BadStatus { status: resp.status, message: gaffer.core.text.sanitize(resp.body) }
+}
+
+pub fn get_state(addr: str, port: u16) -> PartialState needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let resp = http_request(addr, port, "GET", "/elgato/lights", "")?
+    require_ok(resp)?
+    parse_lights_json(resp.body)?
+}
+
+pub fn put_state(
+    addr: str,
+    port: u16,
+    state: gaffer.core.state.LightState,
+    caps: gaffer.core.accessory.Capabilities
+) -> PartialState needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let body = put_state_body(state, caps)
+    let resp = http_request(addr, port, "PUT", "/elgato/lights", body)?
+    require_ok(resp)?
+    parse_lights_json(resp.body)?
+}
+
+pub fn get_info(addr: str, port: u16) -> AccessoryInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let resp = http_request(addr, port, "GET", "/elgato/accessory-info", "")?
+    require_ok(resp)?
+    parse_info_json(resp.body)?
+}
+
+pub fn get_settings(addr: str, port: u16) -> gaffer.core.settings.LightSettings needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let resp = http_request(addr, port, "GET", "/elgato/lights/settings", "")?
+    require_ok(resp)?
+    parse_settings_json(resp.body)?
+}
+
+pub fn put_settings(
+    addr: str,
+    port: u16,
+    settings: gaffer.core.settings.LightSettings,
+    caps: gaffer.core.accessory.Capabilities
+) -> gaffer.core.settings.LightSettings needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let body = put_settings_body(settings, caps)
+    let resp = http_request(addr, port, "PUT", "/elgato/lights/settings", body)?
+    require_ok(resp)?
+    parse_settings_json(resp.body)?
+}
+
+pub fn get_battery(addr: str, port: u16) -> gaffer.core.settings.BatteryInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let resp = http_request(addr, port, "GET", "/elgato/battery-info", "")?
+    require_ok(resp)?
+    parse_battery_json(resp.body)?
+}
+
+pub fn identify(addr: str, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    let resp = http_request(addr, port, "POST", "/elgato/identify", "")?
+    require_ok(resp)?
+    ()
+}

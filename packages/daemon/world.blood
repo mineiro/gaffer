@@ -1,0 +1,1916 @@
+// The daemon's authoritative picture of every known light.
+//
+// `desired` is what gaffer is trying to make true; `reported` is what the
+// hardware last said, and `None` is the definition of offline. `sent` and
+// `flight` hold the middle of a move so a read landing mid-fade cannot be
+// mistaken for another hand.
+namespace gafferd
+
+pub const BURST_NS: u64 = 1_000_000_000u64
+pub const HISTORY_LIMIT: u64 = 16u64
+pub const NOD_REST_NS: u64 = 1_000_000_000u64
+pub const DEBOUNCE_NS: u64 = 90_000_000u64
+pub const FOLLOW_NS: u64 = 250_000_000u64
+pub const REFRESH_NS: u64 = 15_000_000_000u64
+pub const BATTERY_NS: u64 = 5_000_000_000u64
+pub const OFFLINE_STRIKES: u8 = 3u8
+
+/// Where a light's HTTP API lives. Holds a canonical IPv4 literal and a port;
+/// never a hostname, so a crafted advertisement cannot inject a URL path.
+@derive(Eq, Show)
+pub struct Endpoint {
+    pub ip: str,
+    pub port: u16
+}
+
+pub fn Endpoint.new(ip: str, port: u16) -> Endpoint {
+    Endpoint { ip: ip.clone(), port: port }
+}
+
+pub fn Endpoint.base_url(e: Endpoint) -> str {
+    if e.ip.contains(":") {
+        "http://[${e.ip}]:${e.port}"
+    } else {
+        "http://${e.ip}:${e.port}"
+    }
+}
+
+/// One scheduled write and when it falls due, in monotonic nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Due {
+    pub at_ns: u64,
+    pub state: gaffer.core.state.LightState
+}
+
+/// Which client-visible properties of a light changed.
+@derive(Copy, Eq, Show)
+pub struct Changed {
+    pub meta: bool,
+    pub online: bool,
+    pub on: bool,
+    pub brightness: bool,
+    pub kelvin: bool,
+    pub error: bool
+}
+
+pub fn Changed.none() -> Changed {
+    Changed { meta: false, online: false, on: false, brightness: false, kelvin: false, error: false }
+}
+
+pub fn Changed.any(c: Changed) -> bool {
+    c.meta || c.online || c.on || c.brightness || c.kelvin || c.error
+}
+
+pub fn Changed.between(before: LightRecord, after: LightRecord) -> Changed {
+    Changed {
+        meta: before.device_name != after.device_name
+            || before.custom_name != after.custom_name
+            || before.model != after.model
+            || before.firmware != after.firmware
+            || before.endpoint.ip != after.endpoint.ip
+            || before.endpoint.port != after.endpoint.port
+            || before.hidden != after.hidden,
+        online: before.online() != after.online(),
+        on: before.desired.on != after.desired.on,
+        brightness: before.desired.brightness != after.desired.brightness,
+        kelvin: before.desired.kelvin != after.desired.kelvin,
+        error: before.last_error != after.last_error
+    }
+}
+
+fn any_changed(items: [(str, Changed)]) -> bool {
+    for pair in items {
+        if Changed.any(pair.1) {
+            return true
+        }
+    }
+    false
+}
+
+/// Everything gaffer knows about one light.
+pub struct LightRecord {
+    pub id: str,
+    pub device_name: str,
+    pub custom_name: Option<str> = .None,
+    pub model: str,
+    pub firmware: str,
+    pub firmware_build: u32,
+    pub serial_number: str,
+    pub board_type: u16,
+    pub caps: gaffer.core.accessory.Capabilities,
+    pub endpoint: Endpoint,
+    pub desired: gaffer.core.state.LightState,
+    pub reported: Option<gaffer.core.state.LightState>,
+    pub sent: Option<gaffer.core.state.LightState>,
+    pub pushes: u64,
+    pub dirty_since_ns: Option<u64>,
+    pub flight: Vec<Due>,
+    pub nodded_ns: Option<u64>,
+    pub last_error: str,
+    pub hidden: bool,
+    pub led_count: u32,
+    pub wifi: Option<gaffer.core.settings.WifiInfo>,
+    pub battery: Option<gaffer.core.settings.BatteryInfo>,
+    pub power_info: Option<gaffer.core.settings.PowerInfo>,
+    pub remote_info: Option<gaffer.core.settings.RemoteInfo>,
+    pub settings: Option<gaffer.core.settings.LightSettings>,
+    pub info_fetched: bool,
+    pub consecutive_failures: u8,
+    pub retry_count: u8,
+    pub retry_at_ns: Option<u64>,
+    pub settings_seq: u64 = 0u64,
+    pub is_static: bool = false
+}
+
+pub fn LightRecord.new(
+    id: str,
+    device_name: str,
+    model: str,
+    endpoint: Endpoint
+) -> LightRecord {
+    LightRecord {
+        id: id.clone(),
+        device_name: device_name.clone(),
+        custom_name: .None,
+        model: model.clone(),
+        firmware: "",
+        firmware_build: 0u32,
+        serial_number: "",
+        board_type: 0u16,
+        caps: gaffer.core.accessory.capabilities_for_board(0u16),
+        endpoint: endpoint.clone(),
+        desired: gaffer.core.state.LightState.default(),
+        reported: .None,
+        sent: .None,
+        pushes: 0u64,
+        dirty_since_ns: .None,
+        flight: Vec.new<Due>(),
+        nodded_ns: .None,
+        last_error: "",
+        hidden: false,
+        led_count: 0u32,
+        wifi: .None,
+        battery: .None,
+        power_info: .None,
+        remote_info: .None,
+        settings: .None,
+        info_fetched: false,
+        consecutive_failures: 0u8,
+        retry_count: 0u8,
+        retry_at_ns: .None,
+        settings_seq: 0u64,
+        is_static: false
+    }
+}
+
+pub fn LightRecord.name(l: LightRecord) -> str {
+    match l.custom_name {
+        .Some(n) if !n.is_empty() => n.clone(),
+        _ => l.device_name.clone()
+    }
+}
+
+pub fn LightRecord.online(l: LightRecord) -> bool {
+    l.reported.is_some()
+}
+
+pub fn LightRecord.busy(l: LightRecord) -> bool {
+    l.dirty_since_ns.is_some() || l.flight.len() > 0u64
+}
+
+pub fn LightRecord.stands(l: LightRecord) -> Option<gaffer.core.state.LightState> {
+    match l.sent {
+        .Some(s) => .Some(s),
+        .None => l.reported
+    }
+}
+
+/// Point `desired` at `next`. A push is owed whenever the hardware does not
+/// already match, not only when desired changed, so re-issuing a command after
+/// another hand moved the lamp corrects the drift.
+pub fn LightRecord.set_desired(
+    mut l: LightRecord,
+    next: gaffer.core.state.LightState,
+    now_ns: u64,
+    warm: bool
+) -> Option<Changed> {
+    let expected = gaffer.core.hand.shown(next, warm)
+    let owed = l.desired != next || l.reported != .Some(expected)
+    if !owed {
+        return .None
+    }
+    let before = l.desired
+    l.desired = next
+    if l.dirty_since_ns.is_none() {
+        l.dirty_since_ns = .Some(now_ns)
+    }
+    .Some(Changed {
+        meta: false,
+        online: false,
+        on: before.on != next.on,
+        brightness: before.brightness != next.brightness,
+        kelvin: before.kelvin != next.kelvin,
+        error: false
+    })
+}
+
+/// Take in what the lamp said about itself.
+///
+/// `stale` answers were asked for before a write went out, so they prove the
+/// lamp is there and nothing more. A missing field was already merged into a
+/// base state by the caller; `said` is always complete.
+priv fn LightRecord.hear(
+    mut l: LightRecord,
+    said: gaffer.core.state.LightState,
+    stale: bool,
+    warm: bool,
+    top: Option<u16>
+) {
+    let aim = gaffer.core.hand.shown(l.desired, warm)
+    let heard = if gaffer.core.hand.same_setting(said, aim) { aim } else { said }
+    l.reported = .Some(heard)
+    l.last_error = ""
+    l.consecutive_failures = 0u8
+
+    if stale || l.busy() {
+        return
+    }
+    l.sent = .Some(heard)
+    if heard == aim {
+        return
+    }
+    let adopted = match top {
+        .Some(t) if warm && gaffer.core.hand.same_setting(
+            gaffer.core.hand.shown(gaffer.core.state.LightState { kelvin: t, ..heard }, true),
+            heard
+        ) => gaffer.core.state.LightState { kelvin: t, ..heard },
+        _ => heard
+    }
+    l.desired = adopted
+}
+
+pub fn LightRecord.retry_delay_ns(l: LightRecord) -> u64 {
+    if l.retry_count <= 1u8 {
+        250_000_000u64
+    } else if l.retry_count == 2u8 {
+        750_000_000u64
+    } else {
+        2_000_000_000u64
+    }
+}
+
+/// A write to send now.
+@derive(Eq, Show)
+pub struct Push {
+    pub id: str,
+    pub url: str,
+    pub state: gaffer.core.state.LightState,
+    pub seq: u64
+}
+
+/// Which lights a mutation addresses.
+pub enum Target {
+    Id { id: str },
+    Select { selector: gaffer.core.selector.Selector }
+}
+
+/// A saved scene under its user-visible name.
+pub struct SavedScene {
+    pub name: str,
+    pub scene: gaffer.core.scene.Scene
+}
+
+/// A configured static-endpoint device.
+@derive(Eq, Show)
+pub struct StaticDevice {
+    pub address: str,
+    pub port: u16,
+    pub name: Option<str>
+}
+
+/// Every light gaffer currently knows about, plus user intent.
+pub struct World {
+    pub lights: Vec<LightRecord>,
+    pub links: Vec<gaffer.core.link.Link>,
+    pub scenes: Vec<SavedScene>,
+    pub options: gaffer.core.hand.Options,
+    pub tops: Vec<(str, u16)>,
+    pub history: Vec<gaffer.core.scene.Scene>,
+    pub last_move_ns: Option<u64>,
+    pub still: bool,
+    pub revision: u64,
+    pub static_devices: Vec<StaticDevice>,
+    pub last_scene: Option<str>,
+    pub last_scene_revision: u64
+}
+
+pub fn World.new() -> World {
+    World {
+        lights: Vec.new<LightRecord>(),
+        links: Vec.new<gaffer.core.link.Link>(),
+        scenes: Vec.new<SavedScene>(),
+        options: gaffer.core.hand.Options.default(),
+        tops: Vec.new<(str, u16)>(),
+        history: Vec.new<gaffer.core.scene.Scene>(),
+        last_move_ns: .None,
+        still: false,
+        revision: 0u64,
+        static_devices: Vec.new<StaticDevice>(),
+        last_scene: .None,
+        last_scene_revision: 0u64
+    }
+}
+
+pub fn World.find(w: World, id: str) -> Option<u64> {
+    for i in 0..w.lights.len() {
+        if w.lights[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn World.light(w: World, id: str) -> Option<LightRecord> {
+    match w.find(id) {
+        .Some(i) => .Some(w.lights[i].clone()),
+        .None => .None
+    }
+}
+
+pub fn World.bump(mut w: World) {
+    w.revision += 1u64
+}
+
+pub fn World.insert(mut w: World, record: LightRecord) {
+    match w.find(record.id) {
+        .Some(i) => {
+            w.lights[i] = record.clone()
+        },
+        .None => w.lights.push(record.clone())
+    }
+    w.bump()
+}
+
+pub fn World.set_still(mut w: World, still: bool) -> bool {
+    if w.still == still {
+        false
+    } else {
+        w.still = still
+        true
+    }
+}
+
+pub fn World.options(w: World) -> gaffer.core.hand.Options {
+    w.options
+}
+
+pub fn World.set_options(mut w: World, options: gaffer.core.hand.Options) {
+    w.options = options
+    w.bump()
+}
+
+pub fn World.set_option(mut w: World, name: str, on: bool) -> Option<bool> {
+    let before = w.options
+    if !w.options.set(name, on) {
+        return .None
+    }
+    let changed = w.options != before
+    if changed {
+        w.bump()
+    }
+    .Some(changed)
+}
+
+pub fn World.set_links(mut w: World, links: Vec<gaffer.core.link.Link>) {
+    w.links = links.clone()
+}
+
+pub fn World.set_scenes(mut w: World, scenes: Vec<SavedScene>) {
+    w.scenes = scenes.clone()
+}
+
+pub fn World.set_tops(mut w: World, tops: Vec<(str, u16)>) {
+    w.tops = tops.clone()
+}
+
+pub fn World.set_static_devices(mut w: World, devices: Vec<StaticDevice>) {
+    w.static_devices = devices.clone()
+}
+
+pub fn World.link_of(w: World, id: str) -> Option<gaffer.core.link.Link> {
+    for i in 0..w.links.len() {
+        if w.links[i].contains(id) {
+            return .Some(w.links[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn World.selected_ids(w: World, selector_text: str) -> Vec<str> {
+    let selector = gaffer.core.selector.Selector.parse(selector_text)
+    let out: Vec<str> = Vec.new()
+    for i in 0..w.lights.len() {
+        let light_name = w.lights[i].name()
+        if selector.matches(w.lights[i].id, light_name) {
+            out.push(w.lights[i].id.clone())
+        }
+    }
+    out
+}
+
+pub fn World.select_ids(w: World, selector: gaffer.core.selector.Selector) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..w.lights.len() {
+        let light_name = w.lights[i].name()
+        if selector.matches(w.lights[i].id, light_name) {
+            out.push(w.lights[i].id.clone())
+        }
+    }
+    out
+}
+
+/// Aggregates online members only, falling back to every light when none are
+/// online so the group reads as the last known state rather than going blank.
+pub fn World.group_state(w: World) -> Option<gaffer.core.state.LightState> {
+    let online: Vec<gaffer.core.state.LightState> = Vec.new()
+    let all: Vec<gaffer.core.state.LightState> = Vec.new()
+    for i in 0..w.lights.len() {
+        let st = w.lights[i].desired
+        all.push(st)
+        if w.lights[i].online() {
+            online.push(st)
+        }
+    }
+    if online.len() > 0u64 {
+        return gaffer.core.group.aggregate(online)
+    }
+    gaffer.core.group.aggregate(all)
+}
+
+pub fn World.online_count(w: World) -> u32 {
+    let count: u32 = 0u32
+    for i in 0..w.lights.len() {
+        if w.lights[i].online() {
+            count += 1u32
+        }
+    }
+    count
+}
+
+fn make_states(w: World) -> Map<str, gaffer.core.state.LightState> {
+    let states: Map<str, gaffer.core.state.LightState> = Map.new()
+    for i in 0..w.lights.len() {
+        states.insert(w.lights[i].id.clone(), w.lights[i].desired)
+    }
+    states
+}
+
+fn make_links_slice(w: World) -> Vec<gaffer.core.link.Link> {
+    w.links.clone()
+}
+
+pub fn World.capture_scene(w: World) -> gaffer.core.scene.Scene {
+    let states = make_states(w)
+    let links = make_links_slice(w)
+    gaffer.core.scene.Scene.capture(states, links)
+}
+
+fn remember(mut w: World, before: gaffer.core.scene.Scene, now_ns: u64, moved: bool) {
+    if !moved {
+        return
+    }
+    let fresh = match w.last_move_ns {
+        .None => true,
+        .Some(last) => now_ns >= last && now_ns - last > BURST_NS
+    }
+    if fresh {
+        if w.history.len() >= HISTORY_LIMIT {
+            let _ = w.history.try_remove(0u64)
+        }
+        w.history.push(before.clone())
+    }
+    w.last_move_ns = .Some(now_ns)
+}
+
+fn apply_intended(
+    mut w: World,
+    intended: Vec<(str, gaffer.core.state.LightState)>,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
+    let warm = w.options.tungsten
+    let expanded = expand_through_links(w, intended)
+    let out: Vec<(str, Changed)> = Vec.new()
+    for pair in expanded {
+        let id = pair.0.clone()
+        let next = pair.1
+        match w.find(id) {
+            .Some(i) => {
+                match w.lights[i].set_desired(next, now_ns, warm) {
+                    .Some(ch) => out.push((id, ch)),
+                    .None => ()
+                }
+            },
+            .None => ()
+        }
+    }
+    out
+}
+
+fn expand_through_links(
+    w: World,
+    intended: Vec<(str, gaffer.core.state.LightState)>
+) -> Vec<(str, gaffer.core.state.LightState)> {
+    let out: Vec<(str, gaffer.core.state.LightState)> = intended.clone()
+    for li in 0..w.links.len() {
+        let link = w.links[li].clone()
+        let members = link.members()
+        let mover: Option<str> = .None
+        for m in members {
+            for pair in intended {
+                if pair.0 == m {
+                    mover = .Some(m.clone())
+                    break
+                }
+            }
+            if mover.is_some() {
+                break
+            }
+        }
+        let .Some(mover_id) = mover else { continue }
+        let mover_state: Option<gaffer.core.state.LightState> = .None
+        for pair in intended {
+            if pair.0 == mover_id {
+                mover_state = .Some(pair.1)
+                break
+            }
+        }
+        let .Some(state) = mover_state else { continue }
+        let resolved = link.resolve(mover_id, state)
+        let entries = resolved.into_entries()
+        for pair in move entries {
+            let rid = pair.0
+            let rstate = pair.1
+            if w.find(rid) is .Some(_) {
+                let found = for j in 0..out.len() {
+                    if out[j].0 == rid {
+                        out[j].1 = rstate
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    out.push((rid.clone(), rstate))
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compute_intended(
+    w: World,
+    target: Target,
+    patch: gaffer.core.state.StatePatch
+) -> Vec<(str, gaffer.core.state.LightState)> {
+    let out: Vec<(str, gaffer.core.state.LightState)> = Vec.new()
+    match target {
+        .Id { id } => {
+            match w.find(id) {
+                .Some(i) => out.push((id.clone(), patch.apply(w.lights[i].desired))),
+                .None => ()
+            }
+        },
+        .Select { selector } => {
+            let is_all = selector is gaffer.core.selector.Selector.All
+            if is_all {
+                match World.group_state(w) {
+                    .Some(base) => {
+                        let resolved = patch.resolve_against(base)
+                        for i in 0..w.lights.len() {
+                            out.push((
+                                w.lights[i].id.clone(),
+                                resolved.apply(w.lights[i].desired)
+                            ))
+                        }
+                    },
+                    .None => ()
+                }
+            } else {
+                for i in 0..w.lights.len() {
+                    let light_name = w.lights[i].name()
+                    if selector.matches(w.lights[i].id, light_name) {
+                        out.push((
+                            w.lights[i].id.clone(),
+                            patch.apply(w.lights[i].desired)
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a: (str, gaffer.core.state.LightState), b: (str, gaffer.core.state.LightState)| -> std.Ordering {
+        std.text.cmp(a.0, b.0)
+    })
+    out
+}
+
+/// Apply a patch. `all` resolves once against the aggregate then fans out;
+/// named selectors resolve per light; gangs move as one instrument.
+pub fn World.apply(
+    mut w: World,
+    target: Target,
+    patch: gaffer.core.state.StatePatch,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
+    let before = w.capture_scene()
+    let intended = compute_intended(w, target, patch)
+    let changes = apply_intended(mut w, intended, now_ns)
+    let moved = any_changed(changes)
+    remember(mut w, before, now_ns, moved)
+    if moved {
+        w.bump()
+    }
+    changes
+}
+
+/// Move one lamp alone and teach its gang the new spacing (alt-drag).
+pub fn World.set_alone(
+    mut w: World,
+    id: str,
+    brightness: u8,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
+    let before = w.capture_scene()
+    let warm = w.options.tungsten
+    let clamped = std.num.min(brightness, gaffer.core.state.MAX_BRIGHTNESS)
+    let changes: Vec<(str, Changed)> = Vec.new()
+    match w.find(id) {
+        .Some(i) => {
+            let next: gaffer.core.state.LightState = gaffer.core.state.LightState {
+                on: w.lights[i].desired.on,
+                brightness: clamped,
+                kelvin: w.lights[i].desired.kelvin,
+                color_mode: w.lights[i].desired.color_mode,
+                hue: w.lights[i].desired.hue,
+                saturation: w.lights[i].desired.saturation
+            }
+            match w.lights[i].set_desired(next, now_ns, warm) {
+                .Some(ch) => changes.push((id.clone(), ch)),
+                .None => ()
+            }
+        },
+        .None => ()
+    }
+    let _ = World.relearn(mut w, id, clamped)
+    let moved = any_changed(changes)
+    remember(mut w, before, now_ns, moved)
+    if moved {
+        w.bump()
+    }
+    changes
+}
+
+/// Gang these lamps, learning the brightness differences they have now.
+pub fn World.link(mut w: World, members: [str]) -> Vec<str> {
+    let present: Vec<str> = Vec.new()
+    for m in members {
+        if w.find(m) is .Some(_) {
+            let seen = present.contains(m)
+            if !seen {
+                present.push(m.clone())
+            }
+        }
+    }
+    if present.len() < 2u64 {
+        return Vec.new()
+    }
+    for i in 0..present.len() {
+        let _ = World.unlink(mut w, present[i])
+    }
+    let pairs: Vec<(str, gaffer.core.state.LightState)> = Vec.new()
+    for i in 0..present.len() {
+        match w.find(present[i]) {
+            .Some(idx) => pairs.push((present[i].clone(), w.lights[idx].desired)),
+            .None => ()
+        }
+    }
+    let learned = gaffer.core.link.Link.learn(pairs)
+    w.links.push(learned)
+    w.bump()
+    present
+}
+
+pub fn World.unlink(mut w: World, id: str) -> Vec<str> {
+    let index: Option<u64> = .None
+    for i in 0..w.links.len() {
+        if w.links[i].contains(id) {
+            index = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = index else { return Vec.new() }
+    let link_opt = w.links.try_remove(idx)
+    let .Some(raw_link) = link_opt else { return Vec.new() }
+    let link = raw_link.clone()
+    let affected: Vec<str> = link.members()
+    raw_link.remove(id)
+    if raw_link.len() >= 2u64 {
+        w.links.push(raw_link)
+        let kept: Vec<str> = Vec.new()
+        for m in affected {
+            if m == id || World.link_of(w, m) is .Some(_) {
+                kept.push(m.clone())
+            }
+        }
+        w.bump()
+        return kept
+    }
+    w.bump()
+    affected
+}
+
+pub fn World.set_link_level(
+    mut w: World,
+    id: str,
+    level: i32,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
+    let before = w.capture_scene()
+    let states = make_states(w)
+    let link_opt = World.link_of(w, id)
+    let .Some(link) = link_opt else { return Vec.new() }
+    let members = link.members()
+    let template_opt: Option<gaffer.core.state.LightState> = .None
+    for m in members {
+        if template_opt.is_none() {
+            match states.get_cloned_str(m) {
+                .Some(st) => template_opt = .Some(st),
+                .None => ()
+            }
+        }
+    }
+    let .Some(template) = template_opt else { return Vec.new() }
+    let resolved = link.resolve_from_level(level, template)
+    let warm = w.options.tungsten
+    let changes: Vec<(str, Changed)> = Vec.new()
+    let entries = resolved.into_entries()
+    for pair in move entries {
+        let mid = pair.0
+        let next = pair.1
+        match w.find(mid) {
+            .Some(i) => {
+                match w.lights[i].set_desired(next, now_ns, warm) {
+                    .Some(ch) => changes.push((mid.clone(), ch)),
+                    .None => ()
+                }
+            },
+            .None => ()
+        }
+    }
+    let moved = any_changed(changes)
+    remember(mut w, before, now_ns, moved)
+    if moved {
+        w.bump()
+    }
+    changes
+}
+
+pub fn World.link_level(w: World, id: str) -> Option<i32> {
+    let states = make_states(w)
+    match World.link_of(w, id) {
+        .Some(link) => link.level(states),
+        .None => .None
+    }
+}
+
+pub fn World.set_link_mode(
+    mut w: World,
+    id: str,
+    mode: gaffer.core.link.LinkMode,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
+    let before = w.capture_scene()
+    let states = make_states(w)
+    let li_opt: Option<u64> = .None
+    for i in 0..w.links.len() {
+        if w.links[i].contains(id) {
+            li_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(li) = li_opt else { return Vec.new() }
+    let moved_opt = w.links[li].set_mode(mode, states)
+    let .Some(moved) = moved_opt else {
+        w.bump()
+        return Vec.new()
+    }
+    let warm = w.options.tungsten
+    let changes: Vec<(str, Changed)> = Vec.new()
+    let moved_entries = moved.into_entries()
+    for pair in move moved_entries {
+        let mid = pair.0
+        let next = pair.1
+        match w.find(mid) {
+            .Some(i) => {
+                match w.lights[i].set_desired(next, now_ns, warm) {
+                    .Some(ch) => changes.push((mid.clone(), ch)),
+                    .None => ()
+                }
+            },
+            .None => ()
+        }
+    }
+    let changed_visible = any_changed(changes)
+    remember(mut w, before, now_ns, changed_visible)
+    w.bump()
+    changes
+}
+
+pub fn World.relearn(mut w: World, id: str, brightness: u8) -> bool {
+    let others: Map<str, gaffer.core.state.LightState> = Map.new()
+    for i in 0..w.lights.len() {
+        if w.lights[i].id != id {
+            let oid = w.lights[i].id.clone()
+            others.insert(oid, w.lights[i].desired)
+        }
+    }
+    let changed = false
+    for i in 0..w.links.len() {
+        if w.links[i].contains(id) {
+            changed = w.links[i].relearn(id, brightness, others)
+            break
+        }
+    }
+    if changed {
+        w.bump()
+    }
+    changed
+}
+
+pub fn World.save_scene(mut w: World, name: str) {
+    let scene = w.capture_scene()
+    let replaced = for i in 0..w.scenes.len() {
+        if w.scenes[i].name == name {
+            w.scenes[i].scene = scene.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        w.scenes.push(SavedScene { name: name.clone(), scene: scene.clone() })
+    }
+    w.bump()
+    w.last_scene = .Some(name.clone())
+    w.last_scene_revision = w.revision
+}
+
+pub fn World.forget_scene(mut w: World, name: str) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0..w.scenes.len() {
+        if w.scenes[i].name == name {
+            idx = .Some(i)
+            break
+        }
+    }
+    match idx {
+        .Some(i) => {
+            let _ = w.scenes.try_remove(i)
+            match w.last_scene {
+                .Some(n) if n == name => {
+                    w.last_scene = .None
+                    w.last_scene_revision = 0u64
+                },
+                _ => ()
+            }
+            w.bump()
+            true
+        },
+        .None => false
+    }
+}
+
+pub fn World.scene_named(w: World, name: str) -> Option<gaffer.core.scene.Scene> {
+    for i in 0..w.scenes.len() {
+        if w.scenes[i].name == name {
+            return .Some(w.scenes[i].scene.clone())
+        }
+    }
+    .None
+}
+
+pub fn World.scene_names(w: World) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..w.scenes.len() {
+        out.push(w.scenes[i].name.clone())
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    out
+}
+
+fn restore_scene(
+    mut w: World,
+    scene: gaffer.core.scene.Scene,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
+    let present: Set<str> = Set.new()
+    for i in 0..w.lights.len() {
+        present.insert(w.lights[i].id.clone())
+    }
+    let plan = scene.plan(present)
+    let detach = plan.detach
+    let form = plan.form
+    let lamps = plan.lamps
+
+    for id in detach {
+        let _ = World.unlink(mut w, id)
+    }
+    for gi in 0..form.len() {
+        let gang = form[gi].clone()
+        w.links.push(gaffer.core.scene.SceneGang.to_link(gang))
+    }
+    let warm = w.options.tungsten
+    let values: Vec<(str, gaffer.core.state.LightState)> = Vec.new()
+    for gi in 0..form.len() {
+        let gang = form[gi].clone()
+        let link = gaffer.core.scene.SceneGang.to_link(gang)
+        let template = gaffer.core.scene.SceneGang.template(gang)
+        let resolved = link.resolve_from_level(gang.level, template)
+        let entries = resolved.into_entries()
+        for pair in move entries {
+            values.push(pair)
+        }
+    }
+    let lamp_entries = lamps.into_entries()
+    for pair in move lamp_entries {
+        values.push(pair)
+    }
+    let changes: Vec<(str, Changed)> = Vec.new()
+    for pair in values {
+        let vid = pair.0.clone()
+        let next = pair.1
+        match w.find(vid) {
+            .Some(i) => {
+                match w.lights[i].set_desired(next, now_ns, warm) {
+                    .Some(ch) => changes.push((vid, ch)),
+                    .None => ()
+                }
+            },
+            .None => ()
+        }
+    }
+    changes
+}
+
+pub fn World.apply_scene(
+    mut w: World,
+    scene: gaffer.core.scene.Scene,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
+    let before = w.capture_scene()
+    let links_before = w.links.clone()
+    let changes = restore_scene(mut w, scene, now_ns)
+    let moved = any_changed(changes) || links_before != w.links
+    remember(mut w, before, now_ns, moved)
+    if moved {
+        w.bump()
+    }
+    changes
+}
+
+pub fn World.apply_saved_scene(
+    mut w: World,
+    name: str,
+    now_ns: u64
+) -> Option<Vec<(str, Changed)>> {
+    let scene_opt = World.scene_named(w, name)
+    let .Some(scene) = scene_opt else { return .None }
+    let changes = World.apply_scene(mut w, scene, now_ns)
+    w.last_scene = .Some(name.clone())
+    w.last_scene_revision = w.revision
+    .Some(changes)
+}
+
+pub fn World.back(mut w: World, now_ns: u64) -> Option<Vec<(str, Changed)>> {
+    let scene_opt = w.history.try_pop()
+    let .Some(scene) = scene_opt else { return .None }
+    w.last_move_ns = .None
+    w.last_scene = .None
+    w.last_scene_revision = 0u64
+    let links_before = w.links.clone()
+    let changes = restore_scene(mut w, scene, now_ns)
+    let moved = any_changed(changes) || links_before != w.links
+    if moved {
+        w.bump()
+    }
+    .Some(changes)
+}
+
+fn follows(followed: [str], id: str) -> bool {
+    for f in followed {
+        if f == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Plan the moves a command asks for. With nothing switched on this leaves the
+/// debounced push exactly as it always was.
+pub fn World.set_out(
+    mut w: World,
+    asked: [str],
+    followed: [str],
+    now_ns: u64,
+    cue: bool
+) {
+    let options = w.options
+    let turn_power = false
+    for id in asked {
+        match w.find(id) {
+            .Some(i) => {
+                match w.lights[i].stands() {
+                    .Some(from) => {
+                        if from.on != w.lights[i].desired.on {
+                            turn_power = true
+                        }
+                    },
+                    .None => ()
+                }
+            },
+            .None => ()
+        }
+    }
+    let turn = options.in_turn && (cue || turn_power)
+
+    let keys: Vec<str> = Vec.new()
+    let groups: Vec<Vec<(str, gaffer.core.state.LightState, gaffer.core.state.LightState)>> = Vec.new()
+    for id in asked {
+        let idx_opt = w.find(id)
+        let .Some(idx) = idx_opt else { continue }
+        let from_opt = w.lights[idx].stands()
+        let .Some(from) = from_opt else { continue }
+        let desired = w.lights[idx].desired
+        let power = from.on != desired.on
+        let planned_motion = turn || options.fade || (options.soft_switch && power)
+        if !planned_motion || (follows(followed, id) && !power) {
+            let _ = w.lights[idx].flight.clear()
+            if w.lights[idx].dirty_since_ns.is_none() {
+                w.lights[idx].dirty_since_ns = .Some(now_ns)
+            }
+            continue
+        }
+        let gang_key_opt: Option<str> = match World.link_of(w, id) {
+            .Some(link) => .Some(link.reference()),
+            .None => .None
+        }
+        let gang_key = match gang_key_opt {
+            .Some(r) => r,
+            .None => id.clone()
+        }
+        let gi: Option<u64> = .None
+        for k in 0..keys.len() {
+            if keys[k] == gang_key {
+                gi = .Some(k)
+                break
+            }
+        }
+        let group_index = match gi {
+            .Some(k) => k,
+            .None => {
+                keys.push(gang_key.clone())
+                groups.push(Vec.new<(str, gaffer.core.state.LightState, gaffer.core.state.LightState)>())
+                keys.len() - 1u64
+            }
+        }
+        groups[group_index].push((id.clone(), from, desired))
+    }
+
+    // Sort units by gang key for deterministic ordering.
+    let order: Vec<u64> = Vec.new()
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    // insertion sort by key
+    let oi: u64 = 1u64
+    while oi < order.len() {
+        let cur = order[oi]
+        let pos = oi
+        while pos > 0u64 && std.text.cmp(keys[cur], keys[order[pos - 1u64]]) is std.Ordering.Less {
+            order[pos] = order[pos - 1u64]
+            pos -= 1u64
+        }
+        order[pos] = cur
+        oi += 1u64
+    }
+
+    let leads: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = Vec.new()
+    for p in 0..order.len() {
+        let gi = order[p]
+        let members = groups[gi]
+        let best_idx: u64 = 0u64
+        let best_key: u8 = 0u8
+        for mi in 0..members.len() {
+            let from_b = members[mi].1.brightness
+            let to_b = members[mi].2.brightness
+            let key = std.num.max(from_b, to_b)
+            if mi == 0u64 || key >= best_key {
+                best_key = key
+                best_idx = mi
+            }
+        }
+        if members.len() > 0u64 {
+            let from = members[best_idx].1
+            let to = gaffer.core.hand.shown(members[best_idx].2, options.tungsten)
+            leads.push((from, to))
+        }
+    }
+    let waits: Vec<u32> = if turn && leads.len() == order.len() {
+        gaffer.core.hand.in_turn(leads)
+    } else {
+        let v: Vec<u32> = Vec.new()
+        for _ in 0..order.len() {
+            v.push(0u32)
+        }
+        v
+    }
+
+    for p in 0..order.len() {
+        let gi = order[p]
+        let members = groups[gi].clone()
+        let wait = waits[p]
+        let moves: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = Vec.new()
+        for mi in 0..members.len() {
+            moves.push((members[mi].1, members[mi].2))
+        }
+        let plans = gaffer.core.hand.together(moves, options, w.still)
+        for mi in 0..members.len() {
+            let member_id = members[mi].0.clone()
+            let idx_opt = w.find(member_id)
+            let .Some(idx) = idx_opt else { continue }
+            let step_list = plans[mi].clone()
+            let flight: Vec<Due> = Vec.new()
+            for si in 0..step_list.len() {
+                let step = step_list[si]
+                flight.push(Due {
+                    at_ns: now_ns + (wait.to_u64() + step.at_ms.to_u64()) * 1_000_000u64,
+                    state: step.state
+                })
+            }
+            w.lights[idx].dirty_since_ns = .None
+            w.lights[idx].flight = flight
+        }
+    }
+}
+
+/// Have these lamps say which they are. Returns those still needing the
+/// firmware's own blink.
+pub fn World.nod(mut w: World, ids: [str], now_ns: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !w.options.nod {
+        for id in ids {
+            out.push(id.clone())
+        }
+        return out
+    }
+    for id in ids {
+        let idx_opt = w.find(id)
+        let .Some(idx) = idx_opt else { continue }
+        let stands = w.lights[idx].stands()
+        let plan = match stands {
+            .Some(st) => gaffer.core.hand.nod(st),
+            .None => Vec.new<gaffer.core.hand.Step>()
+        }
+        if plan.len() == 0u64 {
+            out.push(id.clone())
+            continue
+        }
+        let rested = match w.lights[idx].nodded_ns {
+            .None => true,
+            .Some(at) => now_ns >= at && now_ns - at >= NOD_REST_NS
+        }
+        if w.lights[idx].busy() || !rested {
+            continue
+        }
+        w.lights[idx].nodded_ns = .Some(now_ns)
+        let flight: Vec<Due> = Vec.new()
+        for si in 0..plan.len() {
+            let step = plan[si]
+            flight.push(Due {
+                at_ns: now_ns + step.at_ms.to_u64() * 1_000_000u64,
+                state: step.state
+            })
+        }
+        w.lights[idx].flight = flight
+    }
+    out
+}
+
+pub fn World.next_due(w: World, debounce_ns: u64) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for i in 0..w.lights.len() {
+        let l = w.lights[i]
+        let candidate: Option<u64> = .None
+        if l.retry_at_ns is .Some(retry_at) {
+            let at = retry_at
+            if l.dirty_since_ns is .Some(since) {
+                let deb = since + debounce_ns
+                if deb > at {
+                    at = deb
+                }
+            }
+            candidate = .Some(at)
+        } else {
+            if l.dirty_since_ns is .Some(since) {
+                candidate = .Some(since + debounce_ns)
+            }
+            if l.flight.len() > 0u64 {
+                let f = l.flight[0u64].at_ns
+                match candidate {
+                    .Some(cur) => {
+                        if f < cur {
+                            candidate = .Some(f)
+                        }
+                    },
+                    .None => candidate = .Some(f)
+                }
+            }
+        }
+        match candidate {
+            .Some(at) => {
+                match earliest {
+                    .None => earliest = .Some(at),
+                    .Some(cur) => {
+                        if at < cur {
+                            earliest = .Some(at)
+                        }
+                    }
+                }
+            },
+            .None => ()
+        }
+    }
+    earliest
+}
+
+/// Take every write that is due, marking each as sent. A lamp gets at most one
+/// write per turn; a debounced command outranks a move step.
+pub fn World.take_due(mut w: World, now_ns: u64, debounce_ns: u64) -> Vec<Push> {
+    let warm = w.options.tungsten
+    let out: Vec<Push> = Vec.new()
+    for i in 0..w.lights.len() {
+        if w.lights[i].retry_at_ns is .Some(retry_at) && now_ns < retry_at {
+            continue
+        }
+        let dirty_due = match w.lights[i].dirty_since_ns {
+            .Some(since) => now_ns >= since + debounce_ns,
+            .None => false
+        }
+        let state_opt: Option<gaffer.core.state.LightState> = if dirty_due {
+            w.lights[i].dirty_since_ns = .None
+            let _ = w.lights[i].flight.clear()
+            w.lights[i].retry_at_ns = .None
+            .Some(gaffer.core.hand.shown(w.lights[i].desired, warm))
+        } else {
+            let latest: Option<gaffer.core.state.LightState> = .None
+            while w.lights[i].flight.len() > 0u64 && w.lights[i].flight[0u64].at_ns <= now_ns {
+                let due_opt = w.lights[i].flight.try_remove(0u64)
+                match due_opt {
+                    .Some(due) => latest = .Some(due.state),
+                    .None => ()
+                }
+            }
+            latest
+        }
+        let .Some(state) = state_opt else { continue }
+        w.lights[i].retry_at_ns = .None
+        w.lights[i].sent = .Some(state)
+        w.lights[i].pushes += 1u64
+        let seq = w.lights[i].pushes
+        out.push(Push {
+            id: w.lights[i].id.clone(),
+            url: w.lights[i].endpoint.base_url(),
+            state: state,
+            seq: seq
+        })
+    }
+    out
+}
+
+pub fn World.tops(w: World) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = Vec.new()
+    for t in w.tops {
+        out.push((t.0.clone(), t.1))
+    }
+    for i in 0..w.lights.len() {
+        let id = w.lights[i].id.clone()
+        let kelvin = w.lights[i].desired.kelvin
+        let replaced = for j in 0..out.len() {
+            if out[j].0 == id {
+                out[j].1 = kelvin
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            out.push((id, kelvin))
+        }
+    }
+    out
+}
+
+pub fn World.top_for(w: World, id: str) -> Option<u16> {
+    for t in w.tops {
+        if t.0 == id {
+            return .Some(t.1)
+        }
+    }
+    .None
+}
+
+pub fn World.owe_all(mut w: World, now_ns: u64) {
+    let warm = w.options.tungsten
+    for i in 0..w.lights.len() {
+        if w.lights[i].reported != .Some(gaffer.core.hand.shown(w.lights[i].desired, warm))
+            && w.lights[i].dirty_since_ns.is_none()
+        {
+            w.lights[i].dirty_since_ns = .Some(now_ns)
+        }
+    }
+}
+
+/// Take in what a lamp said. Returns whether this answer brought an offline
+/// lamp back online.
+pub fn World.hear(
+    mut w: World,
+    id: str,
+    said: gaffer.core.state.LightState,
+    stale: bool,
+    now_ns: u64
+) -> bool {
+    let warm = w.options.tungsten
+    let top = World.top_for(w, id)
+    let before = w.capture_scene()
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return false }
+    let known = w.lights[idx].stands().is_some()
+    let was = w.lights[idx].desired
+    let was_online = w.lights[idx].reported.is_some()
+    let old_error = w.lights[idx].last_error.clone()
+    w.lights[idx].hear(said, stale, warm, top)
+    let recovered = !was_online && w.lights[idx].reported.is_some()
+    if recovered {
+        w.lights[idx].info_fetched = false
+    }
+    if !stale && !w.lights[idx].busy() {
+        w.lights[idx].retry_count = 0u8
+        w.lights[idx].retry_at_ns = .None
+    }
+    let moved = known && w.lights[idx].desired != was
+    let online_now = w.lights[idx].reported.is_some()
+    let error_now = w.lights[idx].last_error != old_error
+    remember(mut w, before, now_ns, moved)
+    if moved || recovered || was_online != online_now || error_now {
+        w.bump()
+    }
+    recovered
+}
+
+/// Convenience for the supervisor: merge a partial wire answer into the last
+/// sent state (or the shown desired state) before hearing it.
+pub fn World.hear_partial(
+    mut w: World,
+    id: str,
+    partial: PartialState,
+    stale: bool,
+    now_ns: u64
+) -> bool {
+    let warm = w.options.tungsten
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return false }
+    let base = match w.lights[idx].sent {
+        .Some(s) => s,
+        .None => gaffer.core.hand.shown(w.lights[idx].desired, warm)
+    }
+    let said = partial.merge_into(base)
+    World.hear(mut w, id, said, stale, now_ns)
+}
+
+pub fn World.on_push_error(mut w: World, id: str, message: str, now_ns: u64) {
+    let clean = gaffer.core.text.sanitize(message)
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return }
+    let old_error = w.lights[idx].last_error.clone()
+    w.lights[idx].last_error = clean
+    let _ = w.lights[idx].flight.clear()
+    if w.lights[idx].dirty_since_ns.is_none() {
+        w.lights[idx].dirty_since_ns = .Some(now_ns)
+    }
+    if w.lights[idx].retry_count < 255u8 {
+        w.lights[idx].retry_count += 1u8
+    }
+    let delay = w.lights[idx].retry_delay_ns()
+    w.lights[idx].retry_at_ns = .Some(now_ns + delay)
+    if w.lights[idx].last_error != old_error {
+        w.bump()
+    }
+}
+
+pub fn World.on_push_ok(mut w: World, id: str) {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return }
+    w.lights[idx].retry_count = 0u8
+    w.lights[idx].retry_at_ns = .None
+}
+
+pub fn World.on_refresh_error(mut w: World, id: str, message: str, now_ns: u64) {
+    let clean = gaffer.core.text.sanitize(message)
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return }
+    let old_error = w.lights[idx].last_error.clone()
+    let was_online = w.lights[idx].reported.is_some()
+    w.lights[idx].last_error = clean
+    if w.lights[idx].consecutive_failures < 255u8 {
+        w.lights[idx].consecutive_failures += 1u8
+    }
+    if w.lights[idx].consecutive_failures >= OFFLINE_STRIKES {
+        w.lights[idx].reported = .None
+    }
+    let _ = now_ns
+    let online_now = w.lights[idx].reported.is_some()
+    if was_online != online_now || w.lights[idx].last_error != old_error {
+        w.bump()
+    }
+}
+
+pub fn World.on_found(
+    mut w: World,
+    id: str,
+    ip: str,
+    port: u16,
+    name: str,
+    model: str
+) {
+    // A re-resolve: the address may have moved; keep state, update route.
+    match w.find(id) {
+        .Some(i) => {
+            let changed = w.lights[i].endpoint.ip != ip || w.lights[i].endpoint.port != port
+                || (w.lights[i].model != model && !model.is_empty())
+            w.lights[i].endpoint = Endpoint { ip: ip.clone(), port: port }
+            if !model.is_empty() {
+                w.lights[i].model = model.clone()
+            }
+            if w.lights[i].device_name.is_empty() && !name.is_empty() {
+                w.lights[i].device_name = name.clone()
+            }
+            if changed {
+                w.bump()
+            }
+        },
+        .None => {
+            // A static-endpoint lamp discovered via mDNS takes its real hardware id.
+            let migrated: Option<u64> = .None
+            for i in 0..w.lights.len() {
+                if w.lights[i].endpoint.ip == ip && w.lights[i].endpoint.port == port {
+                    migrated = .Some(i)
+                    break
+                }
+            }
+            match migrated {
+                .Some(i) => {
+                    w.lights[i].id = id.clone()
+                    w.lights[i].is_static = false
+                    w.lights[i].endpoint = Endpoint { ip: ip.clone(), port: port }
+                    if w.lights[i].device_name.is_empty() && !name.is_empty() {
+                        w.lights[i].device_name = name.clone()
+                    }
+                    if !model.is_empty() {
+                        w.lights[i].model = model.clone()
+                    }
+                    w.lights[i].info_fetched = false
+                },
+                .None => {
+                    let rec = LightRecord.new(
+                        id.clone(),
+                        if name.is_empty() { "Elgato Light" } else { name },
+                        model,
+                        Endpoint { ip: ip.clone(), port: port }
+                    )
+                    World.insert(mut w, rec)
+                    return
+                }
+            }
+            w.bump()
+        }
+    }
+}
+
+pub fn static_device_id(address: str, port: u16) -> Option<str> {
+    let parsed_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(address)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(parsed) = parsed_opt else { return .None }
+    let octets = parsed.octets()
+    let digits: str = "0123456789ABCDEF"
+    let out: str = "IP"
+    for i in 0..4u64 {
+        let b = octets[i]
+        let hi = b / 16u8
+        let lo = b % 16u8
+        out.push(digits[hi.to_u64()..hi.to_u64() + 1u64])
+        out.push(digits[lo.to_u64()..lo.to_u64() + 1u64])
+    }
+    out.push("P")
+    out.push_u64(port.to_u64())
+    .Some(out)
+}
+
+pub fn World.add_static_device(
+    mut w: World,
+    address: str,
+    port_in: u16,
+    name: Option<str>,
+    now_ns: u64
+) -> Result<str, str> {
+    let trimmed = address.trim()
+    let parsed_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(parsed) = parsed_opt else {
+        return .Err("invalid IPv4 address: ${trimmed}")
+    }
+    let ip = parsed.text()
+    let port = if port_in == 0u16 { 9123u16 } else { port_in }
+    let .Some(id) = static_device_id(ip, port) else {
+        return .Err("invalid static device address")
+    }
+    let clean_name: Option<str> = match name {
+        .Some(n) => {
+            let s = gaffer.core.text.sanitize(n)
+            if s.is_empty() { .None } else { .Some(s) }
+        },
+        .None => .None
+    }
+    match w.find(id) {
+        .Some(i) => {
+            w.lights[i].endpoint = Endpoint.new(ip, port)
+            match clean_name {
+                .Some(n) => w.lights[i].device_name = n.clone(),
+                .None => ()
+            }
+            w.lights[i].is_static = true
+        },
+        .None => {
+            let label = match clean_name {
+                .Some(n) => n.clone(),
+                .None => "Device ${ip}"
+            }
+            let rec = LightRecord.new(id, label, "", Endpoint.new(ip, port))
+            rec.is_static = true
+            rec.custom_name = clean_name.clone()
+            World.insert(mut w, rec)
+            // Keep the static-devices table in sync without a second bump.
+            for i in 0..w.static_devices.len() {
+                if w.static_devices[i].address == ip && w.static_devices[i].port == port {
+                    w.static_devices[i].name = clean_name.clone()
+                    return .Ok(id)
+                }
+            }
+            w.static_devices.push(StaticDevice {
+                address: ip.clone(),
+                port: port,
+                name: clean_name.clone()
+            })
+            return .Ok(id)
+        }
+    }
+    // Replace any existing static entry for this endpoint.
+    let replaced = for i in 0..w.static_devices.len() {
+        if w.static_devices[i].address == ip && w.static_devices[i].port == port {
+            w.static_devices[i].name = clean_name.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        w.static_devices.push(StaticDevice { address: ip, port: port, name: clean_name })
+    }
+    let _ = now_ns
+    w.bump()
+    .Ok(id)
+}
+
+pub fn World.remove_device(mut w: World, id: str) -> bool {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return false }
+    let address = w.lights[idx].endpoint.ip.clone()
+    let port = w.lights[idx].endpoint.port
+    let is_static = w.lights[idx].is_static
+    let _ = World.unlink(mut w, id)
+    let _ = w.lights.try_remove(idx)
+    if is_static {
+        let si: Option<u64> = .None
+        for i in 0..w.static_devices.len() {
+            if w.static_devices[i].address == address && w.static_devices[i].port == port {
+                si = .Some(i)
+                break
+            }
+        }
+        if si is .Some(i) {
+            let _ = w.static_devices.try_remove(i)
+        }
+    }
+    w.bump()
+    true
+}
+
+pub fn World.rename_device(mut w: World, id: str, name: str) -> bool {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return false }
+    let clean = gaffer.core.text.sanitize(name)
+    let next: Option<str> = if clean.is_empty() { .None } else { .Some(clean) }
+    if w.lights[idx].custom_name != next {
+        w.lights[idx].custom_name = next
+        w.bump()
+    }
+    true
+}
+
+pub fn World.set_hidden(mut w: World, id: str, hidden: bool) -> bool {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return false }
+    if w.lights[idx].hidden != hidden {
+        w.lights[idx].hidden = hidden
+        w.bump()
+    }
+    true
+}
+
+pub fn World.update_info(
+    mut w: World,
+    id: str,
+    info: AccessoryInfo,
+    now_ns: u64
+) {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return }
+    let old = w.lights[idx].clone()
+    if info.display_name is .Some(v) {
+        let clean = gaffer.core.text.sanitize(v)
+        if !clean.is_empty() {
+            w.lights[idx].device_name = clean
+        }
+    }
+    if info.product_name is .Some(v) {
+        let clean = gaffer.core.text.sanitize(v)
+        if !clean.is_empty() {
+            w.lights[idx].model = clean
+        }
+    }
+    if info.firmware_version is .Some(v) {
+        w.lights[idx].firmware = gaffer.core.text.sanitize(v)
+    }
+    if info.firmware_build_number is .Some(v) {
+        w.lights[idx].firmware_build = v
+    }
+    if info.serial_number is .Some(v) {
+        w.lights[idx].serial_number = gaffer.core.text.sanitize(v)
+    }
+    if info.hardware_board_type is .Some(v) {
+        w.lights[idx].board_type = v
+        w.lights[idx].caps = gaffer.core.accessory.capabilities_for_board(v)
+    }
+    if info.led_count is .Some(v) {
+        w.lights[idx].led_count = v
+    }
+    if info.wifi is .Some(v) {
+        w.lights[idx].wifi = .Some(v.clone())
+    }
+    if info.power_info is .Some(v) {
+        w.lights[idx].power_info = .Some(v)
+    }
+    if info.remote_info is .Some(v) {
+        w.lights[idx].remote_info = .Some(v)
+    }
+    w.lights[idx].info_fetched = true
+    let _ = now_ns
+    if Changed.between(old, w.lights[idx].clone()).any() {
+        w.bump()
+    }
+}
+
+pub fn World.update_battery(
+    mut w: World,
+    id: str,
+    battery: gaffer.core.settings.BatteryInfo
+) {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return }
+    if w.lights[idx].battery != .Some(battery) {
+        w.lights[idx].battery = .Some(battery)
+        w.bump()
+    }
+}
+
+pub fn World.update_settings(
+    mut w: World,
+    id: str,
+    settings: gaffer.core.settings.LightSettings
+) {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return }
+    let changed = match w.lights[idx].settings {
+        .Some(old) => old != settings,
+        .None => true
+    }
+    if changed {
+        w.lights[idx].settings = .Some(settings.clone())
+        w.bump()
+    }
+}
+
+pub fn World.mark_info_stale(mut w: World, id: str) {
+    let idx_opt = w.find(id)
+    let .Some(idx) = idx_opt else { return }
+    w.lights[idx].info_fetched = false
+}
+
+fn gang_view(l: LightRecord, w: World) -> Option<gaffer.ipc.GangView> {
+    match World.link_of(w, l.id) {
+        .Some(link) => .Some(gaffer.ipc.GangView {
+            mode: link.mode.as_str(),
+            reference: link.reference(),
+            members: link.offsets()
+        }),
+        .None => .None
+    }
+}
+
+pub fn World.light_view(w: World, idx: u64) -> gaffer.ipc.LightView {
+    let l = w.lights[idx]
+    gaffer.ipc.LightView {
+        id: l.id.clone(),
+        name: l.name(),
+        device_name: l.device_name.clone(),
+        model: l.model.clone(),
+        firmware: l.firmware.clone(),
+        firmware_build: l.firmware_build,
+        serial_number: l.serial_number.clone(),
+        address: l.endpoint.ip.clone(),
+        board_type: l.board_type,
+        kind: l.caps.kind,
+        capabilities: l.caps.clone(),
+        online: l.online(),
+        online_count: if l.online() { 1u32 } else { 0u32 },
+        state: l.desired,
+        reported: l.reported,
+        last_error: l.last_error.clone(),
+        hidden: l.hidden,
+        is_group: false,
+        led_count: l.led_count,
+        gang: gang_view(l, w),
+        wifi: l.wifi.clone(),
+        battery: l.battery,
+        power_info: l.power_info,
+        remote_info: l.remote_info,
+        settings: l.settings.clone()
+    }
+}
+
+priv fn scene_gang_offset(items: [gaffer.core.link.LinkOffset], id: str) -> i32 {
+    for item in items {
+        if item.id == id {
+            return item.offset
+        }
+    }
+    0i32
+}
+
+fn scene_previews(w: World) -> Vec<gaffer.ipc.ScenePreview> {
+    let out: Vec<gaffer.ipc.ScenePreview> = Vec.new()
+    let names = World.scene_names(w)
+    for name in names {
+        let scene = match World.scene_named(w, name) {
+            .Some(s) => s,
+            .None => gaffer.core.scene.Scene.empty()
+        }
+        let swatches: Vec<gaffer.ipc.SceneSwatch> = Vec.new()
+        let group_index = 0u64
+        for gang in scene.gangs {
+            for member_id in gang.members {
+                let offset = scene_gang_offset(gang.offsets, member_id)
+                let raw: i64 = gang.level.to_i64() + offset.to_i64()
+                let clamped: u8 = std.num.clamp(raw, 0i64, 100i64).to_u8()
+                swatches.push(gaffer.ipc.SceneSwatch {
+                    id: member_id.clone(),
+                    on: gang.on,
+                    brightness: clamped,
+                    kelvin: gang.kelvin,
+                    color_mode: gang.color_mode,
+                    hue: gang.hue,
+                    saturation: gang.saturation,
+                    gang_group: group_index.to_i32()
+                })
+            }
+            group_index += 1u64
+        }
+        for lamp in scene.lamps {
+            swatches.push(gaffer.ipc.SceneSwatch {
+                id: lamp.id.clone(),
+                on: lamp.on,
+                brightness: lamp.brightness,
+                kelvin: lamp.kelvin,
+                color_mode: lamp.color_mode,
+                hue: lamp.hue,
+                saturation: lamp.saturation,
+                gang_group: -1i32
+            })
+        }
+        let active = match w.last_scene {
+            .Some(n) => n == name,
+            .None => false
+        }
+        let drifted = active && w.revision != w.last_scene_revision
+        out.push(gaffer.ipc.ScenePreview {
+            name: name.clone(),
+            swatches: swatches,
+            active: active,
+            drifted: drifted
+        })
+    }
+    out
+}
+
+pub fn World.to_desk_snapshot(
+    w: World,
+    version: str,
+    build_id: str,
+    pid: i32,
+    include_hidden: bool
+) -> gaffer.ipc.DeskSnapshot {
+    let lights: Vec<gaffer.ipc.LightView> = Vec.new()
+    let visible_count: u32 = 0u32
+    let visible_online: u32 = 0u32
+    for i in 0..w.lights.len() {
+        if w.lights[i].hidden && !include_hidden {
+            continue
+        }
+        let view = w.light_view(i)
+        if view.online {
+            visible_online += 1u32
+        }
+        visible_count += 1u32
+        lights.push(view)
+    }
+    let group = gaffer.ipc.LightView.empty_group()
+    let group_state = World.group_state(w)
+    match group_state {
+        .Some(st) => {
+            group.state = st
+            group.online = true
+        },
+        .None => ()
+    }
+    let online_count = World.online_count(w)
+    group.online = online_count > 0u32
+    group.online_count = online_count
+    let rep_states: Vec<gaffer.core.state.LightState> = Vec.new()
+    for i in 0..w.lights.len() {
+        if w.lights[i].reported is .Some(rep) {
+            rep_states.push(rep)
+        }
+    }
+    group.reported = gaffer.core.group.aggregate(rep_states.view_of())
+    let links: Vec<gaffer.ipc.GangView> = Vec.new()
+    for i in 0..w.links.len() {
+        let link = w.links[i].clone()
+        links.push(gaffer.ipc.GangView {
+            mode: link.mode.as_str(),
+            reference: link.reference(),
+            members: link.offsets()
+        })
+    }
+    gaffer.ipc.DeskSnapshot {
+        version: version.clone(),
+        build_id: build_id.clone(),
+        protocol_version: gaffer.ipc.PROTOCOL_VERSION,
+        pid: pid,
+        platform: gaffer.ipc.platform_name(),
+        lights: lights,
+        group: group,
+        links: links,
+        scenes: World.scene_names(w),
+        scene_previews: scene_previews(w),
+        options: w.options,
+        light_count: visible_count,
+        online_count: visible_online,
+        revision: w.revision
+    }
+}

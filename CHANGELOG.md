@@ -1,0 +1,36 @@
+# Changelog
+
+Notable changes to gaffer, newest first.
+
+This file is the **canonical** record: GitHub release notes are extracted
+directly from the section matching the tag via `.github/release-notes.sh`.
+
+Versions follow [semantic versioning](https://semver.org). While gaffer is
+below 1.0 the minor slot carries features and the patch slot carries fixes.
+
+## [0.1.0] — 2026-12-27
+
+Initial cross-platform release written in **Blood `0.0.25`** for **macOS 15+ (Apple Silicon & Intel Universal)** and **Linux**.
+
+### Added
+
+- **Workspace & Core (`gaffer.core`, `gaffer.ipc`, `gafferd`)**:
+  - 8 capability-checked Blood packages (`gaffer.core` has `caps: []`, zero I/O) with 420 unit/integration tests and a live simulator E2E suite.
+  - Single-owner `std.sys.Poll` daemon (`gafferd`) with RFC 6762 mDNS discovery (UTF-8 safe `\DDD` unescaping), pure-Blood HTTP/1.1 Elgato client (no redirects, 1 MiB body limit), 3-strike offline hysteresis, exponential push retries with flight cancellation, `settings_seq` staleness guards, and atomic non-destructive TOML config persistence.
+  - Local NDJSON Unix-domain socket IPC (`0600` in user-owned directory) plus a pure-Blood Linux D-Bus session bus adapter (`io.mineiro.gaffer`) and systemd/LaunchAgent service definitions.
+  - **Elgato Control Center 1.9.2 parity** across 11 board types (`53`, `54`, `57`/`70`, `200`, `201`, `202`, `204`, `205`, `206`, `210`, `214`) with graceful CCT fallback for future models: CCT + HSV/RGB (`#rrggbb`, `hue:`, `sat:`), `/elgato/battery-info`, `/elgato/lights/settings` (power-on behavior, Mini Studio Mode bypass & energy saving, Neo/Air MK.2 LED indicators, MK.2/Neo remote info), manual static IP devices, rename, and hide/unhide.
+  - **The Hand** natural dimmer physics (`tungsten`, `fade`, `soft-switch`, `in-turn`, `nod`), offset & mirror gangs, scenes, and desk undo (`back`).
+- **Native Studio Lighting Desk (`gaffer-gui` / `Gaffer.app`)**:
+  - Metal (macOS) & Vulkan/wgpu (Linux) native GUI with neutral charcoal Dark & high-contrast Light themes following live OS appearance, accent color, and Reduce Motion.
+  - Unified `20pt` capsule brightness, Kelvin, and HSV spectrum sliders with zero-jump thumb grab, `Shift` `0.25×` fine drag, scroll-wheel nudging, 5-preset Kelvin detents with trackpad haptic alignment ticks, single-step per-drag undo, VoiceOver range accessibility, and live desired-vs-confirmed fade markers.
+  - Draggable lettered `L`/`R` gang flags with inline member trims, split click-to-type numeric readouts, selection-following Inspector with Pin/Close/inline rename, anchored popovers, 5-curve **The Hand** sheet, and an offline five-accessory **Demo Studio** mode.
+  - **Pop-Out Mini Desk (`⇧⌘M`)**: `340pt` always-on-top `NonActivating` `FloatingPanel` that floats over Zoom, OBS, and Keynote without stealing focus.
+  - **Native macOS Menu Bar & `NSStatusBar` Menu Bar Extra**: Desk, dynamic Cue (`⌘1`–`⌘9`), and View menus plus live Menu Bar Extra with rig status, Blackout/Restore, Master presets, cue recall, and Mini Desk toggle.
+- **CLI, TUI, MCP Server & Simulator**:
+  - `gaffer` CLI (`list`, `set`, `on`/`off`/`toggle`, `identify`, `info`, `settings`, `link`, `unlink`, `scene`, `back`, `blackout`, `option`, `rescan`, `device`, `watch` with `--sketchybar`/`--waybar`/`--json`, `daemon`, `completions`).
+  - `gaffer-tui` full-screen interactive terminal lighting desk.
+  - `gaffer-mcp` stdio MCP server (22 strict-schema tools, 3 resources, prompts).
+  - `gaffer-sim` 5-accessory HTTP + mDNS hardware simulator for hardware-free testing.
+  - Custom 3D GPU-rendered **Gaffer** icon (`assets/icon/Gaffer.icns` + Linux hicolor PNGs).
+- **Distribution & Security**:
+  - Universal signed & notarized `Gaffer.app` (`.dmg` + `.zip`), static musl Linux & macOS CLI/daemon tarballs, GitHub Build Provenance Attestations, Homebrew Formula + Cask, and Nix flake + NixOS module.

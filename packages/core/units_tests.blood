@@ -1,0 +1,258 @@
+namespace gaffer.core.units
+
+priv fn token_fails_kind(raw: str, kind: u8) -> bool {
+    let _ = parse_token(raw) catch {
+        e => {
+            return match e {
+                .Empty => kind == 0
+                .NotANumber { .. } => kind == 1
+                .Ambiguous { .. } => kind == 2
+                .RelativeNeedsUnit { .. } => kind == 3
+                .OutOfRange { .. } => kind == 4
+                .Repeated { .. } => kind == 5
+                .InvalidColor { .. } => kind == 6
+            }
+        }
+    }
+    false
+}
+
+priv fn patch_repeated_field(tokens: [str], want: str) -> bool {
+    let _ = parse_patch(tokens) catch {
+        e => {
+            return match e {
+                .Repeated { field } => field == want
+                _ => false
+            }
+        }
+    }
+    false
+}
+
+test "power words are case insensitive" {
+    assert parse_token("on")? == Token.Power { value: .On }
+    assert parse_token("OFF")? == Token.Power { value: .Off }
+    assert parse_token("Toggle")? == Token.Power { value: .Toggle }
+}
+
+test "suffixes choose the field" {
+    assert parse_token("42%")? == Token.Brightness { adjust: .Set { value: 42 } }
+    assert parse_token("4200k")? == Token.Kelvin { adjust: .Set { value: 4200 } }
+    assert parse_token("4200K")? == Token.Kelvin { adjust: .Set { value: 4200 } }
+}
+
+test "signs make an adjustment relative" {
+    assert parse_token("+10%")? == Token.Brightness { adjust: .By { delta: 10 } }
+    assert parse_token("-10%")? == Token.Brightness { adjust: .By { delta: -10 } }
+    assert parse_token("+200k")? == Token.Kelvin { adjust: .By { delta: 200 } }
+    assert parse_token("-200k")? == Token.Kelvin { adjust: .By { delta: -200 } }
+}
+
+test "bare numbers resolve by range" {
+    assert parse_token("0")? == Token.Brightness { adjust: .Set { value: 0 } }
+    assert parse_token("100")? == Token.Brightness { adjust: .Set { value: 100 } }
+    assert parse_token("2900")? == Token.Kelvin { adjust: .Set { value: 2900 } }
+    assert parse_token("7000")? == Token.Kelvin { adjust: .Set { value: 7000 } }
+}
+
+test "a bare number in neither range is rejected" {
+    assert token_fails_kind("500", 2)
+    assert token_fails_kind("-5", 3)
+}
+
+test "absolute values outside the hardware range are rejected not clamped" {
+    assert token_fails_kind("4200%", 4)
+    assert token_fails_kind("42k", 4)
+    assert token_fails_kind("9000k", 4)
+}
+
+test "relative values are not range checked" {
+    assert parse_token("+9000k")? == Token.Kelvin { adjust: .By { delta: 9000 } }
+    assert parse_token("-500%")? == Token.Brightness { adjust: .By { delta: -500 } }
+}
+
+test "garbage is reported with the whole token" {
+    assert token_fails_kind("abc", 1)
+    assert token_fails_kind("12x%", 1)
+    assert token_fails_kind("   ", 0)
+}
+
+test "a patch collects tokens in any order" {
+    let forward = parse_patch(["on", "42%", "4200k"])?
+    let shuffled = parse_patch(["4200k", "on", "42%"])?
+    assert forward == shuffled
+    assert forward.power == .Some(.On)
+    assert forward.brightness == .Some(.Set { value: 42 })
+    assert forward.kelvin == .Some(.Set { value: 4200 })
+}
+
+test "repeating a field is an error rather than last wins" {
+    assert patch_repeated_field(["42%", "50%"], "brightness")
+    assert patch_repeated_field(["on", "off"], "power")
+    assert patch_repeated_field(["4200k", "5000k"], "colour temperature")
+}
+
+test "no tokens yields an empty patch" {
+    let empty: [str] = []
+    let patch = parse_patch(empty)?
+    assert patch.is_empty()
+}
+
+test "mode tokens select cct and hsv" {
+    assert parse_token("cct")? == Token.Mode { mode: .Cct }
+    assert parse_token("CCT")? == Token.Mode { mode: .Cct }
+    assert parse_token("hsv")? == Token.Mode { mode: .Hsv }
+    assert parse_token("HSV")? == Token.Mode { mode: .Hsv }
+}
+
+test "hue tokens parse absolute and relative forms" {
+    assert parse_token("hue:120")? == Token.Hue { adjust: .Set { value: 120 } }
+    assert parse_token("hue:360")? == Token.Hue { adjust: .Set { value: 360 } }
+    assert parse_token("hue:+10")? == Token.Hue { adjust: .By { delta: 10 } }
+    assert parse_token("hue:-10")? == Token.Hue { adjust: .By { delta: -10 } }
+    assert parse_token("h:42")? == Token.Hue { adjust: .Set { value: 42 } }
+    assert parse_token("H:42")? == Token.Hue { adjust: .Set { value: 42 } }
+    assert token_fails_kind("hue:361", 4)
+    assert parse_token("hue:-1")? == Token.Hue { adjust: .By { delta: -1 } }
+    assert token_fails_kind("hue:abc", 1)
+}
+
+test "saturation tokens parse absolute relative and percent forms" {
+    assert parse_token("sat:50%")? == Token.Saturation { adjust: .Set { value: 50 } }
+    assert parse_token("sat:50")? == Token.Saturation { adjust: .Set { value: 50 } }
+    assert parse_token("sat:+10")? == Token.Saturation { adjust: .By { delta: 10 } }
+    assert parse_token("sat:-10%")? == Token.Saturation { adjust: .By { delta: -10 } }
+    assert parse_token("s:25")? == Token.Saturation { adjust: .Set { value: 25 } }
+    assert parse_token("S:+5%")? == Token.Saturation { adjust: .By { delta: 5 } }
+    assert token_fails_kind("sat:101", 4)
+    assert token_fails_kind("s:abc", 1)
+}
+
+test "hex colours parse to hue and saturation" {
+    assert parse_token("#ff0000")? == Token.HexColor { hue: 0, saturation: 100 }
+    assert parse_token("#00ff00")? == Token.HexColor { hue: 120, saturation: 100 }
+    assert parse_token("#0000ff")? == Token.HexColor { hue: 240, saturation: 100 }
+    assert parse_token("#ffffff")? == Token.HexColor { hue: 0, saturation: 0 }
+    assert parse_token("#000000")? == Token.HexColor { hue: 0, saturation: 0 }
+    assert token_fails_kind("#gggggg", 6)
+    assert token_fails_kind("#12345", 6)
+    assert token_fails_kind("#", 6)
+}
+
+test "hex hue token patches hue and saturation together" {
+    let p = parse_patch(["#00ff00", "50%", "hsv"])?
+    assert p.hue == .Some(.Set { value: 120 })
+    assert p.saturation == .Some(.Set { value: 100 })
+    assert p.brightness == .Some(.Set { value: 50 })
+    assert p.color_mode == .Some(.Hsv)
+    assert patch_repeated_field(["#ff0000", "hue:10"], "hue")
+    assert patch_repeated_field(["#ff0000", "#00ff00"], "hue")
+    assert patch_repeated_field(["hsv", "cct"], "colour mode")
+    assert patch_repeated_field(["hue:10", "hue:20"], "hue")
+    assert patch_repeated_field(["sat:10", "sat:20"], "saturation")
+}
+
+test "parse error messages are human readable" {
+    assert ParseError.Empty.message() == "empty value"
+    assert ParseError.NotANumber { token: "abc" }.message() == "`abc` is not a number"
+    assert ParseError.RelativeNeedsUnit { token: "+10" }.message().contains("+10%")
+    assert ParseError.Ambiguous { token: "500" }.message().contains("2900-7000")
+    let range = ParseError.OutOfRange {
+        token: "4200%",
+        unit: "brightness",
+        min_val: 0,
+        max_val: 100
+    }
+    assert range.message().contains("0-100")
+    assert ParseError.Repeated { field: "hue" }.message().contains("hue")
+    assert ParseError.InvalidColor { token: "#gg" }.message().contains("#RRGGBB")
+}
+
+test "looks like value recognises values and malformed value attempts" {
+    let yes: [str] = [
+        "42%", "+10%", "-10%", "4200k", "2000K", "on", "OFF", "toggle",
+        "cct", "hsv", "#ff0000", "#zzzzzz", "hue:120", "hue:+10", "h:42",
+        "sat:50%", "sat:50", "sat:+10", "s:25", "+10", "-5", "500",
+        "0", "4200%", "9000k", "12k", "hue:abc", "h:ello", "sat:999"
+    ]
+    for token in yes {
+        assert looks_like_value(token)
+    }
+}
+
+test "looks like value rejects names and mac identifiers" {
+    let no: [str] = [
+        "left", "right", "all", "*", "Elgato Key Light", "strobe",
+        "00005e005301", "00005E005301", "aa:bb:cc:dd:ee:ff",
+        "00:00:5E:00:53:01", "00005e", "abc", "12x%", "left%",
+        "soup", "0x10", "", "   "
+    ]
+    for token in no {
+        assert !looks_like_value(token)
+    }
+}
+
+test "split selector keeps values out of the selector slot" {
+    let empty = split_selector([])
+    assert empty.selector == ""
+    assert empty.tokens.is_empty()
+
+    let left = split_selector(["left", "+10%", "-200k"])
+    assert left.selector == "left"
+    assert left.tokens.len() == 2
+    assert left.tokens[0] == "+10%"
+    assert left.tokens[1] == "-200k"
+
+    let id = split_selector(["00005e005301", "42%"])
+    assert id.selector == "00005e005301"
+    assert id.tokens.len() == 1 && id.tokens[0] == "42%"
+
+    let id_sep = split_selector(["00:00:5E:00:53:01"])
+    assert id_sep.selector == "00:00:5E:00:53:01"
+    assert id_sep.tokens.is_empty()
+
+    let only_name = split_selector(["left"])
+    assert only_name.selector == "left"
+    assert only_name.tokens.is_empty()
+}
+
+test "split selector treats malformed value attempts as tokens not selectors" {
+    let overflow_pct = split_selector(["4200%"])
+    assert overflow_pct.selector == ""
+    assert overflow_pct.tokens.len() == 1 && overflow_pct.tokens[0] == "4200%"
+
+    let overflow_k = split_selector(["9000k"])
+    assert overflow_k.selector == ""
+    assert overflow_k.tokens.len() == 1 && overflow_k.tokens[0] == "9000k"
+
+    let relative = split_selector(["+10"])
+    assert relative.selector == ""
+    assert relative.tokens.len() == 1 && relative.tokens[0] == "+10"
+
+    let bare = split_selector(["500"])
+    assert bare.selector == ""
+    assert bare.tokens.len() == 1 && bare.tokens[0] == "500"
+
+    let hex = split_selector(["#ff0000"])
+    assert hex.selector == ""
+    assert hex.tokens.len() == 1 && hex.tokens[0] == "#ff0000"
+
+    let hue = split_selector(["hue:120"])
+    assert hue.selector == ""
+    assert hue.tokens.len() == 1 && hue.tokens[0] == "hue:120"
+
+    let sat = split_selector(["sat:50%"])
+    assert sat.selector == ""
+    assert sat.tokens.len() == 1 && sat.tokens[0] == "sat:50%"
+}
+
+test "split selector accepts selector after values too" {
+    let parts = split_selector(["+10%", "left"])
+    assert parts.selector == "left"
+    assert parts.tokens.len() == 1 && parts.tokens[0] == "+10%"
+
+    let all = split_selector(["all", "on", "42%"])
+    assert all.selector == "all"
+    assert all.tokens.len() == 2
+    assert all.tokens[0] == "on" && all.tokens[1] == "42%"
+}

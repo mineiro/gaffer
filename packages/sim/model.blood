@@ -1,0 +1,972 @@
+/// Devices, presets, JSON wire shapes and small JSON writing helpers for gaffer-sim.
+namespace gaffer.sim
+
+/// The four Elgato accessory families the simulator knows about.
+@derive(Copy, Eq)
+pub enum DeviceKind {
+    KeyLightMk2
+    KeyLightMini
+    LightStripPro
+    KeyLightNeo
+}
+
+/// Whether a colour-capable lamp is currently answering in CCT or HSV mode.
+@derive(Copy, Eq)
+pub enum ColorMode {
+    Cct
+    Hsv
+}
+
+/// Which simulated desk to create.
+@derive(Copy, Eq)
+pub enum SimPreset {
+    Minimal
+    Desk
+    Full
+}
+
+/// One simulated Elgato accessory: identity, live light state, settings and counters.
+pub struct Device {
+    kind: DeviceKind,
+    id: str,
+    display_name: str,
+    product_name: str,
+    md: str,
+    board_type: u64,
+    firmware_version: str,
+    firmware_build: u64,
+    serial: str,
+    rssi: i64,
+    led_count: u64,
+    port: u16,
+    on: bool,
+    brightness: u64,
+    temperature: u64,
+    hue: f64,
+    saturation: f64,
+    color_mode: ColorMode,
+    power_on_behavior: u64,
+    power_on_brightness: u64,
+    power_on_temperature: u64,
+    switch_on_ms: u64,
+    switch_off_ms: u64,
+    color_change_ms: u64,
+    battery_energy_saving: bool,
+    battery_bypass: bool,
+    battery_power_source: u64,
+    battery_level: f64,
+    battery_status: u64,
+    battery_voltage_mv: u64,
+    input_charge_voltage_mv: u64,
+    input_charge_current_ma: u64,
+    led_wifi_brightness: u64,
+    remote_control_enabled: bool,
+    operation_mode: u64,
+    max_brightness: u64,
+    online: bool,
+    reads: u64,
+    writes: u64,
+    identifies: u64,
+}
+
+/// Runtime state shared by the HTTP servers and mDNS responder.
+pub struct SimState {
+    devices: Vec<Device>,
+    log_path: str,
+    start_ns: u64,
+    latency_ms: u64,
+}
+
+/// Parsed command-line configuration.
+pub struct SimConfig {
+    base_port: u16,
+    preset: SimPreset,
+    latency_ms: u64,
+    log_path: str,
+    mdns_port: u16,
+    multicast: bool,
+    no_mdns: bool,
+    manifest_path: str,
+    json_stdout: bool,
+    help: bool,
+    version: bool,
+}
+
+/// Argument parsing result (non-empty `error` means the command line was unusable).
+pub struct ConfigParse {
+    config: SimConfig
+    error: str
+}
+
+/// Result of PUT /elgato/lights/settings.
+@derive(Copy, Eq)
+pub enum SettingsApply {
+    Accepted
+    Invalid
+    Rejected
+}
+
+/// Result of a JSON light-state update.
+@derive(Copy, Eq)
+pub enum LightsApply {
+    Accepted
+    Invalid
+}
+
+priv fn default_config() -> SimConfig {
+    SimConfig {
+        base_port: 19123u16,
+        preset: .Desk,
+        latency_ms: 15u64,
+        log_path: "",
+        mdns_port: 5353u16,
+        multicast: false,
+        no_mdns: false,
+        manifest_path: "",
+        json_stdout: false,
+        help: false,
+        version: false,
+    }
+}
+
+priv fn preset_from_str(s: str) -> Option<SimPreset> {
+    if s == "minimal" {
+        .Some(.Minimal)
+    } else if s == "desk" || s == "default" {
+        .Some(.Desk)
+    } else if s == "full" {
+        .Some(.Full)
+    } else {
+        .None
+    }
+}
+
+priv fn sim_parse_u16(s: str, allow_zero: bool) -> Option<u16> {
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if n > 65535 || (!allow_zero && n == 0) {
+        .None
+    } else {
+        .Some(n.to_u16())
+    }
+}
+
+priv fn sim_parse_u64(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Parse `gaffer-sim` command-line arguments (without the program name).
+pub fn parse_args(args: Vec<str>) -> ConfigParse {
+    let config = default_config()
+    let error = ""
+    let i = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            config.help = true
+            i += 1
+        } else if a == "--version" || a == "-V" {
+            config.version = true
+            i += 1
+        } else if a == "--json" {
+            config.json_stdout = true
+            i += 1
+        } else if a == "--multicast" {
+            config.multicast = true
+            i += 1
+        } else if a == "--no-mdns" {
+            config.no_mdns = true
+            i += 1
+        } else if a == "--base-port" || a == "--preset" || a == "--latency-ms" || a == "--log"
+            || a == "--mdns-port" || a == "--manifest" {
+            if i + 1 >= args.len() {
+                error.push("$a needs a value")
+                i = args.len()
+            } else {
+                let v = args[i + 1]
+                if a == "--base-port" {
+                    if sim_parse_u16(v, false) is .Some(p) && p <= 65500u16 {
+                        config.base_port = p
+                    } else {
+                        error.push("--base-port must be 1..65500")
+                    }
+                } else if a == "--preset" {
+                    if preset_from_str(v) is .Some(p) {
+                        config.preset = p
+                    } else {
+                        error.push("--preset must be minimal, desk or full")
+                    }
+                } else if a == "--latency-ms" {
+                    if sim_parse_u64(v) is .Some(ms) && ms <= 10000 {
+                        config.latency_ms = ms
+                    } else {
+                        error.push("--latency-ms must be 0..10000")
+                    }
+                } else if a == "--log" {
+                    config.log_path = v.clone()
+                } else if a == "--mdns-port" {
+                    if sim_parse_u16(v, true) is .Some(p) {
+                        config.mdns_port = p
+                    } else {
+                        error.push("--mdns-port must be 0..65535")
+                    }
+                } else if a == "--manifest" {
+                    config.manifest_path = v.clone()
+                }
+                i += 2
+            }
+        } else {
+            error.push("unknown argument: $a")
+            i += 1
+        }
+    }
+    ConfigParse { config: config, error: error }
+}
+
+priv fn kind_name(kind: DeviceKind) -> str {
+    match kind {
+        .KeyLightMk2 => "key_light_mk2",
+        .KeyLightMini => "key_light_mini",
+        .LightStripPro => "light_strip_pro",
+        .KeyLightNeo => "key_light_neo",
+    }
+}
+
+priv fn compact_mac(id: str) -> str {
+    id.replace(":", "")
+}
+
+priv fn make_device(kind: DeviceKind, id: str, display_name: str, port: u16, rssi: i64) -> Device {
+    let product_name = match kind {
+        .KeyLightMk2 => "Elgato Key Light MK.2",
+        .KeyLightMini => "Elgato Key Light Mini",
+        .LightStripPro => "Elgato Light Strip Pro",
+        .KeyLightNeo => "Elgato Key Light Neo",
+    }
+    let md = match kind {
+        .KeyLightMk2 => "Elgato Key Light MK.2 20GAK9902",
+        .KeyLightMini => "Elgato Key Light Mini 20LAD9901",
+        .LightStripPro => "Elgato Light Strip Pro 20LAG9901",
+        .KeyLightNeo => "Elgato Key Light Neo 20LAJ9901",
+    }
+    let board_type: u64 = match kind {
+        .KeyLightMk2 => 205,
+        .KeyLightMini => 202,
+        .LightStripPro => 206,
+        .KeyLightNeo => 210,
+    }
+    let fw = match kind {
+        .KeyLightMk2 => "1.0.4",
+        .KeyLightMini => "1.0.3",
+        .LightStripPro => "1.0.2",
+        .KeyLightNeo => "1.0.1",
+    }
+    let build: u64 = match kind {
+        .KeyLightMk2 => 199,
+        .KeyLightMini => 195,
+        .LightStripPro => 190,
+        .KeyLightNeo => 182,
+    }
+    let led_count: u64 = match kind {
+        .LightStripPro => 150,
+        _ => 1,
+    }
+    let serial = "SN-${compact_mac(id)}"
+    Device {
+        kind: kind,
+        id: id.clone(),
+        display_name: display_name.clone(),
+        product_name: product_name.clone(),
+        md: md.clone(),
+        board_type: board_type,
+        firmware_version: fw.clone(),
+        firmware_build: build,
+        serial: serial,
+        rssi: rssi,
+        led_count: led_count,
+        port: port,
+        on: true,
+        brightness: 40u64,
+        temperature: 230u64,
+        hue: 0.0,
+        saturation: 0.0,
+        color_mode: .Cct,
+        power_on_behavior: 1u64,
+        power_on_brightness: 20u64,
+        power_on_temperature: 213u64,
+        switch_on_ms: 100u64,
+        switch_off_ms: 300u64,
+        color_change_ms: 100u64,
+        battery_energy_saving: false,
+        battery_bypass: false,
+        battery_power_source: 1u64,
+        battery_level: 78.5,
+        battery_status: 1u64,
+        battery_voltage_mv: 3980u64,
+        input_charge_voltage_mv: 5000u64,
+        input_charge_current_ma: 0u64,
+        led_wifi_brightness: 100u64,
+        remote_control_enabled: true,
+        operation_mode: 1u64,
+        max_brightness: 100u64,
+        online: true,
+        reads: 0u64,
+        writes: 0u64,
+        identifies: 0u64,
+    }
+}
+
+priv fn port_at(base: u16, index: u64) -> u16 {
+    (base.to_u32() + index.to_u32()).to_u16()
+}
+
+/// Build the simulated accessories for a preset, starting at `base_port`.
+pub fn build_devices(preset: SimPreset, base_port: u16) -> Vec<Device> {
+    let v = Vec.new()
+    v.push(make_device(.KeyLightMk2, "00:00:5E:00:53:01", "Elgato Key Light Left", port_at(base_port, 0), -48))
+    if preset is .Minimal {
+        return v
+    }
+    v.push(make_device(.KeyLightMk2, "00:00:5E:00:53:02", "Elgato Key Light Right", port_at(base_port, 1), -54))
+    v.push(make_device(.KeyLightMini, "00:00:5E:00:53:03", "Elgato Key Light Mini", port_at(base_port, 2), -50))
+    v.push(make_device(.LightStripPro, "00:00:5E:00:53:04", "Elgato Light Strip Pro", port_at(base_port, 3), -61))
+    v.push(make_device(.KeyLightNeo, "00:00:5E:00:53:05", "Elgato Key Light Neo", port_at(base_port, 4), -45))
+    if preset is .Full {
+        v.push(make_device(.KeyLightMk2, "00:00:5E:00:53:06", "Elgato Key Light Back", port_at(base_port, 5), -57))
+        v.push(make_device(.KeyLightMini, "00:00:5E:00:53:07", "Elgato Key Light Mini Fill", port_at(base_port, 6), -52))
+        v.push(make_device(.LightStripPro, "00:00:5E:00:53:08", "Elgato Light Strip Accent", port_at(base_port, 7), -64))
+    }
+    v
+}
+
+/// The short tag written to the JSONL log for this device.
+priv fn lamp_tag(dev: Device) -> str {
+    dev.display_name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Minimal streaming JSON writer
+// ---------------------------------------------------------------------------
+
+priv struct JsonWriter {
+    buf: std.bytes.Bytes
+    comma: bool
+}
+
+priv fn jw_new() -> JsonWriter {
+    JsonWriter { buf: std.bytes.Bytes.with_capacity(512), comma: false }
+}
+
+priv fn jw_sep(mut w: JsonWriter) {
+    if w.comma {
+        w.buf.push_byte(',')
+    }
+    w.comma = false
+}
+
+priv fn jw_key(mut w: JsonWriter, key: str) {
+    jw_sep(mut w)
+    std.json.push_str(mut w.buf, key)
+    w.buf.push_byte(':')
+}
+
+priv fn jw_begin_obj(mut w: JsonWriter) {
+    w.buf.push_byte('{')
+    w.comma = false
+}
+
+priv fn jw_end_obj(mut w: JsonWriter) {
+    w.buf.push_byte('}')
+    w.comma = true
+}
+
+priv fn jw_begin_arr(mut w: JsonWriter) {
+    w.buf.push_byte('[')
+    w.comma = false
+}
+
+priv fn jw_end_arr(mut w: JsonWriter) {
+    w.buf.push_byte(']')
+    w.comma = true
+}
+
+priv fn jw_str(mut w: JsonWriter, s: str) {
+    jw_sep(mut w)
+    std.json.push_str(mut w.buf, s)
+    w.comma = true
+}
+
+priv fn jw_u64(mut w: JsonWriter, x: u64) {
+    jw_sep(mut w)
+    w.buf.push_u64(x)
+    w.comma = true
+}
+
+priv fn jw_i64(mut w: JsonWriter, x: i64) {
+    jw_sep(mut w)
+    w.buf.push_i64(x)
+    w.comma = true
+}
+
+priv fn jw_bool(mut w: JsonWriter, x: bool) {
+    jw_sep(mut w)
+    w.buf.push_str(if x { "true" } else { "false" })
+    w.comma = true
+}
+
+priv fn jw_f64(mut w: JsonWriter, x: f64) {
+    jw_sep(mut w)
+    let s = ""
+    s.push_f64_shortest(x)
+    w.buf.push_str(s)
+    w.comma = true
+}
+
+priv fn jw_raw(mut w: JsonWriter, raw: str) {
+    jw_sep(mut w)
+    w.buf.push_str(raw)
+    w.comma = true
+}
+
+priv fn jw_field_str(mut w: JsonWriter, key: str, v: str) {
+    jw_key(mut w, key)
+    jw_str(mut w, v)
+}
+
+priv fn jw_field_u64(mut w: JsonWriter, key: str, v: u64) {
+    jw_key(mut w, key)
+    jw_u64(mut w, v)
+}
+
+priv fn jw_field_i64(mut w: JsonWriter, key: str, v: i64) {
+    jw_key(mut w, key)
+    jw_i64(mut w, v)
+}
+
+priv fn jw_field_bool(mut w: JsonWriter, key: str, v: bool) {
+    jw_key(mut w, key)
+    jw_bool(mut w, v)
+}
+
+priv fn jw_field_f64(mut w: JsonWriter, key: str, v: f64) {
+    jw_key(mut w, key)
+    jw_f64(mut w, v)
+}
+
+priv fn jw_field_raw(mut w: JsonWriter, key: str, raw: str) {
+    jw_key(mut w, key)
+    jw_raw(mut w, raw)
+}
+
+priv fn jw_finish(move w: JsonWriter) -> str {
+    w.buf.to_str() ?? "{}"
+}
+
+priv fn jw_arr_str(mut w: JsonWriter, s: str) {
+    jw_sep(mut w)
+    jw_str(mut w, s)
+}
+
+// ---------------------------------------------------------------------------
+// JSON document field readers
+// ---------------------------------------------------------------------------
+
+priv fn node_bool(n: std.json.DocNode, key: str) -> Option<bool> {
+    if n.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+        if v.as_u64() is .Some(x) {
+            return .Some(x != 0)
+        }
+        if v.as_i64() is .Some(x) {
+            return .Some(x != 0)
+        }
+        if v.as_str() is .Some(s) {
+            if s == "true" || s == "1" {
+                return .Some(true)
+            }
+            if s == "false" || s == "0" {
+                return .Some(false)
+            }
+        }
+    }
+    .None
+}
+
+priv fn node_u64(n: std.json.DocNode, key: str) -> Option<u64> {
+    if n.get(key) is .Some(v) {
+        if v.as_u64() is .Some(x) {
+            return .Some(x)
+        }
+        if v.as_i64() is .Some(x) && x >= 0 {
+            return .Some(x.to_u64())
+        }
+        if v.as_f64() is .Some(x) && x >= 0.0 {
+            return .Some(x.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn node_f64(n: std.json.DocNode, key: str) -> Option<f64> {
+    if n.get(key) is .Some(v) {
+        if v.as_f64() is .Some(x) {
+            return .Some(x)
+        }
+        if v.as_u64() is .Some(x) {
+            return .Some(x.to_f64())
+        }
+        if v.as_i64() is .Some(x) {
+            return .Some(x.to_f64())
+        }
+    }
+    .None
+}
+
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire documents
+// ---------------------------------------------------------------------------
+
+priv fn jw_features(mut w: JsonWriter, kind: DeviceKind) {
+    jw_key(mut w, "features")
+    jw_begin_arr(mut w)
+    jw_arr_str(mut w, "lights")
+    jw_arr_str(mut w, "cct")
+    if kind is .LightStripPro {
+        jw_arr_str(mut w, "hsv")
+    }
+    jw_arr_str(mut w, "identify")
+    if kind is .KeyLightMini {
+        jw_arr_str(mut w, "battery")
+    }
+    if kind is .KeyLightMk2 || kind is .KeyLightNeo {
+        jw_arr_str(mut w, "remoteControl")
+    }
+    if kind is .KeyLightNeo {
+        jw_arr_str(mut w, "ledIndicator")
+    }
+    jw_arr_str(mut w, "wifi")
+    jw_end_arr(mut w)
+}
+
+/// `GET /elgato/accessory-info` body for one device.
+pub fn accessory_info_json(dev: Device) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_field_str(mut w, "productName", dev.product_name)
+    jw_field_u64(mut w, "hardwareBoardType", dev.board_type)
+    jw_field_u64(mut w, "firmwareBuildNumber", dev.firmware_build)
+    jw_field_str(mut w, "firmwareVersion", dev.firmware_version)
+    jw_field_str(mut w, "serialNumber", dev.serial)
+    jw_field_str(mut w, "displayName", dev.display_name)
+    jw_features(mut w, dev.kind)
+    jw_field_u64(mut w, "ledCount", dev.led_count)
+    jw_key(mut w, "wifi-info")
+    jw_begin_obj(mut w)
+    jw_field_str(mut w, "ssid", "Studio WiFi")
+    jw_field_i64(mut w, "rssi", dev.rssi)
+    jw_field_str(mut w, "bssid", "00:11:22:33:44:55")
+    jw_field_u64(mut w, "channel", 36u64)
+    jw_field_bool(mut w, "connected", true)
+    jw_end_obj(mut w)
+    if dev.kind is .KeyLightMk2 || dev.kind is .KeyLightNeo {
+        jw_key(mut w, "bt-info")
+        jw_begin_obj(mut w)
+        jw_field_bool(mut w, "enabled", dev.remote_control_enabled)
+        jw_field_str(mut w, "address", dev.id)
+        jw_field_str(mut w, "name", dev.display_name)
+        jw_end_obj(mut w)
+    }
+    if dev.kind is .KeyLightNeo {
+        jw_key(mut w, "power-info")
+        jw_begin_obj(mut w)
+        jw_field_u64(mut w, "operationMode", dev.operation_mode)
+        jw_field_u64(mut w, "maximumBrightness", dev.max_brightness)
+        jw_end_obj(mut w)
+    }
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+priv fn jw_light_obj(mut w: JsonWriter, dev: Device) {
+    jw_begin_obj(mut w)
+    jw_field_u64(mut w, "on", if dev.on { 1 } else { 0 })
+    jw_field_u64(mut w, "brightness", dev.brightness)
+    if dev.kind is .LightStripPro && dev.color_mode is .Hsv {
+        jw_field_f64(mut w, "hue", dev.hue)
+        jw_field_f64(mut w, "saturation", dev.saturation)
+    } else {
+        jw_field_u64(mut w, "temperature", dev.temperature)
+    }
+    jw_end_obj(mut w)
+}
+
+/// `GET/PUT /elgato/lights` body for one device.
+pub fn lights_json(dev: Device) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_field_u64(mut w, "numberOfLights", 1)
+    jw_key(mut w, "lights")
+    jw_begin_arr(mut w)
+    jw_light_obj(mut w, dev)
+    jw_end_arr(mut w)
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+priv fn jw_common_settings(mut w: JsonWriter, dev: Device) {
+    jw_field_u64(mut w, "powerOnBehavior", dev.power_on_behavior)
+    jw_field_u64(mut w, "powerOnBrightness", dev.power_on_brightness)
+    jw_field_u64(mut w, "powerOnTemperature", dev.power_on_temperature)
+    jw_field_u64(mut w, "switchOnDurationMs", dev.switch_on_ms)
+    jw_field_u64(mut w, "switchOffDurationMs", dev.switch_off_ms)
+    jw_field_u64(mut w, "colorChangeDurationMs", dev.color_change_ms)
+}
+
+/// `GET/PUT /elgato/lights/settings` body for one device.
+pub fn settings_json(dev: Device) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_common_settings(mut w, dev)
+    if dev.kind is .KeyLightMini {
+        jw_key(mut w, "battery")
+        jw_begin_obj(mut w)
+        jw_field_bool(mut w, "energySaving", dev.battery_energy_saving)
+        jw_field_bool(mut w, "bypass", dev.battery_bypass)
+        jw_end_obj(mut w)
+    }
+    if dev.kind is .KeyLightNeo {
+        jw_key(mut w, "ledIndicator")
+        jw_begin_obj(mut w)
+        jw_key(mut w, "wifi")
+        jw_begin_obj(mut w)
+        jw_field_u64(mut w, "brightness", dev.led_wifi_brightness)
+        jw_end_obj(mut w)
+        jw_end_obj(mut w)
+    }
+    if dev.kind is .KeyLightMk2 || dev.kind is .KeyLightNeo {
+        jw_key(mut w, "remoteControl")
+        jw_begin_obj(mut w)
+        jw_field_bool(mut w, "enabled", dev.remote_control_enabled)
+        jw_end_obj(mut w)
+    }
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+/// `GET /elgato/battery-info` body for the Key Light Mini.
+pub fn battery_info_json(dev: Device) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_field_u64(mut w, "powerSource", dev.battery_power_source)
+    jw_field_f64(mut w, "level", dev.battery_level)
+    jw_field_u64(mut w, "status", dev.battery_status)
+    jw_field_u64(mut w, "currentBatteryVoltage", dev.battery_voltage_mv)
+    jw_field_u64(mut w, "inputChargeVoltage", dev.input_charge_voltage_mv)
+    jw_field_u64(mut w, "inputChargeCurrent", dev.input_charge_current_ma)
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+/// `GET /_sim/stats` body.
+pub fn stats_json(dev: Device) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_field_u64(mut w, "reads", dev.reads)
+    jw_field_u64(mut w, "writes", dev.writes)
+    jw_field_u64(mut w, "identifies", dev.identifies)
+    jw_field_bool(mut w, "online", dev.online)
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+/// JSON endpoints manifest listing every simulated device.
+pub fn manifest_json(config: SimConfig, devices: Vec<Device>) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_field_str(mut w, "tool", "gaffer-sim")
+    jw_field_str(mut w, "preset", match config.preset {
+        .Minimal => "minimal",
+        .Desk => "desk",
+        .Full => "full",
+    })
+    jw_field_u64(mut w, "base_port", config.base_port.to_u64())
+    jw_field_u64(mut w, "mdns_port", config.mdns_port.to_u64())
+    jw_key(mut w, "devices")
+    jw_begin_arr(mut w)
+    for dev in devices {
+        jw_sep(mut w)
+        jw_begin_obj(mut w)
+        jw_field_str(mut w, "id", dev.id)
+        jw_field_str(mut w, "name", dev.display_name)
+        jw_field_u64(mut w, "board_type", dev.board_type)
+        jw_field_str(mut w, "addr", "127.0.0.1")
+        jw_field_u64(mut w, "port", dev.port.to_u64())
+        jw_field_str(mut w, "model", dev.md)
+        jw_field_str(mut w, "product_name", dev.product_name)
+        jw_field_str(mut w, "firmware", dev.firmware_version)
+        jw_field_str(mut w, "kind", kind_name(dev.kind))
+        jw_end_obj(mut w)
+    }
+    jw_end_arr(mut w)
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+// ---------------------------------------------------------------------------
+// JSON body application
+// ---------------------------------------------------------------------------
+
+priv fn apply_light_node(mut dev: Device, node: std.json.DocNode) {
+    if node_bool(node, "on") is .Some(v) {
+        dev.on = v
+    }
+    if node_u64(node, "brightness") is .Some(v) {
+        dev.brightness = clamp_u64(v, 0, 100)
+    }
+    let hue_opt = node_f64(node, "hue")
+    let sat_opt = node_f64(node, "saturation")
+    let temp_opt = node_u64(node, "temperature")
+    if dev.kind is .LightStripPro && (hue_opt.is_some() || sat_opt.is_some()) {
+        dev.color_mode = .Hsv
+        if hue_opt is .Some(v) {
+            dev.hue = clamp_f64(v, 0.0, 360.0)
+        }
+        if sat_opt is .Some(v) {
+            dev.saturation = clamp_f64(v, 0.0, 100.0)
+        }
+        if temp_opt is .Some(t) {
+            dev.temperature = clamp_u64(t, 143, 344)
+        }
+    } else if temp_opt is .Some(t) {
+        dev.temperature = clamp_u64(t, 143, 344)
+        if dev.kind is .LightStripPro {
+            dev.color_mode = .Cct
+        }
+    }
+}
+
+/// Apply a `/elgato/lights`-shaped JSON body to `dev`.
+pub fn apply_lights_json(mut dev: Device, body: str) -> LightsApply {
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => return .Invalid }
+    let root = doc.root()
+    let node = if root.get("lights") is .Some(ls) {
+        if ls.at(0) is .Some(first) { first } else { root }
+    } else {
+        root
+    }
+    apply_light_node(mut dev, node)
+    .Accepted
+}
+
+/// Apply a `/elgato/lights/settings`-shaped JSON body to `dev`.
+pub fn apply_settings_json(mut dev: Device, body: str) -> SettingsApply {
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => return .Invalid }
+    let root = doc.root()
+    if dev.kind is .KeyLightMini {
+        let requested = if root.get("battery") is .Some(b) {
+            node_bool(b, "bypass")
+        } else {
+            node_bool(root, "bypass")
+        }
+        if requested is .Some(true) && dev.battery_power_source == 2 {
+            return .Rejected
+        }
+    }
+    if node_u64(root, "powerOnBehavior") is .Some(v) {
+        dev.power_on_behavior = v
+    }
+    if node_u64(root, "powerOnBrightness") is .Some(v) {
+        dev.power_on_brightness = clamp_u64(v, 0, 100)
+    }
+    if node_u64(root, "powerOnTemperature") is .Some(v) {
+        dev.power_on_temperature = clamp_u64(v, 143, 344)
+    }
+    if node_u64(root, "switchOnDurationMs") is .Some(v) {
+        dev.switch_on_ms = v
+    }
+    if node_u64(root, "switchOffDurationMs") is .Some(v) {
+        dev.switch_off_ms = v
+    }
+    if node_u64(root, "colorChangeDurationMs") is .Some(v) {
+        dev.color_change_ms = v
+    }
+    if root.get("battery") is .Some(b) {
+        if b.get("energySaving") is .Some(es) && es.is_object() {
+            if node_bool(es, "enable") is .Some(v) {
+                dev.battery_energy_saving = v
+            }
+        } else if node_bool(b, "energySaving") is .Some(v) {
+            dev.battery_energy_saving = v
+        }
+        if node_bool(b, "bypass") is .Some(v) {
+            dev.battery_bypass = v
+        }
+    }
+    if root.get("ledIndicator") is .Some(li) {
+        if li.get("wifi") is .Some(wifi) {
+            if node_u64(wifi, "brightness") is .Some(v) {
+                dev.led_wifi_brightness = clamp_u64(v, 0, 100)
+            }
+        }
+    }
+    if root.get("remoteControl") is .Some(rc) {
+        if node_bool(rc, "enabled") is .Some(v) {
+            dev.remote_control_enabled = v
+        }
+    }
+    .Accepted
+}
+
+/// Apply a `PUT /_sim/battery` body to a Key Light Mini.
+pub fn apply_battery_json(mut dev: Device, body: str) -> bool {
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if node_u64(root, "powerSource") is .Some(v) {
+        dev.battery_power_source = v
+    }
+    if node_f64(root, "level") is .Some(v) {
+        dev.battery_level = clamp_f64(v, 0.0, 100.0)
+    }
+    if node_u64(root, "status") is .Some(v) {
+        dev.battery_status = v
+    }
+    if node_u64(root, "currentBatteryVoltage") is .Some(v) {
+        dev.battery_voltage_mv = v
+    }
+    if node_u64(root, "inputChargeVoltage") is .Some(v) {
+        dev.input_charge_voltage_mv = v
+    }
+    if node_u64(root, "inputChargeCurrent") is .Some(v) {
+        dev.input_charge_current_ma = v
+    }
+    true
+}
+
+/// Apply a `PUT /_sim/external` body (raw light fields or a lights wrapper).
+pub fn apply_external_json(mut dev: Device, body: str) -> bool {
+    if apply_lights_json(mut dev, body) is .Accepted {
+        true
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSONL write log helpers
+// ---------------------------------------------------------------------------
+
+priv fn log_line_begin(mut w: JsonWriter, state: SimState, dev: Device) needs { std.sys.Clock } {
+    jw_begin_obj(mut w)
+    let now = std.sys.Clock.now()
+    let elapsed = if now > state.start_ns { now - state.start_ns } else { 0 }
+    let secs = elapsed.to_f64() / 1000000000.0
+    let t = ""
+    t.push("${std.text.fmt_f64_fixed(secs, 3)}")
+    jw_field_raw(mut w, "t", t)
+    jw_field_str(mut w, "lamp", lamp_tag(dev))
+}
+
+priv fn append_log(state: SimState, line: str) -> bool needs { std.sys.Fs } {
+    if state.log_path.is_empty() {
+        return true
+    }
+    try {
+        let fd = std.sys.Fs.open(state.log_path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn log_read_event(state: SimState, dev: Device) needs { std.sys.Fs, std.sys.Clock } {
+    let w = jw_new()
+    log_line_begin(mut w, state, dev)
+    jw_field_bool(mut w, "read", true)
+    jw_end_obj(mut w)
+    let _ = append_log(state, jw_finish(move w))
+}
+
+priv fn log_write_event(state: SimState, dev: Device) needs { std.sys.Fs, std.sys.Clock } {
+    let w = jw_new()
+    log_line_begin(mut w, state, dev)
+    jw_field_u64(mut w, "on", if dev.on { 1 } else { 0 })
+    jw_field_u64(mut w, "brightness", dev.brightness)
+    if dev.kind is .LightStripPro && dev.color_mode is .Hsv {
+        jw_field_f64(mut w, "hue", dev.hue)
+        jw_field_f64(mut w, "saturation", dev.saturation)
+    } else {
+        jw_field_u64(mut w, "temperature", dev.temperature)
+    }
+    jw_end_obj(mut w)
+    let _ = append_log(state, jw_finish(move w))
+}
+
+priv fn log_identify_event(state: SimState, dev: Device) needs { std.sys.Fs, std.sys.Clock } {
+    let w = jw_new()
+    log_line_begin(mut w, state, dev)
+    jw_field_bool(mut w, "identify", true)
+    jw_end_obj(mut w)
+    let _ = append_log(state, jw_finish(move w))
+}
+
+/// Error JSON with one `errors` entry.
+pub fn errors_json(code: str, message: str) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_key(mut w, "errors")
+    jw_begin_arr(mut w)
+    jw_begin_obj(mut w)
+    jw_field_str(mut w, "code", code)
+    jw_field_str(mut w, "message", message)
+    jw_end_obj(mut w)
+    jw_end_arr(mut w)
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+/// A one-key JSON object such as `{"error":"..."}` or `{"online":true}`.
+pub fn error_json(message: str) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_field_str(mut w, "error", message)
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}
+
+/// `{"online":bool}` control reply.
+pub fn online_json(online: bool) -> str {
+    let w = jw_new()
+    jw_begin_obj(mut w)
+    jw_field_bool(mut w, "online", online)
+    jw_end_obj(mut w)
+    jw_finish(move w)
+}

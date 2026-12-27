@@ -1,0 +1,262 @@
+namespace gaffer.ipc
+
+// Wire DTOs shared by the daemon and every client.
+
+/// A gang as a client reads it.
+@derive(Eq, Show, std.Json)
+pub struct GangView {
+    pub mode: str,
+    pub reference: str,
+    pub members: Vec<gaffer.core.link.LinkOffset>
+}
+
+/// This lamp's brightness offset in the gang, or 0 if it is not a member.
+pub fn GangView.offset_of(g: GangView, id: str) -> i32 {
+    for i in 0..g.members.len() {
+        if g.members[i].id == id {
+            return g.members[i].offset
+        }
+    }
+    0
+}
+
+/// One light, including the group pseudo-light, as the daemon sees it.
+@derive(Eq, Show, std.Json)
+pub struct LightView {
+    pub id: str,
+    pub name: str,
+    pub device_name: str,
+    pub model: str,
+    pub firmware: str,
+    pub firmware_build: u32,
+    pub serial_number: str,
+    pub address: str,
+    pub board_type: u16,
+    pub kind: gaffer.core.accessory.AccessoryKind,
+    pub capabilities: gaffer.core.accessory.Capabilities,
+    pub online: bool,
+    pub online_count: u32,
+    pub state: gaffer.core.state.LightState,
+    pub reported: Option<gaffer.core.state.LightState> = .None,
+    pub last_error: str,
+    pub hidden: bool,
+    pub is_group: bool,
+    pub led_count: u32,
+    pub gang: Option<GangView>,
+    pub wifi: Option<gaffer.core.settings.WifiInfo>,
+    pub battery: Option<gaffer.core.settings.BatteryInfo>,
+    pub power_info: Option<gaffer.core.settings.PowerInfo>,
+    pub remote_info: Option<gaffer.core.settings.RemoteInfo>,
+    pub settings: Option<gaffer.core.settings.LightSettings>
+}
+
+/// The group placeholder used before any lights are known.
+pub fn LightView.empty_group() -> LightView {
+    LightView {
+        id: "",
+        name: "All Lights",
+        device_name: "",
+        model: "",
+        firmware: "",
+        firmware_build: 0,
+        serial_number: "",
+        address: "",
+        board_type: 0,
+        kind: .Unknown,
+        capabilities: gaffer.core.accessory.capabilities_for_board(0),
+        online: false,
+        online_count: 0,
+        state: gaffer.core.state.LightState.default(),
+        last_error: "",
+        hidden: false,
+        is_group: true,
+        led_count: 0,
+        gang: .None,
+        wifi: .None,
+        battery: .None,
+        power_info: .None,
+        remote_info: .None,
+        settings: .None
+    }
+}
+
+/// One-word state summary for panels and status lines.
+pub fn LightView.state_word(l: LightView) -> str {
+    if !l.online {
+        "offline"
+    } else if l.state.on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// One lamp's look inside a scene, for drawing a miniature swatch bar.
+@derive(Eq, Show, std.Json)
+pub struct SceneSwatch {
+    pub id: str,
+    pub on: bool,
+    pub brightness: u8,
+    pub kelvin: u16,
+    pub color_mode: gaffer.core.state.ColorMode,
+    pub hue: u16,
+    pub saturation: u8,
+    pub gang_group: i32
+}
+
+/// A saved scene's preview metadata.
+@derive(Eq, Show, std.Json)
+pub struct ScenePreview {
+    pub name: str,
+    pub swatches: Vec<SceneSwatch>,
+    pub active: bool,
+    pub drifted: bool
+}
+
+/// A whole-desk snapshot, pushed on subscribe and returned by mutations.
+@derive(Eq, Show, std.Json)
+pub struct DeskSnapshot {
+    pub version: str,
+    pub build_id: str,
+    pub protocol_version: u32,
+    pub pid: i32,
+    pub platform: str,
+    pub lights: Vec<LightView>,
+    pub group: LightView,
+    pub links: Vec<GangView>,
+    pub scenes: Vec<str>,
+    pub scene_previews: Vec<ScenePreview> = [],
+    pub options: gaffer.core.hand.Options,
+    pub light_count: u32,
+    pub online_count: u32,
+    pub revision: u64
+}
+
+/// An empty desk, suitable for placing an all-offline placeholder.
+pub fn DeskSnapshot.empty() -> DeskSnapshot {
+    DeskSnapshot {
+        version: "",
+        build_id: "",
+        protocol_version: PROTOCOL_VERSION,
+        pid: 0,
+        platform: platform_name(),
+        lights: [],
+        group: LightView.empty_group(),
+        links: [],
+        scenes: [],
+        scene_previews: [],
+        options: gaffer.core.hand.Options.default(),
+        light_count: 0,
+        online_count: 0,
+        revision: 0
+    }
+}
+
+/// Every request a client can send.
+@derive(Eq, Show, std.Json)
+pub enum Request {
+    Ping,
+    GetVersion,
+    GetDesk { pub include_hidden: bool },
+    GetLight { pub selector: str },
+    SetState { pub selector: str, pub tokens: Vec<str> },
+    ApplyPatch { pub selector: str, pub patch: gaffer.core.state.StatePatch },
+    SetBrightnessAlone { pub id: str, pub brightness: u8 },
+    Identify { pub selector: str },
+    Rescan,
+    Refresh { pub selector: str },
+    Link { pub selectors: Vec<str>, pub mirror: bool },
+    Unlink { pub selector: str },
+    SetLinkMode { pub selector: str, pub mode: str },
+    SetLinkLevel { pub selector: str, pub level: i32 },
+    GetLinkLevel { pub selector: str },
+    SaveScene { pub name: str },
+    ApplyScene { pub name: str },
+    DeleteScene { pub name: str },
+    Back,
+    SetOption { pub name: str, pub on: bool },
+    GetSettings { pub selector: str },
+    UpdateSettings { pub selector: str, pub patch: gaffer.core.settings.SettingsPatch },
+    AddDevice { pub address: str, pub port: u16, pub name: Option<str> },
+    RemoveDevice { pub selector: str },
+    RenameDevice { pub selector: str, pub name: str },
+    SetHidden { pub selector: str, pub hidden: bool },
+    Subscribe,
+    Shutdown
+}
+
+/// A request tagged with a monotonically increasing correlation id.
+@derive(Eq, Show, std.Json)
+pub struct RequestEnvelope {
+    pub id: u64,
+    pub req: Request
+}
+
+/// A daemon version reply.
+@derive(Eq, Show, std.Json)
+pub struct VersionInfo {
+    pub version: str,
+    pub build_id: str,
+    pub protocol_version: u32,
+    pub pid: i32,
+    pub platform: str
+}
+
+/// The outcome of a `Back` request.
+@derive(Eq, Show, std.Json)
+pub struct BackOutcome {
+    pub moved: bool,
+    pub desk: DeskSnapshot
+}
+
+/// The payload of a successful response.
+@derive(Eq, Show, std.Json)
+pub enum ResponsePayload {
+    Pong,
+    Version { pub version: str, pub build_id: str, pub protocol_version: u32, pub pid: i32, pub platform: str },
+    Desk { pub desk: DeskSnapshot },
+    Light { pub light: LightView },
+    Matched { pub ids: Vec<str>, pub desk: DeskSnapshot },
+    LinkLevel { pub level: i32 },
+    BackResult { pub moved: bool, pub desk: DeskSnapshot },
+    Settings { pub id: str, pub settings: gaffer.core.settings.LightSettings },
+    Subscribed { pub desk: DeskSnapshot },
+    Unit
+}
+
+/// A correlated response; `ok == false` carries `error` instead of payload meaning.
+@derive(Eq, Show, std.Json)
+pub struct ResponseEnvelope {
+    pub id: u64,
+    pub ok: bool,
+    pub payload: ResponsePayload,
+    pub error: Option<str>
+}
+
+/// A successful response envelope.
+pub fn ResponseEnvelope.ok(id: u64, move payload: ResponsePayload) -> ResponseEnvelope {
+    ResponseEnvelope {
+        id: id,
+        ok: true,
+        payload: payload,
+        error: .None
+    }
+}
+
+/// A failed response envelope.
+pub fn ResponseEnvelope.err(id: u64, move message: str) -> ResponseEnvelope {
+    ResponseEnvelope {
+        id: id,
+        ok: false,
+        payload: .Unit,
+        error: .Some(message)
+    }
+}
+
+/// Unsolicited events pushed on a subscription stream.
+@derive(Eq, Show, std.Json)
+pub enum Event {
+    Snapshot { pub desk: DeskSnapshot },
+    Error { pub message: str },
+    Shutdown
+}

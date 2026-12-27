@@ -1,0 +1,170 @@
+namespace gaffer.mcp
+
+/// Session configuration with gaffer identity and instructions.
+pub fn server_config() -> mcp.Session.Config {
+    let config = mcp.Session.Config.new(SERVER_NAME.clone(), gaffer.core.VERSION.clone())
+    config.instructions = .Some(INSTRUCTIONS)
+    config
+}
+
+/// Build a ready-to-serve session over the catalog.
+pub fn new_session() -> mcp.Session fails { mcp.Error } {
+    let catalog = build_catalog()?
+    let config = server_config()
+    mcp.Session.new(move config, move catalog)?
+}
+
+priv fn connect_via_bus(
+    sock_path: str,
+) -> Result<gaffer.ipc.Client, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    match try gaffer.ipc.Client.connect_or_start(sock_path) {
+        .Ok(client) => .Ok(client),
+        .Err(e) => .Err(e.message()),
+    }
+}
+
+priv fn tool_via_socket(
+    sock_path: str,
+    name: str,
+    arguments_raw: str,
+) -> mcp.Tool.Result needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let client = match connect_via_bus(sock_path) {
+        .Ok(c) => c,
+        .Err(message) => return mcp.Tool.Result.error(message),
+    }
+    let out = dispatch(mut client, name, arguments_raw)
+    gaffer.ipc.Client.close(move client)
+    out
+}
+
+priv fn resource_via_socket(
+    sock_path: str,
+    uri: str,
+) -> Result<Vec<mcp.Resource.Contents>, jsonrpc.RpcError> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let client = match connect_via_bus(sock_path) {
+        .Ok(c) => c,
+        .Err(message) => return .Err(jsonrpc.RpcError.internal_error(message)),
+    }
+    let out = read_resource(mut client, uri)
+    gaffer.ipc.Client.close(move client)
+    out
+}
+
+/// Handle a session event using an already-connected IPC client (used by tests).
+priv fn serve_event_client(
+    mut session: mcp.Session,
+    move event: mcp.Event,
+    move client: gaffer.ipc.Client,
+) needs { std.sys.Net } {
+    match move event {
+        .CallTool(call) => {
+            let out = dispatch(mut client, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, move out)
+        }
+        .ReadResource(request) => {
+            let contents = read_resource(mut client, request.uri)
+            match move contents {
+                .Ok(items) => {
+                    let _ = session.reply_resource_contents(request.id, move items)
+                }
+                .Err(err) => {
+                    let _ = session.reply_error(request.id, move err)
+                }
+            }
+        }
+        .GetPrompt(prompt) => {
+            let id = prompt.id
+            match prompt_for(prompt.name, prompt.arguments) {
+                .Ok(result) => {
+                    let _ = session.reply_prompt(id, move result)
+                }
+                .Err(err) => {
+                    let _ = session.reply_error(id, move err)
+                }
+            }
+        }
+        .ListResources(request) => {
+            let page: mcp.Page<mcp.Resource> = mcp.Page { items: [] }
+            let _ = session.reply_resources(request.id, move page)
+        }
+        .ListPrompts(request) => {
+            let page: mcp.Page<mcp.Prompt> = mcp.Page { items: [] }
+            let _ = session.reply_prompts(request.id, move page)
+        }
+        .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
+    }
+    gaffer.ipc.Client.close(move client)
+}
+
+/// Handle a session event against the daemon socket, reconnecting per call.
+pub fn serve_event(
+    mut session: mcp.Session,
+    move event: mcp.Event,
+    sock_path: str,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    match move event {
+        .CallTool(call) => {
+            let out = tool_via_socket(sock_path, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, move out)
+        }
+        .ReadResource(request) => {
+            let contents = resource_via_socket(sock_path, request.uri)
+            match move contents {
+                .Ok(items) => {
+                    let _ = session.reply_resource_contents(request.id, move items)
+                }
+                .Err(err) => {
+                    let _ = session.reply_error(request.id, move err)
+                }
+            }
+        }
+        .GetPrompt(prompt) => {
+            let id = prompt.id
+            match prompt_for(prompt.name, prompt.arguments) {
+                .Ok(result) => {
+                    let _ = session.reply_prompt(id, move result)
+                }
+                .Err(err) => {
+                    let _ = session.reply_error(id, move err)
+                }
+            }
+        }
+        .ListResources(request) => {
+            let page: mcp.Page<mcp.Resource> = mcp.Page { items: [] }
+            let _ = session.reply_resources(request.id, move page)
+        }
+        .ListPrompts(request) => {
+            let page: mcp.Page<mcp.Prompt> = mcp.Page { items: [] }
+            let _ = session.reply_prompts(request.id, move page)
+        }
+        .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
+    }
+}

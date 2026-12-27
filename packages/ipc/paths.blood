@@ -1,0 +1,73 @@
+namespace gaffer.ipc
+
+/// Wire protocol revision carried by every DeskSnapshot and Version reply.
+pub const PROTOCOL_VERSION: u32 = 1
+
+/// Hard ceiling for one NDJSON line (4 MiB), newline excluded.
+pub const MAX_FRAME_BYTES: u64 = 4_194_304
+
+/// Normalised host platform name used on the wire.
+pub fn platform_name() -> str {
+    match std.os.target() {
+        .MacOs => "macos",
+        .Linux => "linux",
+        .Windows => "windows",
+        .Wasm => "other"
+    }
+}
+
+/// Where gafferd listens unless the caller overrides it.
+pub fn default_socket_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("GAFFER_SOCKET") {
+        .Some(v) => return v,
+        .None => ()
+    }
+    match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(xdg) => {
+            if xdg.starts_with("/") {
+                return "${xdg}/gaffer/gafferd.sock"
+            }
+        },
+        .None => ()
+    }
+    let uid: u32 = std.os.current_euid() ?? 0
+    "/tmp/gaffer-${uid}/gafferd.sock"
+}
+
+/// Create the directory that will hold `sock_path`, if it has one.
+pub fn ensure_socket_parent(sock_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(sock_path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match parent_opt {
+        .Some(dir) => {
+            if !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        },
+        .None => ()
+    }
+}
+
+/// Config file location following gafferd's rules.
+pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("GAFFER_CONFIG") {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+        .Some(xdg) => {
+            if xdg.starts_with("/") {
+                return .Some("${xdg}/gaffer/config.toml")
+            }
+        },
+        .None => ()
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => return .Some("${home}/.config/gaffer/config.toml"),
+        .None => ()
+    }
+    .None
+}

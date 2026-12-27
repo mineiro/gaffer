@@ -1,0 +1,347 @@
+namespace gaffer.core.units
+
+// Parsing the CLI's suffix-typed value tokens.
+
+/// One parsed value token.
+@derive(Copy, Eq, Show)
+pub enum Token {
+    Power { value: gaffer.core.state.Power },
+    Brightness { adjust: gaffer.core.state.Adjust },
+    Kelvin { adjust: gaffer.core.state.Adjust },
+    Hue { adjust: gaffer.core.state.Adjust },
+    Saturation { adjust: gaffer.core.state.Adjust },
+    HexColor { hue: u16, saturation: u8 },
+    Mode { mode: gaffer.core.state.ColorMode }
+}
+
+/// Why a value token could not be understood.
+@derive(Eq, Show)
+pub enum ParseError {
+    Empty,
+    NotANumber { token: str },
+    Ambiguous { token: str },
+    RelativeNeedsUnit { token: str },
+    OutOfRange { token: str, unit: str, min_val: i32, max_val: i32 },
+    Repeated { field: str },
+    InvalidColor { token: str }
+}
+
+/// A human-readable message for a parse error.
+pub fn ParseError.message(e: ParseError) -> str {
+    match e {
+        .Empty => "empty value"
+        .NotANumber { token } => "`${token}` is not a number"
+        .Ambiguous { token } => {
+            "`${token}` is neither a brightness (0-100) nor a colour temperature (2900-7000); add a `%` or `k` suffix"
+        }
+        .RelativeNeedsUnit { token } => {
+            "`${token}` needs a unit — did you mean `${token}%` or `${token}k`?"
+        }
+        .OutOfRange { token, unit, min_val, max_val } => {
+            "`${token}` is out of range; ${unit} must be ${min_val}-${max_val}"
+        }
+        .Repeated { field } => "${field} was given more than once"
+        .InvalidColor { token } => "`${token}` is not a valid hex colour (expected #RRGGBB)"
+    }
+}
+
+priv fn parse_i32_for(s: str, token: str) -> i32 fails { ParseError } {
+    std.num.parse_i32(s) catch {
+        _ => fail ParseError.NotANumber { token: token.clone() }
+    }
+}
+
+priv fn split_number(token: str, number: str) -> (i32, bool) fails { ParseError } {
+    let relative: bool = number.starts_with("+") || number.starts_with("-")
+    let value: i32 = parse_i32_for(number, token)?
+    (value, relative)
+}
+
+priv fn make_adjust(value: i32, relative: bool) -> gaffer.core.state.Adjust {
+    if relative {
+        .By { delta: value }
+    } else {
+        .Set { value: value }
+    }
+}
+
+priv fn check_range(
+    token: str,
+    unit: str,
+    value: i32,
+    min_val: i32,
+    max_val: i32,
+) -> () fails { ParseError } {
+    if value < min_val || value > max_val {
+        fail ParseError.OutOfRange {
+            token: token.clone(),
+            unit: unit.clone(),
+            min_val: min_val,
+            max_val: max_val
+        }
+    }
+}
+
+/// Parse a single value token such as `on`, `42%`, `4200k`, `+10%` or `#ff0000`.
+pub fn parse_token(raw: str) -> Token fails { ParseError } {
+    let token: str = raw.trim()
+    if token.is_empty() {
+        fail ParseError.Empty
+    }
+
+    let lower: str = std.text.lower(token)
+
+    if lower == "on" {
+        return Token.Power { value: .On }
+    }
+    if lower == "off" {
+        return Token.Power { value: .Off }
+    }
+    if lower == "toggle" {
+        return Token.Power { value: .Toggle }
+    }
+    if lower == "cct" {
+        return Token.Mode { mode: .Cct }
+    }
+    if lower == "hsv" {
+        return Token.Mode { mode: .Hsv }
+    }
+
+    if token.starts_with("#") {
+        let .Some(rgb) = gaffer.core.color.parse_hex_rgb(token) else {
+            fail ParseError.InvalidColor { token: token.clone() }
+        }
+        let hsv = gaffer.core.color.rgb_to_hsv(rgb)
+        return Token.HexColor { hue: hsv.hue, saturation: hsv.saturation }
+    }
+
+    if lower.starts_with("hue:") {
+        let body: view str = token[4..]
+        let pair = split_number(token, body)?
+        let value: i32 = pair.0
+        let relative: bool = pair.1
+        if !relative {
+            check_range(token, "hue", value, 0, 360)?
+        }
+        return Token.Hue { adjust: make_adjust(value, relative) }
+    }
+    if lower.starts_with("h:") {
+        let body: view str = token[2..]
+        let pair = split_number(token, body)?
+        let value: i32 = pair.0
+        let relative: bool = pair.1
+        if !relative {
+            check_range(token, "hue", value, 0, 360)?
+        }
+        return Token.Hue { adjust: make_adjust(value, relative) }
+    }
+    if lower.starts_with("sat:") {
+        let body: view str = token[4..]
+        let number: view str = if body.ends_with("%") {
+            body[.. body.len() - 1]
+        } else {
+            body
+        }
+        let pair = split_number(token, number)?
+        let value: i32 = pair.0
+        let relative: bool = pair.1
+        if !relative {
+            check_range(token, "saturation", value, 0, 100)?
+        }
+        return Token.Saturation { adjust: make_adjust(value, relative) }
+    }
+    if lower.starts_with("s:") {
+        let body: view str = token[2..]
+        let number: view str = if body.ends_with("%") {
+            body[.. body.len() - 1]
+        } else {
+            body
+        }
+        let pair = split_number(token, number)?
+        let value: i32 = pair.0
+        let relative: bool = pair.1
+        if !relative {
+            check_range(token, "saturation", value, 0, 100)?
+        }
+        return Token.Saturation { adjust: make_adjust(value, relative) }
+    }
+
+    if token.ends_with("%") {
+        let number: view str = token[.. token.len() - 1]
+        let pair = split_number(token, number)?
+        let value: i32 = pair.0
+        let relative: bool = pair.1
+        if !relative {
+            check_range(token, "brightness", value, 0, 100)?
+        }
+        return Token.Brightness { adjust: make_adjust(value, relative) }
+    }
+
+    if token.ends_with("k") || token.ends_with("K") {
+        let number: view str = token[.. token.len() - 1]
+        let pair = split_number(token, number)?
+        let value: i32 = pair.0
+        let relative: bool = pair.1
+        if !relative {
+            check_range(token, "colour temperature", value, 2900, 7000)?
+        }
+        return Token.Kelvin { adjust: make_adjust(value, relative) }
+    }
+
+    let pair = split_number(token, token)?
+    let value: i32 = pair.0
+    let relative: bool = pair.1
+    if relative {
+        fail ParseError.RelativeNeedsUnit { token: token.clone() }
+    }
+    if value >= 0 && value <= 100 {
+        .Brightness { adjust: .Set { value: value } }
+    } else if value >= 2900 && value <= 7000 {
+        .Kelvin { adjust: .Set { value: value } }
+    } else {
+        fail ParseError.Ambiguous { token: token.clone() }
+    }
+}
+
+/// Fold a sequence of value tokens into one patch.
+pub fn parse_patch(tokens: [str]) -> gaffer.core.state.StatePatch fails { ParseError } {
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch.empty()
+
+    for raw in tokens {
+        let token: Token = parse_token(raw)?
+        match token {
+            .Power { value } => {
+                if patch.power.is_some() {
+                    fail ParseError.Repeated { field: "power" }
+                }
+                patch.power = .Some(value)
+            }
+            .Brightness { adjust } => {
+                if patch.brightness.is_some() {
+                    fail ParseError.Repeated { field: "brightness" }
+                }
+                patch.brightness = .Some(adjust)
+            }
+            .Kelvin { adjust } => {
+                if patch.kelvin.is_some() {
+                    fail ParseError.Repeated { field: "colour temperature" }
+                }
+                patch.kelvin = .Some(adjust)
+            }
+            .Hue { adjust } => {
+                if patch.hue.is_some() {
+                    fail ParseError.Repeated { field: "hue" }
+                }
+                patch.hue = .Some(adjust)
+            }
+            .Saturation { adjust } => {
+                if patch.saturation.is_some() {
+                    fail ParseError.Repeated { field: "saturation" }
+                }
+                patch.saturation = .Some(adjust)
+            }
+            .HexColor { hue, saturation } => {
+                if patch.hue.is_some() {
+                    fail ParseError.Repeated { field: "hue" }
+                }
+                if patch.saturation.is_some() {
+                    fail ParseError.Repeated { field: "saturation" }
+                }
+                patch.hue = .Some(.Set { value: hue.to_i32() })
+                patch.saturation = .Some(.Set { value: saturation.to_i32() })
+            }
+            .Mode { mode } => {
+                if patch.color_mode.is_some() {
+                    fail ParseError.Repeated { field: "colour mode" }
+                }
+                patch.color_mode = .Some(mode)
+            }
+        }
+    }
+
+    patch
+}
+
+priv fn token_ok(raw: str) -> bool {
+    let _ = parse_token(raw) catch {
+        ParseError.Empty => return false
+        ParseError.NotANumber { .. } => return false
+        ParseError.Ambiguous { .. } => return false
+        ParseError.RelativeNeedsUnit { .. } => return false
+        ParseError.OutOfRange { .. } => return false
+        ParseError.Repeated { .. } => return false
+        ParseError.InvalidColor { .. } => return false
+    }
+    true
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c: u32 in s.chars() {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Does this argument look like a value (valid or a plausible typo), not a selector?
+pub fn looks_like_value(raw: str) -> bool {
+    let token: str = raw.trim()
+    if token.is_empty() {
+        return false
+    }
+    if token_ok(token) {
+        return true
+    }
+    if token.starts_with("+") || token.starts_with("-") || token.starts_with("#") {
+        return true
+    }
+    if token.len() >= 2 {
+        let last: u8 = token.byte(token.len() - 1)
+        let prev: u8 = token.byte(token.len() - 2)
+        let suffix: bool = last == '%' || last == 'k' || last == 'K'
+        let prev_ok: bool = (prev >= '0' && prev <= '9') || prev == '+' || prev == '-'
+        if suffix && prev_ok {
+            return true
+        }
+    }
+    let lower: str = std.text.lower(token)
+    if lower.starts_with("hue:")
+        || lower.starts_with("h:")
+        || lower.starts_with("sat:")
+        || lower.starts_with("s:")
+    {
+        return true
+    }
+    if is_ascii_digits(token) {
+        return true
+    }
+    false
+}
+
+/// The selector and value tokens split out of a command's argument list.
+@derive(Eq, Show)
+pub struct SplitArgs {
+    pub selector: str,
+    pub tokens: Vec<str>
+}
+
+/// Split command arguments into an optional selector and its value tokens.
+pub fn split_selector(args: [str]) -> SplitArgs {
+    let selector: str = ""
+    let picked: bool = false
+    let tokens: Vec<str> = []
+    for i in 0..args.len() {
+        let arg: str = args[i]
+        if !picked && !looks_like_value(arg) {
+            selector = arg.clone()
+            picked = true
+        } else {
+            tokens.push(arg.clone())
+        }
+    }
+    SplitArgs { selector: selector, tokens: tokens }
+}

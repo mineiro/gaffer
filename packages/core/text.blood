@@ -1,0 +1,90 @@
+namespace gaffer.core.text
+
+// Making untrusted device text safe to display.
+
+pub const MAX_DISPLAY_LEN: u64 = 128
+pub const MAX_ID_LEN: u64 = 128
+pub const MAX_SCENE_NAME: u64 = 64
+
+/// C0 controls, DEL, and C1 controls.
+pub fn is_control_scalar(c: u32) -> bool {
+    c <= 0x1F || c == 0x7F || (c >= 0x80 && c <= 0x9F)
+}
+
+/// Strip control characters, cap at 128 scalars, and trim.
+pub fn sanitize(raw: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for c: u32 in raw.chars() {
+        if count >= MAX_DISPLAY_LEN {
+            break
+        }
+        if !is_control_scalar(c) {
+            std.text.push_scalar(mut out, c)
+            count += 1
+        }
+    }
+    out.trim()
+}
+
+/// Reduce a device id to alphanumerics only, upper-cased, capped at 128 chars.
+pub fn normalize_id(raw: str) -> Option<str> {
+    let out: str = ""
+    let count: u64 = 0
+    for c: u32 in raw.chars() {
+        if count >= MAX_ID_LEN {
+            break
+        }
+        if c < 128 {
+            let b: u8 = c.to_u8()
+            if std.text.is_ascii_alnum(b) {
+                let up: u8 = if std.text.is_ascii_lower(b) {
+                    std.text.ascii_upper(b)
+                } else {
+                    b
+                }
+                std.text.push_scalar(mut out, up.to_u32())
+                count += 1
+            }
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+priv fn hex4(v: u32) -> str {
+    let out: str = ""
+    let digits: str = "0123456789ABCDEF"
+    let shift: i32 = 12
+    loop (i: i32 = 0) {
+        if i >= 4 {
+            break out
+        }
+        let nibble: u32 = (v >> (shift - i * 4).to_u32()) & 0xF
+        let c: u32 = digits.byte(nibble.to_u64()).to_u32()
+        std.text.push_scalar(mut out, c)
+        continue(i + 1)
+    }
+}
+
+/// Validate a scene name: trimmed, non-empty, at most 64 scalars, no controls.
+pub fn validate_scene_name(raw: str) -> Result<str, str> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("scene name must not be empty")
+    }
+    let count: u64 = 0
+    for c: u32 in trimmed.chars() {
+        if is_control_scalar(c) {
+            return .Err("scene name contains a control character: U+${hex4(c)}")
+        }
+        count += 1
+        if count > MAX_SCENE_NAME {
+            return .Err("scene name is too long (maximum 64 characters)")
+        }
+    }
+    .Ok(trimmed)
+}

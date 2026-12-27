@@ -1,0 +1,723 @@
+namespace gaffer.gui
+
+// Pure canvas painters for the single-canvas desk. Every slider shares one track geometry,
+// one well, and one 17pt solid white macOS thumb; fader fills always use the lamp's emitted
+// color. The brand mark mirrors the Icon v3 45° studio fresnel on twilight blue.
+
+/// Shared slider geometry: one 20pt capsule track and one 17pt solid white knob for every fader.
+pub const SLIDER_TRACK_H: f32 = 20.0
+pub const SLIDER_TRACK_R: f32 = 10.0
+pub const SLIDER_THUMB_R: f32 = 8.5
+/// Widget height: 20pt track centered in 30pt hit area; 42pt for gang faders with top flags.
+pub const SLIDER_H: f32 = 30.0
+pub const SLIDER_GANG_H: f32 = 42.0
+pub const SLIDER_GANG_TOP_PAD: f32 = 12.0
+
+priv fn ink_line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: ui.Color) {
+    c.line(
+        ui.canvas.Pt.new(x0, y0),
+        ui.canvas.Pt.new(x1, y1),
+        ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND },
+    )
+}
+
+priv fn fill_tri(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ink: ui.Color) {
+    c.tri_solid(
+        ui.canvas.Pt.new(ax, ay),
+        ui.canvas.Pt.new(bx, by),
+        ui.canvas.Pt.new(cx, cy),
+        ink,
+        0u32,
+    )
+}
+
+/// Stroke-domain circle built from a round-capped micro-segment, so it layers with other strokes.
+priv fn round_dot(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    if !(r > 0.0) {
+        return
+    }
+    ink_line(mut c, cx - 0.02, cy, cx + 0.02, cy, r * 2.0, ink)
+}
+
+priv fn round_hbar(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if !(w > 0.0) || !(h > 0.0) {
+        return
+    }
+    if w <= h {
+        round_dot(mut c, x + w * 0.5, y + h * 0.5, w * 0.5, ink)
+        return
+    }
+    let cy = y + h * 0.5
+    ink_line(mut c, x + h * 0.5, cy, x + w - h * 0.5, cy, h, ink)
+}
+
+/// Shared recessed capsule well with a neutral 1px rim and inner shadow.
+/// Uses `p.slider_well` so Light Mode keeps high contrast (~4.8:1) behind pale warm/daylight fills.
+priv fn paint_slider_well(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    p: Look,
+) {
+    round_hbar(mut c, x, y, w, h, p.hairline)
+    round_hbar(mut c, x + 1.0, y + 1.0, w - 2.0, h - 2.0, p.slider_well)
+    let cap_r: f32 = (h - 2.0) * 0.5
+    ink_line(
+        mut c,
+        x + 1.0 + cap_r,
+        y + 2.5,
+        x + w - 1.0 - cap_r,
+        y + 2.5,
+        1.0,
+        p.shadow.with_alpha(if p.dark { 0.42 } else { 0.24 }),
+    )
+    ink_line(
+        mut c,
+        x + 1.0 + cap_r,
+        y + h - 2.3,
+        x + w - 1.0 - cap_r,
+        y + h - 2.3,
+        1.0,
+        ui.Color.from_rgb(0xFFFFFFu32, if p.dark { 0.06 } else { 0.14 }),
+    )
+}
+
+/// One solid white macOS Control Center knob: soft shadow, crisp neutral rim, full circle body.
+priv fn paint_round_thumb(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, p: Look) {
+    let sh: f32 = if p.dark { 0.32 } else { 0.26 }
+    round_dot(mut c, cx, cy + 1.2, r + 0.85, p.shadow.with_alpha(sh * 0.55))
+    round_dot(mut c, cx, cy + 0.35, r + 0.45, p.shadow.with_alpha(sh))
+    round_dot(mut c, cx, cy, r, ui.Color.from_rgb(0xFFFFFFu32, 1.0))
+    let rim_a: f32 = if p.dark { 0.22 } else { 0.28 }
+    c.arc(
+        ui.canvas.Pt.new(cx, cy),
+        r - 0.42,
+        0.0,
+        6.2831855,
+        ui.canvas.StrokeStyle {
+            width: 0.85
+            ink: ui.Color.from_rgb(0x000000u32, rim_a)
+            caps: ui.CAP_ROUND
+        },
+    )
+}
+
+/// The one shared slider thumb used by Brightness, Kelvin, Hue and Saturation.
+pub fn paint_slider_thumb(mut c: ui.canvas.Ctx, cx: f32, cy: f32, p: Look) {
+    paint_round_thumb(mut c, cx, cy, SLIDER_THUMB_R, p)
+}
+
+/// Unified thumb centre for a track at `track_x`/`track_w` and 0..1 `ratio`.
+pub fn slider_thumb_x(track_x: f32, track_w: f32, raw_ratio: f32) -> f32 {
+    let inner_x: f32 = track_x + 1.0
+    let inner_w: f32 = track_w - 2.0
+    let travel: f32 = std.num.max<f32>(0.0, inner_w - 2.0 * SLIDER_THUMB_R - 2.0)
+    inner_x + 1.0 + SLIDER_THUMB_R + travel * ui.clamp01(raw_ratio)
+}
+
+priv fn paint_member_diamond(mut c: ui.canvas.Ctx, cx: f32, cy: f32, ink: ui.Color) {
+    let r: f32 = 2.0
+    fill_tri(mut c, cx, cy - r, cx + r, cy, cx, cy + r, ink)
+    fill_tri(mut c, cx, cy - r, cx, cy + r, cx - r, cy, ink)
+}
+
+/// Apple Control Center–caliber capsule brightness fader. `fill` is the lamp's live emitted color.
+/// Pass `top_pad > 0` for gang faders to seat the track cleanly beneath top lettered flags,
+/// and `confirmed` when hardware-reported brightness lags desired brightness during a fade.
+pub fn paint_fader_ex(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    top_pad: f32,
+    raw_ratio: f32,
+    confirmed: Option<f32>,
+    fill: ui.Color,
+    p: Look,
+    lit: bool,
+    members: Vec<f32>,
+) {
+    let ratio: f32 = ui.clamp01(raw_ratio)
+    if !(w > 23.0) || !(h >= SLIDER_TRACK_H + top_pad) {
+        return
+    }
+    let track_x: f32 = 1.0
+    let track_y: f32 = top_pad + (h - top_pad - SLIDER_TRACK_H) * 0.5
+    let track_w: f32 = w - 2.0
+    let track_h: f32 = SLIDER_TRACK_H
+    paint_slider_well(mut c, track_x, track_y, track_w, track_h, p)
+    let inner_x: f32 = track_x + 1.0
+    let inner_y: f32 = track_y + 1.0
+    let inner_w: f32 = track_w - 2.0
+    let inner_h: f32 = track_h - 2.0
+    let tx: f32 = slider_thumb_x(track_x, track_w, ratio)
+    let cy: f32 = track_y + track_h * 0.5
+    // Luminous emitted-light fill seated inside the capsule, ending under the thumb.
+    if ratio > 0.002 {
+        let a: f32 = if lit { 1.0 } else { 0.36 }
+        let fill_x: f32 = inner_x + 1.0
+        let fill_y: f32 = inner_y + 2.0
+        let fill_h: f32 = inner_h - 4.0
+        let max_w: f32 = inner_w - 2.0
+        let raw_fw: f32 = tx + SLIDER_THUMB_R - fill_x - 1.0
+        let fw: f32 = std.num.clamp(raw_fw, fill_h, max_w)
+        round_hbar(mut c, fill_x, fill_y, fw, fill_h, fill.with_alpha(a))
+        let cap_f: f32 = fill_h * 0.5
+        if fw > fill_h + 4.0 {
+            ink_line(
+                mut c,
+                fill_x + cap_f,
+                fill_y + 2.0,
+                fill_x + fw - cap_f,
+                fill_y + 2.0,
+                1.0,
+                ui.Color.from_rgb(0xFFFFFFu32, 0.16 * a),
+            )
+        }
+    }
+    // Delicate 25 / 50 / 75% internal hairline ticks.
+    let t: u64 = 1u64
+    while t < 4u64 {
+        let tick_x: f32 = slider_thumb_x(track_x, track_w, t.to_f32() / 4.0)
+        ink_line(
+            mut c,
+            tick_x,
+            inner_y + inner_h * 0.28,
+            tick_x,
+            inner_y + inner_h * 0.72,
+            1.0,
+            ui.Color.from_rgb(0xFFFFFFu32, 0.24),
+        )
+        t += 1u64
+    }
+    // Desired-vs-confirmed fade marker: subtle catching-up tick when hardware reported differs from desired.
+    if confirmed is .Some(raw_cr) {
+        let cr: f32 = ui.clamp01(raw_cr)
+        if (cr - ratio).abs() >= 0.015 {
+            let cx: f32 = slider_thumb_x(track_x, track_w, cr)
+            ink_line(
+                mut c,
+                cx,
+                inner_y + 2.4,
+                cx,
+                inner_y + inner_h - 2.4,
+                3.6,
+                p.shadow.with_alpha(0.36),
+            )
+            ink_line(
+                mut c,
+                cx,
+                inner_y + 2.8,
+                cx,
+                inner_y + inner_h - 2.8,
+                2.0,
+                ui.Color.from_rgb(0xFFFFFFu32, 0.88),
+            )
+        }
+    }
+    // Subtle 4pt member offset diamonds when no top flags are drawn.
+    if members.len() > 0u64 && top_pad <= 0.1 {
+        let rail_y: f32 = track_y + track_h + 3.0
+        for i in 0..members.len() {
+            let mr: f32 = ui.clamp01(members[i])
+            let mx: f32 = slider_thumb_x(track_x, track_w, mr)
+            paint_member_diamond(mut c, mx, rail_y, p.ink.with_alpha(0.45))
+        }
+    }
+    paint_slider_thumb(mut c, tx, cy, p)
+}
+
+pub fn paint_fader_padded(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    top_pad: f32,
+    raw_ratio: f32,
+    fill: ui.Color,
+    p: Look,
+    lit: bool,
+    members: Vec<f32>,
+) {
+    paint_fader_ex(mut c, w, h, top_pad, raw_ratio, .None, fill, p, lit, members)
+}
+
+pub fn paint_fader(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    raw_ratio: f32,
+    fill: ui.Color,
+    p: Look,
+    lit: bool,
+    members: Vec<f32>,
+) {
+    paint_fader_padded(mut c, w, h, 0.0, raw_ratio, fill, p, lit, members)
+}
+
+pub fn kelvin_color(k: u16) -> ui.Color {
+    let rgb = gaffer.core.color.kelvin_to_rgb(k)
+    ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0)
+}
+
+@derive(Copy)
+enum SpectrumKind {
+    Kelvin
+    Hue
+    Sat { hue: u16 }
+}
+
+priv fn spectrum_color(kind: SpectrumKind, t: f32, p: Look, lit: bool) -> ui.Color {
+    let tt: f32 = ui.clamp01(t)
+    let raw: ui.Color = match kind {
+        .Kelvin => {
+            let k: u16 = (2900.0 + 4100.0 * tt).to_u16()
+            kelvin_color(gaffer.core.color.clamp_kelvin(k))
+        }
+        .Hue => {
+            // Sweep full 0..=360 so both ends finish on pure red (`normalize_hue(360) == 0`).
+            let h: u16 = std.f32.round(tt * 360.0).to_u16()
+            let rgb = gaffer.core.color.hsv_to_rgb(h, 100u8, 100u8)
+            ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0)
+        }
+        .Sat { hue } => {
+            let gel_rgb = gaffer.core.color.hsv_to_rgb(hue, 100u8, 100u8)
+            let gel = ui.Color.srgb(gel_rgb.r, gel_rgb.g, gel_rgb.b, 1.0)
+            let neutral = if p.dark {
+                ui.Color.from_rgb(0x2B323Eu32, 1.0)
+            } else {
+                ui.Color.from_rgb(0xCFD6E0u32, 1.0)
+            }
+            ui.Color.mix_srgb(neutral, gel, tt)
+        }
+    }
+    if lit {
+        raw
+    } else {
+        ui.Color.mix_srgb(raw, p.slider_well, if p.dark { 0.52 } else { 0.38 })
+    }
+}
+
+/// Seamless butt-capped vertical-strip spectrum capsule shared by Kelvin, Hue and Saturation.
+/// Each strip samples the exact inversion of `slider_thumb_x` (flat hold on the semicircular end
+/// caps), guaranteeing the color directly under the thumb matches the lamp's actual setting with
+/// zero triangle seams, spurs or end-cap disc artifacts.
+priv fn paint_spectrum_slider(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    top_pad: f32,
+    raw_t: f32,
+    kind: SpectrumKind,
+    p: Look,
+    lit: bool,
+) {
+    if !(w > 24.0) || !(h >= SLIDER_TRACK_H + top_pad) {
+        return
+    }
+    let track_x: f32 = 1.0
+    let track_y: f32 = top_pad + (h - top_pad - SLIDER_TRACK_H) * 0.5
+    let track_w: f32 = w - 2.0
+    let track_h: f32 = SLIDER_TRACK_H
+    let inner_x: f32 = track_x + 1.0
+    let inner_y: f32 = track_y + 1.0
+    let inner_w: f32 = track_w - 2.0
+    let inner_h: f32 = track_h - 2.0
+    let half_h: f32 = inner_h * 0.5
+    let cy: f32 = inner_y + half_h
+    let left_cx: f32 = inner_x + half_h
+    let right_cx: f32 = inner_x + inner_w - half_h
+    let thumb_left: f32 = inner_x + 1.0 + SLIDER_THUMB_R
+    let travel: f32 = std.num.max<f32>(1.0, inner_w - 2.0 * SLIDER_THUMB_R - 2.0)
+
+    // Smooth semicircular end caps held flat to exact t=0.0 and t=1.0 endpoint colors.
+    round_dot(mut c, left_cx, cy, half_h, spectrum_color(kind, 0.0, p, lit))
+    round_dot(mut c, right_cx, cy, half_h, spectrum_color(kind, 1.0, p, lit))
+
+    // Butt-capped vertical strips across the capsule interior (capped at 136 strips so total
+    // canvas strokes stay comfortably below the 256-stroke budget).
+    let span_w: f32 = right_cx - left_cx
+    if span_w > 0.5 {
+        let count_f: f32 = std.num.clamp(std.f32.ceil(span_w), 24.0, 136.0)
+        let n: u64 = count_f.to_u64()
+        let step: f32 = span_w / n.to_f32()
+        let bar_w: f32 = step + 0.35
+        let i: u64 = 0u64
+        while i < n {
+            let cx_i: f32 = left_cx + (i.to_f32() + 0.5) * step
+            let ti: f32 = ui.clamp01((cx_i - thumb_left) / travel)
+            let col: ui.Color = spectrum_color(kind, ti, p, lit)
+            paint_vbar(mut c, cx_i, inner_y, inner_y + inner_h, bar_w, col)
+            i += 1u64
+        }
+    }
+
+    // Subtle Kelvin detent notches for all five studio white-balance points.
+    if kind is .Kelvin {
+        for d in QUICK_KELVINS {
+            let dr: f32 = (d.to_f32() - 2900.0) / 4100.0
+            let dx: f32 = slider_thumb_x(track_x, track_w, dr)
+            ink_line(mut c, dx, inner_y + 1.0, dx, inner_y + 3.6, 1.0, p.shadow.with_alpha(0.32))
+            ink_line(
+                mut c,
+                dx,
+                inner_y + inner_h - 3.6,
+                dx,
+                inner_y + inner_h - 1.0,
+                1.0,
+                p.shadow.with_alpha(0.32),
+            )
+        }
+    }
+
+    // Crisp 1pt capsule outline keeps bright 7000K legible on white light-mode cards.
+    let outline: ui.Color = if p.dark {
+        ui.Color.from_rgb(0xFFFFFFu32, 0.09)
+    } else {
+        ui.Color.from_rgb(0x000000u32, 0.16)
+    }
+    let oy0: f32 = inner_y + 0.5
+    let oy1: f32 = inner_y + inner_h - 0.5
+    let orad: f32 = half_h - 0.5
+    c.line(
+        ui.canvas.Pt.new(left_cx, oy0),
+        ui.canvas.Pt.new(right_cx, oy0),
+        ui.canvas.StrokeStyle { width: 1.0, ink: outline, caps: 0u32 },
+    )
+    c.line(
+        ui.canvas.Pt.new(left_cx, oy1),
+        ui.canvas.Pt.new(right_cx, oy1),
+        ui.canvas.StrokeStyle { width: 1.0, ink: outline, caps: 0u32 },
+    )
+    c.arc(
+        ui.canvas.Pt.new(left_cx, cy),
+        orad,
+        1.5707964,
+        4.712389,
+        ui.canvas.StrokeStyle { width: 1.0, ink: outline, caps: 0u32 },
+    )
+    c.arc(
+        ui.canvas.Pt.new(right_cx, cy),
+        orad,
+        -1.5707964,
+        1.5707964,
+        ui.canvas.StrokeStyle { width: 1.0, ink: outline, caps: 0u32 },
+    )
+    let t: f32 = ui.clamp01(raw_t)
+    let kx: f32 = slider_thumb_x(track_x, track_w, t)
+    paint_slider_thumb(mut c, kx, cy, p)
+}
+
+/// Seamless Kelvin blackbody capsule (2900K..7000K) with detents and shared thumb.
+pub fn paint_kelvin_bar_ex(mut c: ui.canvas.Ctx, w: f32, h: f32, top_pad: f32, kelvin: u16, p: Look, lit: bool) {
+    let k: u16 = gaffer.core.color.clamp_kelvin(kelvin)
+    let kr: f32 = (k.to_f32() - 2900.0) / 4100.0
+    paint_spectrum_slider(mut c, w, h, top_pad, kr, .Kelvin, p, lit)
+}
+
+pub fn paint_kelvin_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, kelvin: u16, p: Look) {
+    paint_kelvin_bar_ex(mut c, w, h, 0.0, kelvin, p, true)
+}
+
+/// Seamless rainbow hue capsule (0..360, pure red at both ends) with shared thumb.
+pub fn paint_hue_bar_ex(mut c: ui.canvas.Ctx, w: f32, h: f32, hue: u16, p: Look, lit: bool) {
+    let hr: f32 = ui.clamp01(hue.to_f32() / 360.0)
+    paint_spectrum_slider(mut c, w, h, 0.0, hr, .Hue, p, lit)
+}
+
+pub fn paint_hue_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, hue: u16, p: Look) {
+    paint_hue_bar_ex(mut c, w, h, hue, p, true)
+}
+
+/// Saturation capsule: neutral to gel-color gradient with shared thumb.
+pub fn paint_sat_bar_ex(mut c: ui.canvas.Ctx, w: f32, h: f32, hue: u16, saturation: u8, p: Look, lit: bool) {
+    let sr: f32 = ui.clamp01(saturation.to_f32() / 100.0)
+    paint_spectrum_slider(mut c, w, h, 0.0, sr, .Sat { hue }, p, lit)
+}
+
+pub fn paint_sat_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, hue: u16, saturation: u8, p: Look) {
+    paint_sat_bar_ex(mut c, w, h, hue, saturation, p, true)
+}
+
+fn swatch_emitted_color(sw: gaffer.ipc.SceneSwatch) -> ui.Color {
+    if sw.color_mode is .Hsv {
+        let rgb = gaffer.core.color.hsv_to_rgb(sw.hue, sw.saturation, 100u8)
+        ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0)
+    } else {
+        let rgb = gaffer.core.color.kelvin_to_rgb(sw.kelvin)
+        ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0)
+    }
+}
+
+/// Single axis-aligned butt-capped bar — no triangle seam anywhere in the swatch.
+priv fn paint_vbar(mut c: ui.canvas.Ctx, cx: f32, y0: f32, y1: f32, width: f32, ink: ui.Color) {
+    if !(width > 0.0) || !(y1 > y0) {
+        return
+    }
+    c.line(
+        ui.canvas.Pt.new(cx, y0),
+        ui.canvas.Pt.new(cx, y1),
+        ui.canvas.StrokeStyle { width, ink, caps: 0u32 },
+    )
+}
+
+/// Miniature per-lamp cue swatch bar.
+pub fn paint_swatch_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, swatches: Vec<gaffer.ipc.SceneSwatch>, p: Look) {
+    let n: u64 = swatches.len()
+    if n == 0u64 {
+        return
+    }
+    let top: f32 = 2.0
+    let bottom: f32 = h - 2.0
+    let track_h: f32 = bottom - top
+    let slot_w: f32 = (w - 2.0) / n.to_f32()
+    paint_vbar(mut c, w * 0.5, 1.5, h - 1.5, w - 2.0, p.slider_well.with_alpha(if p.dark { 0.85 } else { 0.90 }))
+    ink_line(mut c, 2.0, bottom, w - 2.0, bottom, 1.0, ui.Color.from_rgb(0xFFFFFFu32, 0.20))
+    let i: u64 = 0u64
+    while i < n {
+        let sw = swatches[i]
+        let base: f32 = 1.0 + slot_w * i.to_f32()
+        let next: f32 = 1.0 + slot_w * (i + 1u64).to_f32()
+        let gang: bool = sw.gang_group >= 0i32
+        let x0: f32 = if gang { base } else { base + 1.0 }
+        let x1: f32 = if gang { next } else { next - 1.0 }
+        let bh: f32 = std.num.max<f32>(3.0, track_h * (sw.brightness.to_f32() / 100.0))
+        let y: f32 = bottom - bh
+        let col = swatch_emitted_color(sw)
+        let cx: f32 = (x0 + x1) * 0.5
+        let bw: f32 = x1 - x0
+        if sw.on {
+            paint_vbar(mut c, cx, y, bottom, bw, col)
+            ink_line(mut c, x0, y + 0.5, x1, y + 0.5, 1.0, ui.Color.from_rgb(0xFFFFFFu32, 0.28))
+        } else {
+            // Off lamps stay soft and borderless.
+            paint_vbar(mut c, cx, bottom - 3.0, bottom, bw, col.with_alpha(0.22))
+        }
+        i += 1u64
+    }
+}
+
+/// Native macOS 40x22 capsule power switch with an 18pt solid white thumb.
+pub fn paint_power_toggle(mut c: ui.canvas.Ctx, w: f32, h: f32, on: bool, color: ui.Color, p: Look) {
+    let cy: f32 = h * 0.5
+    let track_x: f32 = 1.0
+    let track_y: f32 = 1.0
+    let track_w: f32 = w - 2.0
+    let track_h: f32 = h - 2.0
+    if on {
+        round_hbar(mut c, track_x, track_y, track_w, track_h, color.with_alpha(0.96))
+        ink_line(
+            mut c,
+            track_x + 10.0,
+            track_y + 2.0,
+            track_x + track_w - 10.0,
+            track_y + 2.0,
+            1.0,
+            ui.Color.from_rgb(0xFFFFFFu32, 0.24),
+        )
+    } else {
+        round_hbar(mut c, track_x, track_y, track_w, track_h, p.hairline)
+        round_hbar(mut c, track_x + 1.0, track_y + 1.0, track_w - 2.0, track_h - 2.0, p.well)
+        ink_line(
+            mut c,
+            track_x + 10.0,
+            track_y + 2.2,
+            track_x + track_w - 10.0,
+            track_y + 2.2,
+            1.0,
+            p.shadow.with_alpha(if p.dark { 0.38 } else { 0.08 }),
+        )
+    }
+    let kx: f32 = if on { w - 11.0 } else { 11.0 }
+    paint_round_thumb(mut c, kx, cy, 9.0, p)
+}
+
+fn plot_y(b: f32, top: f32, bottom: f32) -> f32 {
+    bottom - (bottom - top) * ui.clamp01(b / 100.0)
+}
+
+priv fn step_brightness(st: gaffer.core.state.LightState) -> f32 {
+    if st.on { st.brightness.to_f32() } else { 0.0 }
+}
+
+priv fn glow_line(
+    mut c: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width: f32,
+    ink: ui.Color,
+) {
+    ink_line(mut c, x0, y0, x1, y1, width + 4.2, ink.with_alpha(0.13))
+    ink_line(mut c, x0, y0, x1, y1, width, ink)
+}
+
+/// Plots real `gaffer.core.hand` discrete steps as a stepped trace with write dots.
+priv fn paint_steps(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    from_b: f32,
+    steps: Vec<gaffer.core.hand.Step>,
+    max_ms: f32,
+    ink: ui.Color,
+    p: Look,
+) {
+    let x0: f32 = 8.0
+    let x1: f32 = w - 8.0
+    let top: f32 = 6.0
+    let bottom: f32 = h - 10.0
+    ink_line(mut c, x0, top, x1, top, 1.0, p.ink.with_alpha(0.08))
+    ink_line(mut c, x0, (top + bottom) * 0.5, x1, (top + bottom) * 0.5, 1.0, p.ink.with_alpha(0.05))
+    ink_line(mut c, x0, bottom, x1, bottom, 1.0, p.tick.with_alpha(0.5))
+    ink_line(mut c, x0, top, x0, bottom, 1.0, p.tick.with_alpha(0.4))
+    let max_t: f32 = if max_ms > 0.0 { max_ms } else { 1.0 }
+    let prev_x: f32 = x0
+    let prev_y: f32 = plot_y(from_b, top, bottom)
+    for i in 0..steps.len() {
+        let st = steps[i]
+        let t: f32 = st.at_ms.to_f32()
+        let x: f32 = x0 + (x1 - x0) * ui.clamp01(t / max_t)
+        let y: f32 = plot_y(step_brightness(st.state), top, bottom)
+        if x > prev_x + 0.01 {
+            glow_line(mut c, prev_x, prev_y, x, prev_y, 2.0, ink)
+        }
+        if (y - prev_y).abs() > 0.01 {
+            glow_line(mut c, x, prev_y, x, y, 2.0, ink)
+        }
+        round_dot(mut c, x, y, 4.0, ink.with_alpha(0.16))
+        round_dot(mut c, x, y, 2.1, ink)
+        prev_x = x
+        prev_y = y
+    }
+    if prev_x < x1 - 0.01 {
+        glow_line(mut c, prev_x, prev_y, x1, prev_y, 2.0, ink)
+    }
+}
+
+/// Tungsten: real `gaffer.core.hand.tungsten(5600, b)` warming curve as brightness dims (0%..100%).
+pub fn paint_hand_tungsten(mut c: ui.canvas.Ctx, w: f32, h: f32, p: Look) {
+    let x0: f32 = 8.0
+    let x1: f32 = w - 8.0
+    let top: f32 = 6.0
+    let bottom: f32 = h - 10.0
+    ink_line(mut c, x0, top, x1, top, 1.0, p.ink.with_alpha(0.08))
+    ink_line(mut c, x0, (top + bottom) * 0.5, x1, (top + bottom) * 0.5, 1.0, p.ink.with_alpha(0.05))
+    ink_line(mut c, x0, bottom, x1, bottom, 1.0, p.tick.with_alpha(0.5))
+    ink_line(mut c, x0, top, x0, bottom, 1.0, p.tick.with_alpha(0.4))
+    let steps: u64 = 20u64
+    let i: u64 = 0u64
+    while i < steps {
+        let b0: u8 = ((i * 100u64) / steps).to_u8()
+        let b1: u8 = (((i + 1u64) * 100u64) / steps).to_u8()
+        let k0: u16 = gaffer.core.hand.tungsten(5600u16, b0)
+        let k1: u16 = gaffer.core.hand.tungsten(5600u16, b1)
+        let t0: f32 = ui.clamp01((k0.to_f32() - 2900.0) / (5600.0 - 2900.0))
+        let t1: f32 = ui.clamp01((k1.to_f32() - 2900.0) / (5600.0 - 2900.0))
+        let px0: f32 = x0 + (x1 - x0) * (b0.to_f32() / 100.0)
+        let px1: f32 = x0 + (x1 - x0) * (b1.to_f32() / 100.0)
+        let py0: f32 = bottom - (bottom - top) * t0
+        let py1: f32 = bottom - (bottom - top) * t1
+        let raw_col: ui.Color = kelvin_color(k1)
+        let col: ui.Color = if p.dark {
+            raw_col
+        } else {
+            ui.Color.mix_srgb(raw_col, ui.Color.from_rgb(0xB25E00u32, 1.0), 0.34)
+        }
+        glow_line(mut c, px0, py0, px1, py1, 2.2, col)
+        i += 1u64
+    }
+    round_dot(mut c, x0, bottom, 3.0, kelvin_color(2900u16))
+    round_dot(mut c, x1, top, 3.0, kelvin_color(5600u16))
+}
+
+/// Real last-step time of the plotted Fade curve, in ms.
+pub fn hand_fade_span_ms() -> u32 {
+    let from = gaffer.core.state.LightState.cct(true, 20u8, 4300u16)
+    let to = gaffer.core.state.LightState.cct(true, 85u8, 4300u16)
+    let opts = gaffer.core.hand.Options.default()
+    opts.fade = true
+    let steps = gaffer.core.hand.travel(from, to, opts, false)
+    if steps.len() > 0u64 { steps[steps.len() - 1u64].at_ms } else { 0u32 }
+}
+
+/// Fade: `travel(from, to, {fade})`.
+pub fn paint_hand_fade(mut c: ui.canvas.Ctx, w: f32, h: f32, p: Look) {
+    let from = gaffer.core.state.LightState.cct(true, 20u8, 4300u16)
+    let to = gaffer.core.state.LightState.cct(true, 85u8, 4300u16)
+    let opts = gaffer.core.hand.Options.default()
+    opts.fade = true
+    let steps = gaffer.core.hand.travel(from, to, opts, false)
+    let max_ms: f32 = if steps.len() > 0u64 { steps[steps.len() - 1u64].at_ms.to_f32() } else { 1.0 }
+    paint_steps(mut c, w, h, 20.0, steps, max_ms, p.accent, p)
+}
+
+/// Soft Switch off: `travel(on -> off, {soft-switch})` with the real 150ms ember and 750ms out.
+pub fn paint_hand_soft(mut c: ui.canvas.Ctx, w: f32, h: f32, p: Look) {
+    let from = gaffer.core.state.LightState.cct(true, 80u8, 4300u16)
+    let to = gaffer.core.state.LightState.cct(false, 80u8, 4300u16)
+    let opts = gaffer.core.hand.Options.default()
+    opts.soft_switch = true
+    let steps = gaffer.core.hand.travel(from, to, opts, false)
+    let max_ms: f32 = 750.0
+    let x0: f32 = 8.0
+    let x1: f32 = w - 8.0
+    let ex: f32 = x0 + (x1 - x0) * (gaffer.core.hand.EMBER_AT_MS.to_f32() / max_ms)
+    let ox: f32 = x0 + (x1 - x0) * (gaffer.core.hand.OUT_AT_MS.to_f32() / max_ms)
+    ink_line(mut c, ex, 4.0, ex, h - 8.0, 1.0, p.warn.with_alpha(0.45))
+    ink_line(mut c, ox, 4.0, ox, h - 8.0, 1.0, p.danger.with_alpha(0.45))
+    paint_steps(mut c, w, h, 80.0, steps, max_ms, hand_ember_color(p), p)
+}
+
+pub fn paint_hand_turn(mut c: ui.canvas.Ctx, w: f32, h: f32, p: Look) {
+    let moves: [(gaffer.core.state.LightState, gaffer.core.state.LightState); 3] = [
+        (
+            gaffer.core.state.LightState.cct(false, 0u8, 2900u16),
+            gaffer.core.state.LightState.cct(true, 80u8, 5600u16),
+        ),
+        (
+            gaffer.core.state.LightState.cct(false, 0u8, 4300u16),
+            gaffer.core.state.LightState.cct(true, 60u8, 4300u16),
+        ),
+        (
+            gaffer.core.state.LightState.cct(false, 0u8, 2900u16),
+            gaffer.core.state.LightState.cct(true, 40u8, 2900u16),
+        ),
+    ]
+    let waits = gaffer.core.hand.in_turn(moves)
+    let max_wait: f32 = if waits.len() > 0u64 { waits[waits.len() - 1u64].to_f32() } else { 0.0 }
+    let total: f32 = max_wait + 360.0
+    let x0: f32 = 8.0
+    let x1: f32 = w - 8.0
+    let top: f32 = 8.0
+    let bottom: f32 = h - 8.0
+    ink_line(mut c, x0, bottom, x1, bottom, 1.0, p.tick.with_alpha(0.5))
+    let lane_h: f32 = (bottom - top) / 3.0
+    let colors: [ui.Color; 3] = [p.accent, p.daylight, p.online]
+    let i: u64 = 0u64
+    while i < waits.len() {
+        let wait: f32 = waits[i].to_f32()
+        let cy: f32 = top + lane_h * (i.to_f32() + 0.5)
+        let sx: f32 = x0 + (x1 - x0) * ui.clamp01(wait / total)
+        let ex: f32 = x0 + (x1 - x0) * ui.clamp01((wait + 360.0) / total)
+        let bw: f32 = std.num.max<f32>(8.0, ex - sx)
+        round_hbar(mut c, sx, cy - 6.0, bw + 2.0, 12.0, colors[i].with_alpha(0.14))
+        round_hbar(mut c, sx, cy - 4.0, bw, 8.0, colors[i])
+        round_dot(mut c, sx, cy, 4.0, colors[i].with_alpha(0.18))
+        round_dot(mut c, sx, cy, 2.4, p.ink)
+        i += 1u64
+    }
+}
+
+pub fn paint_hand_nod(mut c: ui.canvas.Ctx, w: f32, h: f32, p: Look) {
+    let at = gaffer.core.state.LightState.cct(true, 80u8, 4300u16)
+    let steps = gaffer.core.hand.nod(at)
+    paint_steps(mut c, w, h, 80.0, steps, 400.0, p.daylight, p)
+}
+
+/// Ember orange used by the soft-switch trace.
+pub fn hand_ember_color(p: Look) -> ui.Color {
+    let _ = p
+    ui.Color.from_rgb(0xF08C4Bu32, 1.0)
+}

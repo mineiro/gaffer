@@ -1,0 +1,66 @@
+# Repository Guidelines
+
+gaffer is a cross-platform (**macOS and Linux**) studio lighting daemon written in **Blood `0.0.25`** that discovers and controls Elgato lighting accessories on the LAN, and exposes them over a low-latency Unix-domain socket (plus a pure-Blood Linux D-Bus session bus adapter).
+
+The daemon owns discovery, hardware I/O, gangs, scenes, and dimmer physics once; the CLI, TUI, GUI, status bars, and MCP server are thin clients.
+
+## Project Structure & Package Organization
+
+| Path | Package | Caps | Responsibility |
+|------|---------|------|----------------|
+| `packages/core/` | `gaffer.core` | `[]` | Pure logic, **zero dependencies, zero I/O**: mired/Kelvin & HSV/RGB/Hex color math, 11-board Elgato accessory capability profiles, `LightState`/`StatePatch`, fixed unit/selector parsing, group aggregation, links/gangs, scenes, The Hand motion planner, settings & battery models, text sanitization |
+| `packages/ipc/` | `gaffer.ipc` | `[Env, Fs, Net, Clock, Process]` | Shared NDJSON Unix-domain socket protocol, DTOs (`DeskSnapshot`, `LightView`, 28 `Request` variants, `Event`), auto-start `Client`, live `Subscription` |
+| `packages/daemon/` | `gafferd` | `[Net, Fs, Env, Stdio, Clock, Random, Scheduler, Process]` + `ffi` | Single-owner `std.sys.Poll` daemon: pure-Blood HTTP/1.1 Elgato client, RFC 6762 mDNS browser (UTF-8 safe `\DDD` unescaping), 3-strike liveness + exponential push retries, non-destructive atomic TOML config, offloaded worker tasks, Unix IPC server, Linux D-Bus bridge |
+| `packages/cli/` | `gaffer.cli` | `[Env, Fs, Net, Stdio, Clock, Process]` | Scriptable CLI (`gaffer`): full CCT/HSV control, gang level/mode/alone, `info`, `settings`, `device`, `watch` (`--waybar`, `--sketchybar`, `--json`), `daemon`, `completions` |
+| `packages/tui/` | `gaffer.tui` | `[Env, Fs, Net, Stdio, Clock, Scheduler, Process]` + `ffi` | Full-screen interactive terminal lighting desk (`gaffer-tui`) built with `pkg/tui` |
+| `packages/gui/` | `gaffer.gui` | `[Env, Fs, Net, Stdio, Clock, Process]` | Native GPU desktop app (`gaffer-gui`) built with `pkg/ui` + `pkg/ui/app` + `pkg/ui/kit` (Metal on macOS, Vulkan/wgpu on Linux) |
+| `packages/mcp/` | `gaffer.mcp` | `[Env, Fs, Net, Stdio, Clock, Process]` | Stdio MCP server (`gaffer-mcp`) built with `pkg/mcp` + `pkg/mcp/stdio` (22 strict-schema tools, 3 resources, prompts) |
+| `packages/sim/` | `gaffer.sim` | `[Net, Fs, Env, Stdio, Clock, Random, Scheduler]` + `ffi` | Cross-platform 5-accessory Elgato HTTP + mDNS simulator (`gaffer-sim`) with fault/offline/battery/external-change injection |
+| `data/` | — | — | macOS LaunchAgent (`io.mineiro.gaffer.plist.in`), `Info.plist.in`, Linux systemd + D-Bus activation templates, `.desktop`, D-Bus XML contracts (`data/dbus/`) |
+| `assets/icon/` | — | — | Procedural Blender 5.3 scene (`gaffer_icon.blend`, `build_icon.js`), RunPod GPU-rendered `Gaffer.icns`, master PNGs, and Linux hicolor icon pack |
+
+`gaffer.core` performs **no I/O** (`caps: []`) and must stay that way.
+
+## Architecture & Invariants
+
+### Desired vs Reported vs Sent/Flight
+- `desired` — what gaffer is trying to make true. Clients read this for instant responsiveness.
+- `reported` — what the hardware last confirmed. **`None` is the definition of offline.**
+- `sent` and `flight` — last write transmitted and timed fade steps still queued (`pushes` sequence counter prevents stale responses from overwriting newer intent; `settings_seq` does the same for `/elgato/lights/settings`).
+- **Discovery finds lights; it never removes them.** mDNS record lapses trigger an immediate HTTP probe and coalesced active re-query (`1 s`, then `90 s` while lapsed), never removal.
+- **3-strike offline hysteresis** on refresh errors avoids flapping on transient Wi-Fi hiccups; recovery automatically re-runs `GET /elgato/accessory-info`.
+- **Push retries** use exponential backoff (`250 ms`, `750 ms`, `2000 ms`) and cancel remaining fade flight steps on hard failure.
+- **Single-owner event loop (`std.sys.Poll`)**: the daemon owns `World` on one thread and offloads blocking HTTP calls to worker tasks via channels + `Poller.waker()`. No lock-across-await deadlocks.
+- **Non-destructive config persistence**: `config.toml` saves atomically via `std.sys.Fs.write_atomic`. If an existing config file fails to parse on startup, `healthy = false` prevents routine saves from clobbering the user's file.
+
+### Elgato Device Protocol (Control Center 1.9.2 Parity)
+- Discovered via mDNS `_elg._tcp.local.` (keyed on TXT `id=` MAC, early classification via `dt=`, model via `md=`, confirmed via `/elgato/accessory-info` `hardwareBoardType`).
+- Supported board types: `53` Key Light, `54` Eve Light Strip, `57`/`70` Light Strip, `200` Key Light Air, `201` Ring Light, `202` Key Light Mini (battery + Studio Mode), `204` Ring Light Air (battery), `205` Key Light MK.2 (remote), `206` Light Strip Pro (HSV + `ledCount`), `210` Key Light Neo (Wi-Fi LED + power-info + remote), `214` Key Light Air MK.2 (Wi-Fi + Fav1/Fav2 LEDs + power-info). Unknown board types degrade gracefully to CCT.
+- HTTP on port `9123` (5 s timeout, redirects disabled, 1 MiB body limit):
+  - `GET|PUT /elgato/lights` — CCT (`on`, `brightness` 0–100, `temperature` mireds 143–344) or HSV (`on`, `brightness`, `hue` 0–360, `saturation` 0–100).
+  - `GET /elgato/accessory-info` — identity, `wifi-info`, `power-info`, `bt-info`, `ledCount`.
+  - `GET|PUT /elgato/lights/settings` — power-on behavior (`1` defaults / `2` last used), transition durations, Mini `battery.energySaving` + `battery.bypass`, Neo/Air MK.2 `ledIndicator.{wifi,favourite1,favourite2}`, MK.2/Neo `remoteControl`.
+  - `GET /elgato/battery-info` — Mini battery telemetry (`powerSource == 2` means battery, else AC).
+  - `POST /elgato/identify` — physically blinks the unit (or `nod` dip when the `nod` option is on).
+- Integer mired rounding is load-bearing and pinned by exhaustive tests (`143..=344`):
+  ```
+  mired  = clamp((1_000_000 + kelvin / 2) / kelvin, 143, 344)
+  kelvin = clamp((1_000_000 + mired / 2)  / mired,  2900, 7000)
+  ```
+
+### Security Model
+- **Trust boundary**: the local Unix socket (`0600` inside user-owned directory) and Linux session bus.
+- **mDNS boundary (`packages/daemon/mdns.blood`)**: endpoints store parsed `Ipv4Addr` (never hostnames), HTTP disables redirects, all strings pass through `gaffer.core.text.sanitize`, and IDs pass through `gaffer.core.text.normalize_id` (capped at 128 ASCII alphanumerics).
+
+## Build, Test & Verification Commands
+
+Requires **Blood `0.0.25`** and Clang 16+.
+
+- `blood check` — typecheck and capability-check all 8 workspace packages.
+- `blood lint` — run linter across all 8 workspace packages (must stay at 0 findings).
+- `blood test` — run the full unit & integration test suite (needs no hardware or LAN).
+- `scripts/check` — runs `blood check`, `blood lint`, and `blood test` (`--quick` skips tests).
+- `make build` — compiles all 6 binaries into `build/release/`.
+- `make macos-app` — packages `build/Gaffer.app` with `assets/icon/Gaffer.icns`.
+- `make e2e` — runs 15 live end-to-end checks against `gaffer-sim` (including UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, undo, MCP, TUI PTY, and 3-strike offline recovery).
+- `make DESTDIR=/tmp/root PREFIX=/usr install` — Linux staged install (`DESTDIR`-safe; `@BINDIR@` always substitutes `$(BINDIR)`).

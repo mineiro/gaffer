@@ -1,0 +1,175 @@
+namespace gaffer.ipc
+
+// Newline-delimited JSON framing over any byte stream.
+
+/// Everything that can go wrong talking to gafferd.
+@derive(Eq, Show)
+pub enum IpcError {
+    NotRunning { pub path: str },
+    ConnectFailed { pub path: str, pub msg: str },
+    Io { pub msg: str },
+    Protocol { pub msg: str },
+    Remote { pub msg: str },
+    Closed
+}
+
+/// Human-readable text for an IPC failure.
+pub fn IpcError.message(e: IpcError) -> str {
+    match e {
+        .NotRunning { path } => "gafferd is not running at ${path}",
+        .ConnectFailed { path, msg } => "cannot connect to ${path}: ${msg}",
+        .Io { msg } => msg.clone(),
+        .Protocol { msg } => "protocol error: ${msg}",
+        .Remote { msg } => msg.clone(),
+        .Closed => "connection closed"
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> IpcError {
+    let detail: str = e.kind.message()
+    let path: str = e.path.clone()
+    if path.is_empty() {
+        IpcError.Io { msg: detail }
+    } else {
+        IpcError.Io { msg: "${detail} (${path})" }
+    }
+}
+
+/// Incremental line splitter with a hard per-line size cap.
+pub struct LineBuffer {
+    pub buf: std.bytes.Bytes,
+    pub max_bytes: u64
+}
+
+pub fn LineBuffer.new(max_bytes: u64 = MAX_FRAME_BYTES) -> LineBuffer {
+    LineBuffer {
+        buf: std.bytes.Bytes.with_capacity(256),
+        max_bytes: max_bytes
+    }
+}
+
+/// Append received bytes, rejecting any line longer than `max_bytes`.
+pub fn LineBuffer.push_bytes(mut lb: LineBuffer, data: [u8]) fails { IpcError } {
+    let nl: u8 = '\n'
+    let pending: u64 = {
+        let view: [u8] = lb.buf.view_of()
+        match std.bytes.rfind_byte(view, nl) {
+            .Some(idx) => view.len() - (idx + 1),
+            .None => view.len()
+        }
+    }
+    let seen: u64 = pending
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        if b == nl {
+            seen = 0
+        } else {
+            if seen >= lb.max_bytes {
+                fail IpcError.Protocol { msg: "frame exceeds ${lb.max_bytes} bytes" }
+            }
+            seen += 1
+        }
+        lb.buf.push_byte(b)
+    }
+}
+
+/// Extract the next complete line, or `.None` when more bytes are needed.
+pub fn LineBuffer.pop_line(mut lb: LineBuffer) -> Option<str> fails { IpcError } {
+    let nl: u8 = '\n'
+    let cr: u8 = '\r'
+    let line_end_opt: Option<u64> = std.bytes.find_byte_opt(lb.buf.view_of(), nl)
+    let .Some(line_end) = line_end_opt else {
+        return .None
+    }
+    let content_end: u64 = if line_end > 0 && lb.buf.byte(line_end - 1) == cr {
+        line_end - 1
+    } else {
+        line_end
+    }
+    let line_opt: Option<str> = try {
+        .Some(std.bytes.to_str(lb.buf.view_range(0, content_end))?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(line) = line_opt else {
+        fail IpcError.Protocol { msg: "frame is not valid UTF-8" }
+    }
+    lb.buf.consume(line_end + 1)
+    .Some(line)
+}
+
+/// Compact JSON followed by a newline.
+pub fn encode_line<T: std.Json>(value: T) -> std.bytes.Bytes {
+    let text: str = std.json.encode(value)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte('\n')
+    out
+}
+
+/// Encode `value` as one NDJSON line and write it all to `fd`.
+pub fn send_json<T: std.Json>(fd: std.os.Fd, value: T) needs { std.sys.Net } fails { IpcError } {
+    let encoded: std.bytes.Bytes = encode_line(value)
+    try {
+        std.sys.Net.send(fd, encoded.view_of())?
+    } catch {
+        e => fail io_error(e)
+    }
+}
+
+/// Block until one full line arrives; fails `.Closed` at EOF.
+pub fn recv_line_blocking(fd: std.os.Fd, mut lb: LineBuffer) -> str needs { std.sys.Net } fails { IpcError } {
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let got: bool = false
+    let line_out: str = ""
+    while !got {
+        match lb.pop_line()? {
+            .Some(line) => {
+                line_out = line
+                got = true
+            },
+            .None => {
+                let read: u64 = try {
+                    std.sys.Net.recv_upto(fd, mut scratch, 4096)?
+                } catch {
+                    e => fail io_error(e)
+                }
+                if read == 0 {
+                    fail IpcError.Closed
+                }
+                lb.push_bytes(scratch.view_of())?
+                scratch.clear()
+            }
+        }
+    }
+    line_out
+}
+
+/// Read one line without blocking; `.None` means nothing is ready yet.
+pub fn try_recv_line(fd: std.os.Fd, mut lb: LineBuffer) -> Option<str> needs { std.sys.Net } fails { IpcError } {
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let got: bool = false
+    let line_out: Option<str> = .None
+    while !got {
+        match lb.pop_line()? {
+            .Some(line) => {
+                line_out = .Some(line)
+                got = true
+            },
+            .None => {
+                let read: u64 = try {
+                    std.sys.Net.recv_upto(fd, mut scratch, 4096)?
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => return .None,
+                    e => fail io_error(e)
+                }
+                if read == 0 {
+                    fail IpcError.Closed
+                }
+                lb.push_bytes(scratch.view_of())?
+                scratch.clear()
+            }
+        }
+    }
+    line_out
+}

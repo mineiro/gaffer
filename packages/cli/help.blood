@@ -1,0 +1,418 @@
+/// Help text and shell completion scripts.
+namespace gaffer.cli
+
+pub fn help_text(topic: str) -> str {
+    let t: str = std.text.lower(topic.trim())
+    if t == "" || t == "help" {
+        return global_help()
+    }
+    if t == "list" {
+        return list_help()
+    }
+    if t == "set" {
+        return set_help()
+    }
+    if t == "on" || t == "off" || t == "toggle" {
+        return power_help(t)
+    }
+    if t == "identify" {
+        return identify_help()
+    }
+    if t == "info" {
+        return info_help()
+    }
+    if t == "settings" {
+        return settings_help()
+    }
+    if t == "link" {
+        return link_help()
+    }
+    if t == "unlink" {
+        return unlink_help()
+    }
+    if t == "scene" {
+        return scene_help()
+    }
+    if t == "back" {
+        return back_help()
+    }
+    if t == "blackout" {
+        return blackout_help()
+    }
+    if t == "option" {
+        return option_help()
+    }
+    if t == "rescan" {
+        return rescan_help()
+    }
+    if t == "refresh" {
+        return refresh_help()
+    }
+    if t == "device" {
+        return device_help()
+    }
+    if t == "watch" {
+        return watch_help()
+    }
+    if t == "daemon" {
+        return daemon_help()
+    }
+    if t == "version" {
+        return version_help()
+    }
+    if t == "completions" {
+        return completions_help()
+    }
+    global_help()
+}
+
+priv fn global_help() -> str {
+    let out: str = ""
+    out.push("gaffer — control Elgato Key Lights through the gaffer daemon\n")
+    out.push("\n")
+    out.push("USAGE\n")
+    out.push("  gaffer [--socket PATH] [--help|-h] [--version|-V] [COMMAND]\n")
+    out.push("\n")
+    out.push("COMMANDS\n")
+    out.push("  list [--json] [--all]            Show every known light (the default)\n")
+    out.push("  set [--alone] [selector] <values...>\n")
+    out.push("                                   Apply values to the lights a selector matches\n")
+    out.push("  on|off|toggle [selector] [values...]\n")
+    out.push("                                   Power on, off or flip, optionally with values\n")
+    out.push("  identify [selector]              Make the hardware blink so you can tell which is which\n")
+    out.push("  info [selector] [--json]         Show a detailed accessory card\n")
+    out.push("  settings <selector> [flags]      View or edit accessory settings\n")
+    out.push("  link [--mirror] <sel1> <sel2...> Gang lights so they move as one instrument\n")
+    out.push("  link list                        List current gangs\n")
+    out.push("  link mode <sel> <mirror|offset>  Change how a gang tracks\n")
+    out.push("  link level <sel> [signed-level]  Read or set a gang's level\n")
+    out.push("  unlink [selector]                Break the gang a light belongs to\n")
+    out.push("  scene [--json]                   List saved scenes\n")
+    out.push("  scene save <name>                Save the desk as a scene\n")
+    out.push("  scene apply <name> | <name>      Restore a saved scene\n")
+    out.push("  scene rm|delete|forget <name>    Forget a saved scene\n")
+    out.push("  back                             Put the lights back as they were before the last move\n")
+    out.push("  blackout                         Turn every light off; `gaffer back` restores the lit lights\n")
+    out.push("  option [name [state]] [--json]   List what can be switched on, or switch one\n")
+    out.push("  rescan                           Re-probe the network for lights\n")
+    out.push("  refresh [selector]               Read current state back from the hardware\n")
+    out.push("  device add <ip[:port]> [name]    Remember a light by address\n")
+    out.push("  device remove|rename|hide|unhide <sel> ...\n")
+    out.push("  watch [--waybar|--sketchybar|--json] [--once]\n")
+    out.push("                                   Stream state changes until interrupted\n")
+    out.push("  daemon status|start|stop|socket  Manage the gaffer daemon\n")
+    out.push("  version [--json]                 Show CLI and daemon version/build/platform\n")
+    out.push("  completions <bash|zsh|fish>      Print shell completion scripts\n")
+    out.push("\n")
+    out.push("VALUES\n")
+    out.push("  Suffixes carry the unit, so order does not matter:\n")
+    out.push("    42%      set brightness          +10%   raise brightness\n")
+    out.push("    4200k    set colour temperature  -200k  cool by 200K\n")
+    out.push("    #ff6600  set hue and saturation  hue:220 / hue:+30  sat:85%\n")
+    out.push("    cct | hsv   choose colour mode\n")
+    out.push("    on off toggle\n")
+    out.push("\n")
+    out.push("SELECTORS\n")
+    out.push("  A name substring (`left`), a hardware id, or `all`. Defaults to `all`.\n")
+    out.push("\n")
+    out.push("EXAMPLES\n")
+    out.push("  gaffer set left 42% 4200k     gaffer on 60%\n")
+    out.push("  gaffer toggle                 gaffer set all -10%\n")
+    out.push("  gaffer set strip #ff6600 hsv  gaffer watch --waybar\n")
+    out
+}
+
+priv fn list_help() -> str {
+    "gaffer list [--json] [--all] — show every known light\n\nUSAGE\n  gaffer list [--json] [--all]\n\nOPTIONS\n  --json    Emit a pretty JSON array instead of a table\n  --all     Include lights hidden with `gaffer device hide`\n\nThe table has NAME, STATE, BRIGHT, COLOR and INFO columns. The INFO column\ncarries the address, gang mark and offset (`⧉ Δ-15` or `⧉ =MIR`), Mini\nbattery, Wi-Fi RSSI, or the first line of a transport error. The All Lights\ngroup row sits at the bottom and reads `mixed` when only some online lights\nare on.\n"
+}
+
+priv fn set_help() -> str {
+    "gaffer set [--alone] [selector] <values...> — apply values\n\nUSAGE\n  gaffer set [--alone] [selector] <values...>\n\nValues are validated before anything is sent to the daemon:\n  42%  +10%  -10%        brightness\n  4200k  -200k           colour temperature\n  #ff6600  hue:220  hue:+30  sat:85%\n  cct  hsv  on  off  toggle\n\nOPTIONS\n  --alone   Move one ganged light on its own and relearn its offset.\n            Requires a single ganged light and a brightness value.\n"
+}
+
+priv fn power_help(verb: str) -> str {
+    "gaffer ${verb} [selector] [values...] — power ${verb}\n\nUSAGE\n  gaffer ${verb} [selector] [values...]\n\nThe power word is implied, so `gaffer ${verb} left 60%` powers and sets\nbrightness in one command. Any value token accepted by `gaffer set` works.\n"
+}
+
+priv fn identify_help() -> str {
+    "gaffer identify [selector] — blink a light so you can find it\n\nUSAGE\n  gaffer identify [selector]\n\nThe selector defaults to `all`.\n"
+}
+
+priv fn info_help() -> str {
+    "gaffer info [selector] [--json] — show a detailed accessory card\n\nUSAGE\n  gaffer info [selector] [--json]\n\nShows Name, ID, Model, Kind and board type, Serial, Firmware and build,\nAddress, Capabilities, State, Wi-Fi, Battery, Power Info, Remote Info and\nSettings. `--json` emits the matching light objects as pretty JSON.\n"
+}
+
+priv fn settings_help() -> str {
+    let out: str = ""
+    out.push("gaffer settings <selector> [flags] [--json] — view or edit accessory settings\n")
+    out.push("\n")
+    out.push("USAGE\n")
+    out.push("  gaffer settings <selector> [flags] [--json]\n")
+    out.push("\n")
+    out.push("FLAGS\n")
+    out.push("  --power-on defaults|last        What the light does when power returns\n")
+    out.push("  --default-brightness N          Power-on brightness, 0-100\n")
+    out.push("  --default-kelvin N              Power-on colour temperature, 2900-7000\n")
+    out.push("  --studio-mode on|off            Battery bypass / studio mode\n")
+    out.push("  --energy-saving on|off          Battery energy saving\n")
+    out.push("  --min-battery N                 Minimum battery level, 0-100\n")
+    out.push("  --disable-wifi-on-low on|off    Turn Wi-Fi off at the minimum battery\n")
+    out.push("  --wifi-led N                    Wi-Fi LED brightness, 0-100\n")
+    out.push("  --json                          Emit the settings as pretty JSON\n")
+    out
+}
+
+priv fn link_help() -> str {
+    "gaffer link [--mirror] <sel1> <sel2...> — gang lights\n\nUSAGE\n  gaffer link [--mirror] <sel1> <sel2...>\n  gaffer link list\n  gaffer link mode <sel> <mirror|offset>\n  gaffer link level <sel> [signed-level]\n\nBy default the first light is the reference and the others keep their\ncurrent brightness differences (offset mode). --mirror snaps every member\nonto the first one instead; that is destructive, so it is not the default.\n\n`link level` prints the gang's level when no level is given, otherwise it\nsets the level and every member moves by its offset.\n"
+}
+
+priv fn unlink_help() -> str {
+    "gaffer unlink [selector] — break the gang a light belongs to\n\nUSAGE\n  gaffer unlink [selector]\n\nThe selector defaults to `all`.\n"
+}
+
+priv fn scene_help() -> str {
+    let out: str = ""
+    out.push("gaffer scene — save, restore and list whole-desk scenes\n")
+    out.push("\n")
+    out.push("USAGE\n")
+    out.push("  gaffer scene [--json]           list saved scenes\n")
+    out.push("  gaffer scene save <name>        save the desk as <name>\n")
+    out.push("  gaffer scene apply <name>       restore <name>\n")
+    out.push("  gaffer scene <name>             restore <name> directly\n")
+    out.push("  gaffer scene rm <name>          forget <name>\n")
+    out.push("  gaffer scene delete <name>      alias for rm\n")
+    out.push("  gaffer scene forget <name>      alias for rm\n")
+    out.push("\n")
+    out.push("A scene remembers topology as well as values: gangs, their modes,\n")
+    out.push("offsets and levels are restored along with every loose lamp.\n")
+    out.push("Listing scenes shows an active/drifted cue table with lamp count,\n")
+    out.push("average brightness and colour preview.\n")
+    out.push("The verbs win over a bare name, so a scene named `save` needs\n")
+    out.push("`gaffer scene apply save`.\n")
+    out
+}
+
+priv fn back_help() -> str {
+    "gaffer back — put the lights back as they were before the last move\n\nUSAGE\n  gaffer back\n\nWhoever moved them — a command, a scene, a slider, another app — `back`\nrestores the previous state. Run it again to go further back.\n"
+}
+
+priv fn blackout_help() -> str {
+    "gaffer blackout — turn every light off and keep the way back\n\nUSAGE\n  gaffer blackout\n\nTurns every light off in one move. `gaffer back` restores the exact lights\nthat were lit before the blackout, including their brightness and colour.\n"
+}
+
+priv fn option_help() -> str {
+    "gaffer option [name [on|off]] [--json] — list or switch options\n\nUSAGE\n  gaffer option\n  gaffer option <name>\n  gaffer option <name> on|off\n\nStates are case-insensitive: on/off, true/false, 1/0 and yes/no all work.\nEverything is off until you say otherwise. Option names are also matched\ncase-insensitively.\n\nOPTIONS\n  tungsten     dimming warms the light, as a filament does\n  fade         a jump becomes a move: it starts at once and settles slowly\n  soft-switch  on catches and comes up; off holds one ember, then goes\n  in-turn      in a scene the lamps move one after another\n  nod          identify dips the lamp once instead of blinking it\n"
+}
+
+priv fn rescan_help() -> str {
+    "gaffer rescan — re-probe the network for lights now\n\nUSAGE\n  gaffer rescan\n\nAsks the daemon to restart mDNS browsing and query for `_elg._tcp.local`\nlights immediately. Lights already known keep their state and object path;\nthis is discovery only and does not change any light.\n"
+}
+
+priv fn refresh_help() -> str {
+    "gaffer refresh [selector] — read current state back from the hardware\n\nUSAGE\n  gaffer refresh [selector]\n\nThe selector defaults to `all`. Each matching light is queried over HTTP so\nits reported state, battery, Wi-Fi and accessory settings are brought up to\ndate. Use it after changing a light in another app or if a lamp was offline.\n"
+}
+
+priv fn device_help() -> str {
+    let out: str = ""
+    out.push("gaffer device — manage lights outside mDNS discovery\n")
+    out.push("\n")
+    out.push("USAGE\n")
+    out.push("  gaffer device add <ip[:port]> [name]   remember a light by address\n")
+    out.push("  gaffer device remove <selector>        forget a remembered light\n")
+    out.push("  gaffer device rename <selector> <name> rename a light\n")
+    out.push("  gaffer device hide <selector>          hide a light from `list`\n")
+    out.push("  gaffer device unhide <selector>        show a hidden light again\n")
+    out.push("\n")
+    out.push("The port defaults to 9123 when omitted from add.\n")
+    out
+}
+
+priv fn watch_help() -> str {
+    let out: str = ""
+    out.push("gaffer watch — stream state changes until interrupted\n")
+    out.push("\n")
+    out.push("USAGE\n")
+    out.push("  gaffer watch [--waybar | --sketchybar | --json] [--once]\n")
+    out.push("\n")
+    out.push("OPTIONS\n")
+    out.push("  --waybar      Emit Waybar custom-module JSON, one object per line\n")
+    out.push("  --sketchybar  Emit SketchyBar item JSON, one object per line\n")
+    out.push("  --json        Emit compact NDJSON light snapshots, one per line\n")
+    out.push("  --once        Print the current state once and exit\n")
+    out.push("\n")
+    out.push("The watcher reconnects automatically if the daemon restarts and exits\n")
+    out.push("quietly with status 0 when its reader closes the pipe.\n")
+    out
+}
+
+priv fn daemon_help() -> str {
+    "gaffer daemon status|start|stop|socket — manage the gaffer daemon\n\nUSAGE\n  gaffer daemon status\n  gaffer daemon start\n  gaffer daemon stop\n  gaffer daemon socket\n\n`status` prints daemon version, build, protocol, PID, platform and socket.\n`start` launches gafferd detached if it is not already running.\n`stop` asks a running gafferd to shut down.\n`socket` prints the socket path that commands use.\n"
+}
+
+priv fn version_help() -> str {
+    "gaffer version [--json] — show CLI and daemon versions\n\nUSAGE\n  gaffer version [--json]\n\nReports the CLI version and the daemon's version, build, protocol, PID and\nplatform. `--version` reports only this CLI.\n"
+}
+
+priv fn completions_help() -> str {
+    "gaffer completions <bash|zsh|fish> — print shell completion scripts\n\nUSAGE\n  gaffer completions bash\n  gaffer completions zsh\n  gaffer completions fish\n"
+}
+
+pub fn completions(shell: str) -> str {
+    if shell == "bash" {
+        bash_completions()
+    } else if shell == "zsh" {
+        zsh_completions()
+    } else {
+        fish_completions()
+    }
+}
+
+priv fn bash_completions() -> str {
+    let out: str = ""
+    out.push("_gaffer() {\n")
+    out.push("  local cur prev cmd\n")
+    out.push("  COMPREPLY=()\n")
+    out.push("  cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n")
+    out.push("  prev=\"$${COMP_WORDS[COMP_CWORD-1]}\"\n")
+    out.push("  if [ \"$$prev\" = \"--socket\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -f -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  cmd=\"$${COMP_WORDS[1]}\"\n")
+    out.push("  if [ \"$$cmd\" = \"link\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"list mode level mirror offset --mirror\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"scene\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"save apply rm delete forget --json\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"device\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"add remove rename hide unhide\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"daemon\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"status start stop socket\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"watch\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"--waybar --sketchybar --json --once\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"completions\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"bash zsh fish\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"option\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"tungsten fade soft-switch in-turn nod on off true false yes no --json\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"settings\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"--power-on --default-brightness --default-kelvin --studio-mode --energy-saving --min-battery --disable-wifi-on-low --wifi-led --json\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"list\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W \"--json --all\" -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
+    out.push("  COMPREPLY=( $$(compgen -W \"list set on off toggle identify info settings link unlink scene back blackout option rescan refresh device watch daemon version completions help --socket --help --version\" -- \"$$cur\") )\n")
+    out.push("  return 0\n")
+    out.push("}\n")
+    out.push("complete -F _gaffer gaffer\n")
+    out
+}
+
+priv fn zsh_completions() -> str {
+    let out: str = ""
+    out.push("#compdef gaffer\n")
+    out.push("\n")
+    out.push("_gaffer() {\n")
+    out.push("  local -a commands\n")
+    out.push("  commands=(\n")
+    out.push("    'list:Show every known light'\n")
+    out.push("    'set:Apply values to lights'\n")
+    out.push("    'on:Power on'\n")
+    out.push("    'off:Power off'\n")
+    out.push("    'toggle:Flip power'\n")
+    out.push("    'identify:Blink a light'\n")
+    out.push("    'info:Show an accessory card'\n")
+    out.push("    'settings:View or edit accessory settings'\n")
+    out.push("    'link:Gang lights'\n")
+    out.push("    'unlink:Break a gang'\n")
+    out.push("    'scene:Save, restore or list scenes'\n")
+    out.push("    'back:Undo the last move'\n")
+    out.push("    'blackout:Turn every light off'\n")
+    out.push("    'option:List or switch options'\n")
+    out.push("    'rescan:Re-probe the network for lights'\n")
+    out.push("    'refresh:Read state back from hardware'\n")
+    out.push("    'device:Manage devices outside discovery'\n")
+    out.push("    'watch:Stream state changes'\n")
+    out.push("    'daemon:Manage the gaffer daemon'\n")
+    out.push("    'version:Show CLI and daemon versions'\n")
+    out.push("    'completions:Print shell completion scripts'\n")
+    out.push("  )\n")
+    out.push("  _arguments -C \\\n")
+    out.push("    '--socket[path to the daemon socket]:path:_files' \\\n")
+    out.push("    '(-h --help)'{-h,--help}'[show help]' \\\n")
+    out.push("    '(-V --version)'{-V,--version}'[show version]' \\\n")
+    out.push("    '1:command:->command' \\\n")
+    out.push("    '*::arg:->args'\n")
+    out.push("  case \"$$state\" in\n")
+    out.push("    command) _describe 'command' commands ;;\n")
+    out.push("    args)\n")
+    out.push("      case \"$$words[1]\" in\n")
+    out.push("        link) _values 'link command' list mode level mirror offset --mirror ;;\n")
+    out.push("        scene) _values 'scene command' save apply rm delete forget --json ;;\n")
+    out.push("        device) _values 'device command' add remove rename hide unhide ;;\n")
+    out.push("        daemon) _values 'daemon action' status start stop socket ;;\n")
+    out.push("        watch) _values 'watch option' --waybar --sketchybar --json --once ;;\n")
+    out.push("        completions) _values 'shell' bash zsh fish ;;\n")
+    out.push("        option) _values 'option' tungsten fade soft-switch in-turn nod on off true false yes no --json ;;\n")
+    out.push("        settings) _values 'settings flag' --power-on --default-brightness --default-kelvin --studio-mode --energy-saving --min-battery --disable-wifi-on-low --wifi-led --json ;;\n")
+    out.push("        list) _values 'list flag' --json --all ;;\n")
+    out.push("      esac ;;\n")
+    out.push("  esac\n")
+    out.push("}\n")
+    out.push("\n")
+    out.push("_gaffer \"$$@\"\n")
+    out
+}
+
+priv fn fish_completions() -> str {
+    let out: str = ""
+    out.push("complete -c gaffer -f\n")
+    out.push("complete -c gaffer -s h -l help -d 'Show help'\n")
+    out.push("complete -c gaffer -s V -l version -d 'Show CLI version'\n")
+    out.push("complete -c gaffer -l socket -r -F -d 'Path to the daemon socket'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a list -d 'Show every known light'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a set -d 'Apply values to lights'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a on -d 'Power on'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a off -d 'Power off'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a toggle -d 'Flip power'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a identify -d 'Blink a light'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a info -d 'Show an accessory card'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a settings -d 'View or edit settings'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a link -d 'Gang lights'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a unlink -d 'Break a gang'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a scene -d 'Manage scenes'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a back -d 'Undo the last move'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a blackout -d 'Turn every light off'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a option -d 'List or switch options'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a rescan -d 'Re-probe the network for lights'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a refresh -d 'Read state back from hardware'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a device -d 'Manage devices'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a watch -d 'Stream state changes'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a daemon -d 'Manage the daemon'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a version -d 'Show versions'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a completions -d 'Print completion scripts'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from link' -a 'list mode level' -d 'Link command'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from scene' -a 'save apply rm delete forget' -d 'Scene command'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from device' -a 'add remove rename hide unhide' -d 'Device command'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from daemon' -a 'status start stop socket' -d 'Daemon action'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish' -d 'Shell'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from watch' -a '--waybar --sketchybar --json --once' -d 'Watch option'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from list' -a '--json --all' -d 'List option'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from option' -a 'tungsten fade soft-switch in-turn nod on off true false yes no --json' -d 'Option'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from settings' -a '--power-on --default-brightness --default-kelvin --studio-mode --energy-saving --min-battery --disable-wifi-on-low --wifi-led --json' -d 'Settings flag'\n")
+    out
+}

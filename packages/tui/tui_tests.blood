@@ -1,0 +1,1281 @@
+namespace gaffer.tui
+
+// Headless tests for the studio lighting desk. Every frame is painted by tui.TestApp,
+// so layout, text, clicks and key reductions are all exercised without a terminal.
+
+priv fn redraw(mut app: tui.TestApp<Msg>, state: AppState) -> u64 {
+    app.draw() { mut v => draw(state, mut v) }
+}
+
+priv fn press_key(
+    mut app: tui.TestApp<Msg>,
+    mut state: AppState,
+    code: u32,
+    mods: u8,
+) -> tui.Action {
+    match app.press(code, mods) {
+        .Some(ix) => {
+            let msg: Msg = app.rt.view.msgs[ix.to_u64()].clone()
+            reduce(mut state, move msg)
+        },
+        .None => reduce(mut state, Msg.Key { code: code, mods: mods })
+    }
+}
+
+priv fn find_msg_node(app: tui.TestApp<Msg>, target: Msg) -> Option<u32> {
+    let nodes: u64 = app.rt.view.decl.len()
+    let n: u64 = nodes
+    while n > 0 {
+        n -= 1
+        let mi: i32 = app.rt.view.decl.msg_idx[n]
+        if mi >= 0 {
+            let ix: u64 = mi.to_u64()
+            if ix < app.rt.view.msgs.len() && app.rt.view.msgs[ix] == target {
+                return .Some(n.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn click_msg(mut app: tui.TestApp<Msg>, mut state: AppState, target: Msg) -> bool {
+    match find_msg_node(app, target) {
+        .Some(node) => match app.rt.node_rect_at(node) {
+            .Some(rect) => {
+                let cx: u16 = rect.x + rect.w / 2
+                let cy: u16 = rect.y + rect.h / 2
+                match app.click(cx, cy) {
+                    .Some(ix) => {
+                        let msg: Msg = app.rt.view.msgs[ix.to_u64()].clone()
+                        let _ = reduce(mut state, move msg)
+                        true
+                    },
+                    .None => false
+                }
+            },
+            .None => false
+        },
+        .None => false
+    }
+}
+
+priv fn assert_layout_clean(app: tui.TestApp<Msg>) {
+    let issues: Vec<tui.LayoutIssue> = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    if issues.len() != 0 {
+        dbg(issues[0].message.clone())
+    }
+    assert issues.len() == 0u64
+}
+
+priv fn assert_audit_clean(app: tui.TestApp<Msg>) {
+    let issues: Vec<tui.AuditIssue> = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    if issues.len() != 0 {
+        dbg("${issues[0].rule}: ${issues[0].detail}")
+    }
+    assert issues.len() == 0u64
+    let focus_issues: Vec<tui.AuditIssue> = tui.audit_focus(app.rt)
+    if focus_issues.len() != 0 {
+        dbg("${focus_issues[0].rule}: ${focus_issues[0].detail}")
+    }
+    assert focus_issues.len() == 0u64
+}
+
+priv fn last_req(state: AppState) -> gaffer.ipc.Request {
+    let n: u64 = state.pending_cmds.len()
+    assert n > 0u64
+    state.pending_cmds[n - 1].clone()
+}
+
+priv fn demo() -> AppState {
+    AppState.demo()
+}
+
+priv fn has_fractional_glyph(text: str) -> bool {
+    text.contains("▏") || text.contains("▎") || text.contains("▍")
+        || text.contains("▌") || text.contains("▋") || text.contains("▊")
+        || text.contains("▉") || text.contains("█")
+}
+
+// ---------------------------------------------------------------------------
+// Layout and rendering
+
+test "desk_renders_full_console_at_120x36" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("GAFFER")
+    assert app.contains("DEMO")
+    assert app.contains("online 4/5")
+    // Persistent cue strip with true-color scene swatches.
+    assert app.contains("[F1]")
+    assert app.contains("[F2]")
+    assert app.contains("Interview")
+    assert app.contains("Product Shot")
+    assert app.contains("[s] Manage")
+    assert app.contains("●")
+    assert app.contains("░")
+    // Desk rows.
+    assert app.contains("All Lights")
+    assert app.contains("Key Light")
+    assert app.contains("Fill Light")
+    assert app.contains("Rim Strip")
+    assert app.contains("Halo Ring")
+    assert app.contains("Backdrop")
+    // Accessory badges.
+    assert app.contains("MK.2")
+    assert app.contains("Mini")
+    assert app.contains("Strip")
+    assert app.contains("Ring")
+    assert app.contains("Neo")
+    // Fractional-block faders + optical Kelvin/HSV rails on wide terminals.
+    assert has_fractional_glyph(app.text())
+    assert app.contains("78%")
+    assert app.contains("4200K")
+    assert app.contains("2900K")
+    assert app.contains("7000K")
+    assert app.contains("◆")
+    assert app.contains("██ #ff6600")
+    // Gang bracket grouping and offset/mirror formatting (never "⧉ off").
+    assert app.contains("┌")
+    assert app.contains("│")
+    assert app.contains("└")
+    assert app.contains("⧉ Δ+0")
+    assert app.contains("⧉ Δ-14")
+    assert !app.contains("⧉ off")
+    assert !app.contains("Mode: off")
+    // Mini battery and Wi-Fi badges.
+    assert app.contains("78% BAT")
+    assert app.contains("-48dB")
+    // Spelled-out Hand footer at 120 cols.
+    assert app.contains("Tungsten")
+    assert app.contains("Fade")
+    assert app.contains("Soft Switch")
+    assert app.contains("In Turn")
+    assert app.contains("Nod")
+    // Control-first Inspector: controls above hardware details, no duplicate KIND.
+    assert app.contains("INSPECTOR")
+    assert app.contains("Power")
+    assert app.contains("Identify")
+    assert app.contains("2900K")
+    assert app.contains("4200K")
+    assert app.contains("5600K")
+    assert app.contains("Mode: CCT")
+    assert app.contains("MODEL")
+    assert app.contains("Key Light MK.2")
+    assert app.contains("IP")
+    assert app.contains("FIRMWARE")
+    assert app.contains("1.0.4")
+    assert app.contains("WI-FI")
+    assert app.contains("BATTERY")
+    assert app.contains("SERIAL")
+    assert app.contains("SN-STUDIO-205")
+    assert !app.contains("KIND")
+    // Footer hints.
+    assert app.contains("Help")
+    assert app.contains("Quit")
+}
+
+test "desk_renders_cleanly_at_80x24" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("GAFFER")
+    assert app.contains("DEMO")
+    assert app.contains("online 4/5")
+    assert app.contains("[F1]")
+    assert app.contains("Interview")
+    assert app.contains("Product Shot")
+    assert app.contains("All Lights")
+    assert app.contains("Key Light")
+    assert app.contains("Fill Light")
+    assert app.contains("Rim Strip")
+    assert app.contains("78%")
+    assert app.contains("4200K")
+    assert app.contains("⧉ Δ-14")
+    assert !app.contains("⧉ off")
+    assert app.contains("78% BAT")
+    assert app.contains("-48dB")
+    assert app.contains("INSPECTOR")
+    assert app.contains("MODEL")
+    assert app.contains("Key Light MK.2")
+    assert app.contains("SN-STUDIO-205")
+    assert app.contains("Power")
+    assert app.contains("2900K")
+    assert app.contains("4200K")
+    assert app.contains("5600K")
+    assert app.contains("-10%")
+    assert app.contains("+10%")
+    assert app.contains("Mode: CCT")
+    assert app.contains("Unlink")
+    assert app.contains("Help")
+    assert app.contains("Quit")
+    // Compact Hand labels at 80 cols only.
+    assert !app.contains("Tungsten")
+    // No wide-only optical rail at 80 cols.
+    assert !app.contains("7000K")
+}
+
+test "minimum_size_guard_at_60x15_and_plan_budget" {
+    let p_small: Plan = Plan.of(60, 15)
+    assert p_small.too_small
+    let p_ok: Plan = Plan.of(72, 20)
+    assert !p_ok.too_small
+    let p_wide: Plan = Plan.of(120, 36)
+    assert p_wide.wide && p_wide.spelled_hand && p_wide.show_rail
+    assert p_wide.fader_cells >= 16u64 && p_wide.fader_cells <= 24u64
+    let p_80: Plan = Plan.of(80, 24)
+    assert !p_80.wide && !p_80.spelled_hand
+    assert p_80.fader_cells >= 16u64 && p_80.fader_cells <= 24u64
+
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(60, 15)
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("Terminal too small (need 72×20)")
+    assert app.contains("resize or press q")
+    assert !app.contains("GAFFER")
+    let act: tui.Action = press_key(mut app, mut state, 'q', 0)
+    assert act is .Quit
+    assert state.quit
+}
+
+test "inspector_buttons_are_clickable_and_studio_mode_toggles" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    // Select the Mini (Fill Light) so Studio Mode appears.
+    let _ = reduce(mut state, Msg.SelectRow { row: 2 })
+    let _ = redraw(mut app, state)
+    assert app.contains("Studio: OFF")
+    assert app.contains("78% BAT")
+    assert click_msg(mut app, mut state, Msg.ToggleStudio)
+    let settings = state.desk.lights[1].settings.clone()
+    assert settings is .Some(_)
+    match settings {
+        .Some(inner) => assert inner.bypass_battery,
+        .None => assert false
+    }
+    match last_req(state) {
+        .UpdateSettings { selector, patch } => {
+            assert selector == state.desk.lights[1].id
+            assert patch.bypass_battery is .Some(true)
+        },
+        _ => assert false
+    }
+    assert state.toast == "Fill Light: studio mode on"
+    let _ = redraw(mut app, state)
+    assert app.contains("Studio: ON")
+    assert click_msg(mut app, mut state, Msg.ToggleMode)
+    assert state.desk.lights[1].state.color_mode is .Hsv
+    let _ = redraw(mut app, state)
+    assert app.contains("Mode: HSV")
+    // Quick 2900K gel button sets absolute Kelvin and returns to CCT.
+    assert click_msg(mut app, mut state, Msg.SetKelvin { kelvin: 2900 })
+    assert state.desk.lights[1].state.kelvin == 2900u16
+    assert state.desk.lights[1].state.color_mode is .Cct
+    match last_req(state) {
+        .ApplyPatch { selector, patch } => {
+            assert selector == state.desk.lights[1].id
+            assert patch.kelvin is .Some(.Set { value: 2900 })
+            assert patch.color_mode is .Some(.Cct)
+        },
+        _ => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation
+
+test "navigate_rows_with_keys_digits_and_click" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = redraw(mut app, state)
+    // The demo opens on the first lamp so the full inspector card is visible.
+    assert state.selected == 1u64
+    assert state.selected_id == state.desk.lights[0].id
+    assert app.contains("Key Light MK.2")
+
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.selected == 2u64
+    let _ = press_key(mut app, mut state, 'j', 0)
+    assert state.selected == 3u64
+    let _ = press_key(mut app, mut state, 'k', 0)
+    assert state.selected == 2u64
+    let _ = press_key(mut app, mut state, terminal.KEY_UP, 0)
+    assert state.selected == 1u64
+    let _ = press_key(mut app, mut state, terminal.KEY_UP, 0)
+    assert state.selected == 0u64
+    assert state.selected_id == ""
+
+    // Clamp at the ends.
+    let _ = press_key(mut app, mut state, 'k', 0)
+    assert state.selected == 0u64
+    for _i in 0..10 {
+        let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    }
+    assert state.selected == 5u64
+
+    // 0 selects Master, 1-9 select instrument rows (clamped to range).
+    let _ = press_key(mut app, mut state, '0', 0)
+    assert state.selected == 0u64
+    assert state.selected_id == ""
+    let _ = press_key(mut app, mut state, '3', 0)
+    assert state.selected == 3u64
+    assert state.selected_id == state.desk.lights[2].id
+    let _ = press_key(mut app, mut state, '1', 0)
+    assert state.selected == 1u64
+    let _ = press_key(mut app, mut state, '9', 0)
+    assert state.selected == 5u64
+    let _ = press_key(mut app, mut state, '0', 0)
+
+    // Click the Rim Strip row (row 3) directly in the desk list.
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, Msg.SelectRow { row: 3 })
+    assert state.selected == 3u64
+    let _ = redraw(mut app, state)
+    assert app.contains("Light Strip")
+    assert app.contains("#ff6600 H24 S100")
+}
+
+// ---------------------------------------------------------------------------
+// Power, brightness, colour controls
+
+test "power_and_brightness_update_optimistically_and_queue_requests" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = reduce(mut state, Msg.SelectRow { row: 1 })
+    let _ = redraw(mut app, state)
+
+    // Ganged Key Light: normal arrows ride the gang master via SetLinkLevel.
+    let key_start: u8 = state.desk.lights[0].state.brightness
+    let fill_start: u8 = state.desk.lights[1].state.brightness
+    let _ = press_key(mut app, mut state, terminal.KEY_RIGHT, 0)
+    assert state.desk.lights[0].state.brightness == key_start + 5
+    assert state.desk.lights[1].state.brightness == fill_start + 5
+    match last_req(state) {
+        .SetLinkLevel { selector, level } => {
+            assert selector == state.desk.lights[0].id
+            assert level == (key_start + 5).to_i32()
+        },
+        _ => assert false
+    }
+    let _ = press_key(mut app, mut state, 'h', 0)
+    assert state.desk.lights[0].state.brightness == key_start
+    assert state.desk.lights[1].state.brightness == fill_start
+
+    // Group toggle: one lamp is off, so All Lights resolves off -> on.
+    let _ = reduce(mut state, Msg.SelectRow { row: 0 })
+    let _ = redraw(mut app, state)
+    assert state.desk.group.state.on == false
+    let act: tui.Action = press_key(mut app, mut state, 32, 0)
+    assert act is .Redraw
+    assert state.desk.group.state.on
+    assert state.desk.lights[0].state.on
+    assert state.desk.lights[3].state.on
+    assert state.toast == "All Lights: on"
+    match last_req(state) {
+        .ApplyPatch { selector, patch } => {
+            assert selector == "all"
+            assert patch.power is .Some(.Toggle)
+        },
+        _ => assert false
+    }
+    let _ = redraw(mut app, state)
+    assert app.contains("All Lights: on")
+
+    // Loose Rim Strip: arrows patch its brightness directly.
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.selected == 3u64
+    let start: u8 = state.desk.lights[2].state.brightness
+    let _ = press_key(mut app, mut state, terminal.KEY_RIGHT, 0)
+    assert state.desk.lights[2].state.brightness == start + 5
+    match last_req(state) {
+        .ApplyPatch { selector, patch } => {
+            assert selector == state.desk.lights[2].id
+            assert patch.brightness is .Some(.By { delta: 5 })
+        },
+        _ => assert false
+    }
+    let _ = press_key(mut app, mut state, 'l', 0)
+    assert state.desk.lights[2].state.brightness == start + 10
+    let _ = press_key(mut app, mut state, 'h', 0)
+    assert state.desk.lights[2].state.brightness == start + 5
+    let _ = press_key(mut app, mut state, terminal.KEY_LEFT, 0)
+    assert state.desk.lights[2].state.brightness == start
+    let _ = press_key(mut app, mut state, 'L', 0)
+    assert state.desk.lights[2].state.brightness == start + 1
+    // Optimistic drift shows a subtle ghost tick at the confirmed value (85%).
+    let _ = redraw(mut app, state)
+    assert app.contains("┆85%")
+    let _ = press_key(mut app, mut state, 'H', 0)
+    assert state.desk.lights[2].state.brightness == start
+    // Shift+arrows are fine ±1% steps.
+    let _ = press_key(mut app, mut state, terminal.KEY_RIGHT, terminal.MOD_SHIFT)
+    assert state.desk.lights[2].state.brightness == start + 1
+    match last_req(state) {
+        .ApplyPatch { patch, .. } => assert patch.brightness is .Some(.By { delta: 1 }),
+        _ => assert false
+    }
+    let _ = press_key(mut app, mut state, terminal.KEY_LEFT, terminal.MOD_SHIFT)
+    assert state.desk.lights[2].state.brightness == start
+
+    // Enter and Space both toggle the selected lamp's power.
+    let _ = press_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert !state.desk.lights[2].state.on
+    let _ = press_key(mut app, mut state, 32, 0)
+    assert state.desk.lights[2].state.on
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+}
+
+test "kelvin_hsv_saturation_and_mode_controls" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    // Select Key Light (CCT).
+    let _ = reduce(mut state, Msg.SelectRow { row: 1 })
+    let _ = redraw(mut app, state)
+    assert state.desk.lights[0].state.kelvin == 4200u16
+
+    let _ = press_key(mut app, mut state, '[', 0)
+    assert state.desk.lights[0].state.kelvin == 4100u16
+    assert state.toast == "Key Light: 4100K"
+    match last_req(state) {
+        .ApplyPatch { selector, patch } => {
+            assert selector == state.desk.lights[0].id
+            assert patch.kelvin is .Some(.By { delta: -100 })
+        },
+        _ => assert false
+    }
+    let _ = press_key(mut app, mut state, ']', 0)
+    assert state.desk.lights[0].state.kelvin == 4200u16
+    let _ = press_key(mut app, mut state, ']', 0)
+    assert state.desk.lights[0].state.kelvin == 4300u16
+
+    // CCT -> HSV: subsequent brackets move hue by 15 degrees, braces move saturation.
+    let _ = press_key(mut app, mut state, 'c', 0)
+    assert state.desk.lights[0].state.color_mode is .Hsv
+    let _ = redraw(mut app, state)
+    assert app.contains("Mode: HSV")
+    assert app.contains("H0 S0")
+    let _ = press_key(mut app, mut state, ']', 0)
+    assert state.desk.lights[0].state.hue == 15u16
+    assert state.toast == "Key Light: H15"
+    match last_req(state) {
+        .ApplyPatch { patch, .. } => assert patch.hue is .Some(.By { delta: 15 }),
+        _ => assert false
+    }
+    let _ = press_key(mut app, mut state, '[', 0)
+    assert state.desk.lights[0].state.hue == 0u16
+    let _ = press_key(mut app, mut state, '}', 0)
+    assert state.desk.lights[0].state.saturation == 10u8
+    let _ = press_key(mut app, mut state, '{', 0)
+    assert state.desk.lights[0].state.saturation == 0u8
+    let _ = press_key(mut app, mut state, 'c', 0)
+    assert state.desk.lights[0].state.color_mode is .Cct
+    let _ = redraw(mut app, state)
+    assert app.contains("Mode: CCT")
+    assert_layout_clean(app)
+
+    // Explicit message variants used by the inspector buttons.
+    let _ = reduce(mut state, Msg.AdjustBrightness { delta: 10 })
+    let _ = reduce(mut state, Msg.AdjustTemp { delta: 200 })
+    let _ = reduce(mut state, Msg.AdjustSat { delta: 10 })
+    assert state.desk.lights[0].state.brightness == 88u8
+    assert state.desk.lights[0].state.kelvin == 4500u16
+    assert state.desk.lights[0].state.saturation == 10u8
+}
+
+test "identify_undo_rescan_and_power_messages" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = redraw(mut app, state)
+    let _ = press_key(mut app, mut state, 'i', 0)
+    match last_req(state) {
+        .Identify { selector } => assert selector == state.desk.lights[0].id,
+        _ => assert false
+    }
+    assert state.toast == "Identifying Key Light"
+    let _ = reduce(mut state, Msg.SelectRow { row: 0 })
+    let _ = press_key(mut app, mut state, 'i', 0)
+    match last_req(state) {
+        .Identify { selector } => assert selector == "all",
+        _ => assert false
+    }
+    assert state.toast == "Identifying All Lights"
+    let _ = press_key(mut app, mut state, 'u', 0)
+    assert last_req(state) is .Back
+    // Lowercase b is no longer Undo.
+    let before: u64 = state.pending_cmds.len()
+    let _ = press_key(mut app, mut state, 'b', 0)
+    assert state.pending_cmds.len() == before
+    let _ = press_key(mut app, mut state, 'r', 0)
+    assert last_req(state) is .Rescan
+    assert state.toast == "Scanning for lights…"
+    // Button message variants.
+    let _ = reduce(mut state, Msg.Identify)
+    let _ = reduce(mut state, Msg.Undo)
+    let _ = reduce(mut state, Msg.Rescan)
+    assert last_req(state) is .Rescan
+}
+
+test "solo_trim_alt_arrows_and_a_mode_trim_alone" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = reduce(mut state, Msg.SelectRow { row: 1 })
+    let key_id: str = state.desk.lights[0].id.clone()
+    let fill_id: str = state.desk.lights[1].id.clone()
+    let _ = redraw(mut app, state)
+
+    // Alt+Right trims Key alone without moving Fill.
+    let _ = press_key(mut app, mut state, terminal.KEY_RIGHT, terminal.MOD_ALT)
+    assert state.desk.lights[0].state.brightness == 83u8
+    assert state.desk.lights[1].state.brightness == 64u8
+    match last_req(state) {
+        .SetBrightnessAlone { id, brightness } => {
+            assert id == key_id
+            assert brightness == 83u8
+        },
+        _ => assert false
+    }
+    assert state.toast.contains("Solo trim")
+    // Offsets are relearned around the reference lamp.
+    assert state.desk.links[0].members[1].offset == -19i32
+
+    // 'a' arms solo-trim mode with a crisp header indicator.
+    let _ = press_key(mut app, mut state, 'a', 0)
+    assert state.solo_trim
+    assert state.modal is .None
+    let _ = redraw(mut app, state)
+    assert app.contains("SOLO TRIM")
+    let _ = press_key(mut app, mut state, terminal.KEY_RIGHT, 0)
+    assert state.desk.lights[0].state.brightness == 88u8
+    assert state.desk.lights[1].state.brightness == 64u8
+    match last_req(state) {
+        .SetBrightnessAlone { id, brightness } => {
+            assert id == key_id
+            assert brightness == 88u8
+        },
+        _ => assert false
+    }
+    // Moving rows auto-clears solo trim mode.
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert !state.solo_trim
+    let _ = redraw(mut app, state)
+    assert !app.contains("SOLO TRIM")
+    // Fill stayed solo-untouched; Key remains in the gang.
+    assert state.desk.lights[1].id == fill_id
+    assert state.desk.links[0].members[0].id == key_id
+
+    // Alt+Left trims back alone.
+    let _ = reduce(mut state, Msg.SelectRow { row: 1 })
+    let _ = press_key(mut app, mut state, terminal.KEY_LEFT, terminal.MOD_ALT)
+    assert state.desk.lights[0].state.brightness == 83u8
+    assert state.desk.lights[1].state.brightness == 64u8
+}
+
+test "blackout_is_reversible_and_restores_only_lit_lamps" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = redraw(mut app, state)
+    // Ring is already off and Neo is offline/off: only 3 lamps are lit.
+    assert state.desk.lights[0].state.on
+    assert state.desk.lights[1].state.on
+    assert state.desk.lights[2].state.on
+    assert !state.desk.lights[3].state.on
+    assert !state.desk.lights[4].state.on
+
+    // Lowercase b is free and does nothing.
+    let _ = press_key(mut app, mut state, 'b', 0)
+    assert !state.blackout_active
+    assert state.pending_cmds.len() == 0u64
+
+    let _ = press_key(mut app, mut state, 'B', 0)
+    assert state.blackout_active
+    assert state.blackout_ids.len() == 3u64
+    assert !state.desk.lights[0].state.on
+    assert !state.desk.lights[1].state.on
+    assert !state.desk.lights[2].state.on
+    match last_req(state) {
+        .ApplyPatch { selector, patch } => {
+            assert selector == "all"
+            assert patch.power is .Some(.Off)
+        },
+        _ => assert false
+    }
+    assert state.toast == "Blacked out 3 lamps"
+    let _ = redraw(mut app, state)
+    assert app.contains("BLACKOUT")
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+
+    // Second B lifts blackout, restoring only the previously lit IDs.
+    let _ = press_key(mut app, mut state, 'B', 0)
+    assert !state.blackout_active
+    assert state.blackout_ids.len() == 0u64
+    assert state.desk.lights[0].state.on
+    assert state.desk.lights[1].state.on
+    assert state.desk.lights[2].state.on
+    assert !state.desk.lights[3].state.on
+    assert !state.desk.lights[4].state.on
+    assert state.desk.lights[0].state.brightness == 78u8
+    match last_req(state) {
+        .ApplyPatch { selector, patch } => {
+            assert selector == state.desk.lights[2].id
+            assert patch.power is .Some(.On)
+        },
+        _ => assert false
+    }
+    assert state.toast == "Blackout lifted"
+    let _ = redraw(mut app, state)
+    assert !app.contains("BLACKOUT")
+}
+
+test "f1_f2_instant_cue_recall_and_invalid_cue" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = redraw(mut app, state)
+    let _ = press_key(mut app, mut state, terminal.KEY_F1, 0)
+    match last_req(state) {
+        .ApplyScene { name } => assert name == "Interview",
+        _ => assert false
+    }
+    assert state.toast == "Cue F1: Interview"
+    let _ = press_key(mut app, mut state, terminal.KEY_F1 + 1, 0)
+    match last_req(state) {
+        .ApplyScene { name } => assert name == "Product Shot",
+        _ => assert false
+    }
+    assert state.toast == "Cue F2: Product Shot"
+    let before: u64 = state.pending_cmds.len()
+    let _ = press_key(mut app, mut state, terminal.KEY_F1 + 2, 0)
+    assert state.pending_cmds.len() == before
+    assert state.toast == "No cue F3"
+}
+
+test "name_anchored_selection_survives_snapshot_reorder" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = reduce(mut state, Msg.SelectRow { row: 3 })
+    let strip_id: str = state.desk.lights[2].id.clone()
+    assert state.selected_id == strip_id
+    assert state.selected == 3u64
+    let _ = redraw(mut app, state)
+
+    let desk = demo_desk()
+    let reordered: Vec<gaffer.ipc.LightView> = [
+        desk.lights[3].clone(),
+        desk.lights[4].clone(),
+        desk.lights[0].clone(),
+        desk.lights[1].clone(),
+        desk.lights[2].clone()
+    ]
+    desk.lights = reordered
+    let _ = reduce(mut state, Msg.DeskSnapshot { desk: desk })
+    // Rim Strip moved from row 3 to row 5; the anchor follows its id.
+    assert state.selected_id == strip_id
+    assert state.selected == 5u64
+    assert target_name(state) == "Rim Strip"
+    match selected_light_index(state) {
+        .Some(ix) => assert state.desk.lights[ix].id == strip_id,
+        .None => assert false
+    }
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+}
+
+// ---------------------------------------------------------------------------
+// Modals
+
+test "scenes_modal_apply_save_delete_and_close" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = press_key(mut app, mut state, 's', 0)
+    assert state.modal is .Scenes
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("Scenes")
+    assert app.contains("Interview")
+    assert app.contains("Product Shot")
+    assert app.contains("SAVE AS")
+    assert app.contains("Apply")
+    assert app.contains("Save")
+    assert app.contains("Delete")
+    assert app.contains("Close")
+
+    // Type a scene name into the TextInputState, then backspace and retype.
+    let _ = press_key(mut app, mut state, 'S', 0)
+    let _ = press_key(mut app, mut state, 't', 0)
+    let _ = press_key(mut app, mut state, 'u', 0)
+    let _ = press_key(mut app, mut state, 'd', 0)
+    let _ = press_key(mut app, mut state, 'y', 0)
+    assert state.scene_input.text() == "Study"
+    let _ = press_key(mut app, mut state, terminal.KEY_BACKSPACE, 0)
+    assert state.scene_input.text() == "Stud"
+    let _ = press_key(mut app, mut state, 'y', 0)
+    assert state.scene_input.text() == "Study"
+    let _ = redraw(mut app, state)
+    assert app.contains("Study")
+    assert click_msg(mut app, mut state, Msg.SceneSave)
+    assert state.desk.scenes.len() == 3u64
+    assert state.desk.scenes[2] == "Study"
+    match last_req(state) {
+        .SaveScene { name } => assert name == "Study",
+        _ => assert false
+    }
+    assert state.scene_input.text() == ""
+
+    // Select the second scene and apply it with Enter.
+    let _ = press_key(mut app, mut state, terminal.KEY_UP, 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_UP, 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_UP, 0)
+    assert state.modal_cursor == 0u64
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.modal_cursor == 1u64
+    let _ = press_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert state.modal is .None
+    match last_req(state) {
+        .ApplyScene { name } => assert name == "Product Shot",
+        _ => assert false
+    }
+    assert state.toast == "Applying scene Product Shot"
+
+    // Reopen, delete "Product Shot" with Ctrl-X, and close with Esc.
+    let _ = press_key(mut app, mut state, 's', 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    let _ = press_key(mut app, mut state, 'x', terminal.MOD_CTRL)
+    assert state.desk.scenes.len() == 2u64
+    match last_req(state) {
+        .DeleteScene { name } => assert name == "Product Shot",
+        _ => assert false
+    }
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .None
+    let _ = redraw(mut app, state)
+    assert !app.contains("SAVE AS")
+}
+
+test "scenes_modal_keyboard_apply_and_click_buttons" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = press_key(mut app, mut state, 's', 0)
+    let _ = redraw(mut app, state)
+    // Click the Product Shot scene row, then the Apply button.
+    assert click_msg(mut app, mut state, Msg.SceneSelect { index: 1 })
+    assert state.modal_cursor == 1u64
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, Msg.SceneApply)
+    assert state.modal is .None
+    match last_req(state) {
+        .ApplyScene { name } => assert name == "Product Shot",
+        _ => assert false
+    }
+    // Save via Ctrl-S directly from the input.
+    let _ = press_key(mut app, mut state, 's', 0)
+    for c in "Dusk".chars() {
+        let _ = press_key(mut app, mut state, c, 0)
+    }
+    assert state.scene_input.text() == "Dusk"
+    let _ = press_key(mut app, mut state, 's', terminal.MOD_CTRL)
+    assert state.desk.scenes.contains("Dusk")
+    match last_req(state) {
+        .SaveScene { name } => assert name == "Dusk",
+        _ => assert false
+    }
+}
+
+test "hand_options_modal_toggles_previews_and_lowercase_jk" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = press_key(mut app, mut state, 'o', 0)
+    assert state.modal is .Hand
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("The Hand")
+    assert app.contains("tungsten")
+    assert app.contains("fade")
+    assert app.contains("soft-switch")
+    assert app.contains("in-turn")
+    assert app.contains("nod")
+    assert app.contains("dimming warms the light")
+    assert app.contains("[x]")
+    assert app.contains("[ ]")
+    // Live step-curve preview for the selected option.
+    assert app.contains("PREVIEW")
+    assert app.contains("travel()")
+
+    // Lowercase j/k navigate the modal (not only uppercase J/K).
+    let _ = press_key(mut app, mut state, 'j', 0)
+    assert state.modal_cursor == 1u64
+    let _ = redraw(mut app, state)
+    assert app.contains("fade · travel()")
+    let _ = press_key(mut app, mut state, 32, 0)
+    assert state.desk.options.fade
+    match last_req(state) {
+        .SetOption { name, on } => {
+            assert name == "fade"
+            assert on
+        },
+        _ => assert false
+    }
+    assert state.toast == "Fade: on"
+    let _ = press_key(mut app, mut state, 'k', 0)
+    assert state.modal_cursor == 0u64
+
+    // In-turn preview uses in_turn().
+    let _ = press_key(mut app, mut state, 'j', 0)
+    let _ = press_key(mut app, mut state, 'j', 0)
+    let _ = press_key(mut app, mut state, 'j', 0)
+    assert state.modal_cursor == 3u64
+    let _ = redraw(mut app, state)
+    assert app.contains("in_turn()")
+    assert app.contains("180ms stagger")
+
+    // Digit shortcut toggles tungsten off.
+    let _ = press_key(mut app, mut state, '1', 0)
+    assert !state.desk.options.tungsten
+    match last_req(state) {
+        .SetOption { name, on } => {
+            assert name == "tungsten"
+            assert !on
+        },
+        _ => assert false
+    }
+    // Click toggle on nod.
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, Msg.OptionToggle { index: 4 })
+    assert state.desk.options.nod == false
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .None
+}
+
+test "spelled_hand_footer_is_clickable_and_compact_below_100" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+    let _ = redraw(mut app, state)
+    assert app.contains("Tungsten")
+    assert app.contains("Soft Switch")
+    assert click_msg(mut app, mut state, Msg.OptionToggle { index: 1 })
+    assert state.desk.options.fade
+    assert state.toast == "Fade: on"
+    match last_req(state) {
+        .SetOption { name, on } => {
+            assert name == "fade"
+            assert on
+        },
+        _ => assert false
+    }
+    // Compact labels only at 80 cols.
+    let app80: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let state80 = demo()
+    let _ = redraw(mut app80, state80)
+    assert !app80.contains("Tungsten")
+    assert !app80.contains("Soft Switch")
+    let _ = state80
+}
+
+test "gang_modal_links_modes_levels_unlinks_and_lowercase_jk" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
+
+    // Group selection cannot manage gangs.
+    let _ = reduce(mut state, Msg.SelectRow { row: 0 })
+    let _ = press_key(mut app, mut state, 'g', 0)
+    let _ = redraw(mut app, state)
+    assert app.contains("Gang Manager")
+    assert app.contains("Select a single lamp")
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+
+    // Select Key Light, which is in an offset gang with Fill Light.
+    let _ = reduce(mut state, Msg.SelectRow { row: 1 })
+    let _ = press_key(mut app, mut state, 'g', 0)
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("Key Light · in gang (Δ offset, 2 lamps)")
+    assert app.contains("LINK PARTNER")
+    assert app.contains("Fill Light")
+    assert app.contains("Mode: Δ offset")
+    assert !app.contains("Mode: off")
+    assert !app.contains("⧉ off")
+    assert app.contains("Link")
+    assert app.contains("Mirror")
+    assert app.contains("Level -5")
+    assert app.contains("Level +5")
+    assert app.contains("Unlink")
+
+    // Lowercase j/k move among partners; pick Rim Strip (second candidate).
+    let _ = press_key(mut app, mut state, 'j', 0)
+    assert state.gang_partner == 1u64
+    let _ = press_key(mut app, mut state, 'k', 0)
+    assert state.gang_partner == 0u64
+    let _ = press_key(mut app, mut state, 'j', 0)
+    assert state.gang_partner == 1u64
+    let _ = press_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    match last_req(state) {
+        .Link { selectors, mirror } => {
+            assert selectors.len() == 2u64
+            assert selectors[0] == state.desk.lights[0].id
+            assert selectors[1] == state.desk.lights[2].id
+            assert !mirror
+        },
+        _ => assert false
+    }
+    assert state.toast == "Linked Key Light with Rim Strip"
+
+    // Mirror variant.
+    let _ = reduce(mut state, Msg.GangLink { mirror: true })
+    match last_req(state) {
+        .Link { mirror, .. } => assert mirror,
+        _ => assert false
+    }
+
+    // Mode toggle (m) updates optimistically and queues SetLinkMode.
+    let _ = press_key(mut app, mut state, 'm', 0)
+    match last_req(state) {
+        .SetLinkMode { selector, mode } => {
+            assert selector == state.desk.lights[0].id
+            assert mode == "mirror"
+        },
+        _ => assert false
+    }
+    let gopt = state.desk.lights[0].gang.clone()
+    match gopt {
+        .Some(g) => assert g.mode == "mirror",
+        .None => assert false
+    }
+    let _ = redraw(mut app, state)
+    assert app.contains("Mode: =MIR")
+    assert !app.contains("Mode: off")
+
+    // Level +5 moves the whole gang together (Key 78 -> 83, Fill 64 -> 69).
+    let key_before: u8 = state.desk.lights[0].state.brightness
+    let fill_before: u8 = state.desk.lights[1].state.brightness
+    let _ = press_key(mut app, mut state, terminal.KEY_RIGHT, 0)
+    assert state.desk.lights[0].state.brightness == key_before + 5
+    assert state.desk.lights[1].state.brightness == fill_before + 5
+    match last_req(state) {
+        .SetLinkLevel { selector, level } => {
+            assert selector == state.desk.lights[0].id
+            assert level == 83i32
+        },
+        _ => assert false
+    }
+    let _ = press_key(mut app, mut state, terminal.KEY_LEFT, 0)
+    assert state.desk.lights[0].state.brightness == key_before
+    assert state.desk.lights[1].state.brightness == fill_before
+
+    // Unlink via key and via clickable button.
+    let _ = press_key(mut app, mut state, 'u', 0)
+    assert state.desk.lights[0].gang is .None
+    match last_req(state) {
+        .Unlink { selector } => assert selector == state.desk.lights[0].id,
+        _ => assert false
+    }
+    let _ = reduce(mut state, Msg.GangModeToggle)
+    assert state.toast == "Key Light is not in a gang"
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, Msg.CloseModal)
+    assert state.modal is .None
+
+    // Inspector mode/unlink controls also report a loose lamp cleanly.
+    let _ = reduce(mut state, Msg.SelectRow { row: 3 })
+    let _ = reduce(mut state, Msg.ToggleLinkMode)
+    assert state.toast == "Rim Strip is not in a gang"
+    let _ = reduce(mut state, Msg.Unlink)
+    assert state.toast == "Rim Strip is not in a gang"
+}
+
+test "add_device_modal_parses_address_and_optional_name" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = press_key(mut app, mut state, 'A', 0)
+    assert state.modal is .AddDevice
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("Add Device")
+    assert app.contains("Address (host[:port])")
+    assert app.contains("Name (optional)")
+    assert app.contains("192.168.1.42:9123")
+
+    for c in "192.168.1.50:9124".chars() {
+        let _ = press_key(mut app, mut state, c, 0)
+    }
+    assert state.add_addr.text() == "192.168.1.50:9124"
+    // Switch to the name field with Down and type.
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.add_field == 1u8
+    for c in "Boom".chars() {
+        let _ = press_key(mut app, mut state, c, 0)
+    }
+    assert state.add_name.text() == "Boom"
+    let _ = redraw(mut app, state)
+    assert app.contains("Boom")
+    let _ = press_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert state.modal is .None
+    match last_req(state) {
+        .AddDevice { address, port, name } => {
+            assert address == "192.168.1.50"
+            assert port == 9124u16
+            match name {
+                .Some(n) => assert n == "Boom",
+                .None => assert false
+            }
+        },
+        _ => assert false
+    }
+    assert state.toast == "Adding 192.168.1.50:9124"
+
+    // Default port 9123 and no name; empty address is rejected.
+    let _ = press_key(mut app, mut state, 'A', 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert state.modal is .AddDevice
+    assert state.toast == "Enter a device address"
+    for c in "10.0.0.7".chars() {
+        let _ = press_key(mut app, mut state, c, 0)
+    }
+    let _ = reduce(mut state, Msg.AddSubmit)
+    match last_req(state) {
+        .AddDevice { address, port, name } => {
+            assert address == "10.0.0.7"
+            assert port == 9123u16
+            assert name is .None
+        },
+        _ => assert false
+    }
+    // Invalid port rejected.
+    let _ = press_key(mut app, mut state, 'A', 0)
+    for c in "10.0.0.7:99999".chars() {
+        let _ = press_key(mut app, mut state, c, 0)
+    }
+    let _ = reduce(mut state, Msg.AddSubmit)
+    assert state.modal is .AddDevice
+    assert state.toast.contains("Invalid port")
+    // Click the Cancel button.
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, Msg.CloseModal)
+    assert state.modal is .None
+}
+
+// ---------------------------------------------------------------------------
+// Filter, help, quit, panels, live status
+
+test "tab_toggles_inspector_pane_at_80x24" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = redraw(mut app, state)
+    assert app.contains("INSPECTOR")
+    let _ = press_key(mut app, mut state, terminal.KEY_TAB, 0)
+    assert !state.show_inspector
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert !app.contains("INSPECTOR")
+    assert app.contains("Rim Strip")
+    let _ = press_key(mut app, mut state, terminal.KEY_TAB, 0)
+    assert state.show_inspector
+    let _ = redraw(mut app, state)
+    assert app.contains("INSPECTOR")
+}
+
+test "filter_bar_filters_lights_and_clamps_selection" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = redraw(mut app, state)
+
+    let _ = press_key(mut app, mut state, '/', 0)
+    assert state.filter_editing
+    let _ = redraw(mut app, state)
+    assert app.contains("Filter lights...")
+
+    for c in "mini".chars() {
+        let _ = press_key(mut app, mut state, c, 0)
+    }
+    assert state.filter == "mini"
+    let visible: Vec<u64> = visible_light_indices(state.desk.lights, state.filter)
+    assert visible.len() == 1u64
+    let _ = redraw(mut app, state)
+    assert app.contains("Fill Light")
+    assert !app.contains("Halo Ring")
+    assert !app.contains("Rim Strip")
+
+    // Up/Down while filtering keeps selection within the filtered rows.
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.selected == 1u64
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.selected == 1u64
+    let _ = press_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert !state.filter_editing
+    assert state.filter == "mini"
+    let _ = redraw(mut app, state)
+    assert app.contains("/ mini")
+    assert app.contains("Esc clears")
+
+    // Reopen filter, Esc clears it and restores all lights.
+    let _ = press_key(mut app, mut state, '/', 0)
+    assert state.filter_input.text() == "mini"
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert !state.filter_editing
+    assert state.filter == ""
+    let _ = redraw(mut app, state)
+    assert app.contains("Halo Ring")
+    assert app.contains("Rim Strip")
+    assert_layout_clean(app)
+
+    // No matches still leaves All Lights selectable.
+    let _ = press_key(mut app, mut state, '/', 0)
+    for c in "zzzz".chars() {
+        let _ = press_key(mut app, mut state, c, 0)
+    }
+    assert visible_light_indices(state.desk.lights, state.filter).len() == 0u64
+    assert state.selected == 0u64
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.filter == ""
+}
+
+test "help_overlay_opens_and_closes_and_quit_keys_work" {
+    let state = demo()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = press_key(mut app, mut state, '?', 0)
+    assert state.modal is .Help
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("Help — Keys & Mouse")
+    assert app.contains("NAVIGATION")
+    assert app.contains("BRIGHTNESS & COLOR")
+    assert app.contains("CUES & PANELS")
+    assert app.contains("MOUSE")
+    assert app.contains("Space/Enter power")
+    assert app.contains("F1–F9")
+    assert app.contains("B blackout")
+    assert app.contains("Tab inspector")
+    assert app.contains("q / Ctrl-C quits")
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .None
+    let _ = redraw(mut app, state)
+    assert !app.contains("NAVIGATION")
+
+    // ? toggles the help overlay closed too.
+    let _ = press_key(mut app, mut state, '?', 0)
+    let _ = press_key(mut app, mut state, '?', 0)
+    assert state.modal is .None
+
+    // q quits.
+    let act: tui.Action = press_key(mut app, mut state, 'q', 0)
+    assert act is .Quit
+    assert state.quit
+
+    // Ctrl-C quits from any fresh state.
+    let state2 = demo()
+    let act2: tui.Action = reduce(mut state2, Msg.Key { code: 'c', mods: terminal.MOD_CTRL })
+    assert act2 is .Quit
+    assert state2.quit
+    let state3 = demo()
+    let act3: tui.Action = reduce(mut state3, Msg.Key { code: 3, mods: 0 })
+    assert act3 is .Quit
+
+    // The event-to-message adapter used by tui.run also turns q into Quit.
+    let state4 = demo()
+    let ev: terminal.Event = terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }
+    let act4: tui.Action = on_event_demo(mut state4, ev)
+    assert act4 is .Quit
+    assert state4.quit
+}
+
+test "live_status_badge_snapshots_and_failures" {
+    let state = AppState.live("/tmp/gaffer-test.sock")
+    assert state.status is .Reconnecting
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
+    let _ = redraw(mut app, state)
+    assert app.contains("RECONNECTING")
+    assert app.contains("Connecting to gafferd")
+
+    let _ = reduce(mut state, Msg.DeskSnapshot { desk: demo_desk() })
+    assert state.status is .Connected
+    let _ = redraw(mut app, state)
+    assert app.contains("CONNECTED")
+    assert app.contains("online 4/5")
+    assert app.contains("All Lights")
+    assert state.selected == 1u64
+    assert state.selected_id == state.desk.lights[0].id
+
+    let _ = reduce(mut state, Msg.Disconnected { reason: "Connection lost — reconnecting…" })
+    assert state.status is .Reconnecting
+    assert state.toast == "Connection lost — reconnecting…"
+    assert state.toast_error
+    let _ = reduce(mut state, Msg.Connected)
+    assert state.status is .Connected
+    assert state.toast == "Connected to gafferd"
+    assert !state.toast_error
+    let _ = reduce(mut state, Msg.CommandFailed { text: "boom" })
+    assert state.toast == "boom"
+    assert state.toast_error
+    let _ = reduce(mut state, Msg.Toast { text: "hello" })
+    assert state.toast == "hello"
+    assert !state.toast_error
+}
+
+test "cli_argument_parsing_covers_flags_and_errors" {
+    let a: CliOptions = parse_args(["--demo"])
+    assert a.demo && !a.help && !a.version && a.socket is .None && a.error is .None
+    let b: CliOptions = parse_args(["--socket", "/tmp/x.sock"])
+    assert b.socket is .Some(_)
+    match b.socket {
+        .Some(p) => assert p == "/tmp/x.sock",
+        .None => assert false
+    }
+    let c: CliOptions = parse_args(["--socket=/tmp/y.sock", "--demo"])
+    assert c.demo
+    match c.socket {
+        .Some(p) => assert p == "/tmp/y.sock",
+        .None => assert false
+    }
+    assert parse_args(["--help"]).help
+    assert parse_args(["-h"]).help
+    assert parse_args(["--version"]).version
+    assert parse_args(["-V"]).version
+    let missing: CliOptions = parse_args(["--socket"])
+    assert missing.error is .Some(_)
+    let unknown: CliOptions = parse_args(["--nope"])
+    assert unknown.error is .Some(_)
+    match unknown.error {
+        .Some(message) => assert message.contains("--nope"),
+        .None => assert false
+    }
+}
+
+test "helpers_render_demo_badges_previews_and_filtered_rows" {
+    let state = demo()
+    assert state.desk.lights.len() == 5u64
+    assert state.desk.online_count == 4u32
+    assert state.desk.lights[0].online
+    assert !state.desk.lights[4].online
+    assert state.desk.lights[2].state.color_mode is .Hsv
+    assert state.desk.lights[1].battery is .Some(_)
+    assert state.desk.scenes.len() == 2u64
+    assert state.desk.scene_previews.len() == 2u64
+    assert state.desk.scene_previews[0].name == "Interview"
+    assert state.desk.scene_previews[0].active
+    assert !state.desk.scene_previews[0].drifted
+    assert state.desk.scene_previews[0].swatches.len() == 5u64
+    assert state.desk.scene_previews[1].name == "Product Shot"
+    assert !state.desk.scene_previews[1].active
+    // Every visible row plus the All Lights row are accounted for.
+    let all: Vec<u64> = visible_light_indices(state.desk.lights, "")
+    assert all.len() == 5u64
+    assert visible_row_count(state) == 6u64
+    let hue: Vec<u64> = visible_light_indices(state.desk.lights, "halo")
+    assert hue.len() == 1u64 && hue[0] == 3u64
+    let gang: Vec<u64> = visible_light_indices(state.desk.lights, "mk2")
+    assert gang.len() == 1u64 && gang[0] == 0u64
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "gaffer.sim"
+    version: "0.1.0"
+    entry: "gaffer.sim.main"
+    caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "gaffer.core" }
+    ]
+    ffi: Ffi {}
+}
