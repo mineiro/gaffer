@@ -1343,3 +1343,17 @@ test "Pass 3: desired-vs-confirmed fade marker ratio covers rest, mid-fade, ramp
     let .Some(r_down) = confirmed_ratio(off_80, .Some(on_35)) else { assert false; return }
     assert (r_down - 0.35).abs() < 0.001
 }
+
+test "idle poll timer only arms for expiring toasts or offline auto-reconnect" {
+    let demo = AppState.for_demo(false)
+    assert !needs_poll_timer(demo)
+    set_toast(mut demo, "Saved", .Ok)
+    assert needs_poll_timer(demo)
+    reduce(mut demo, .DismissToast)
+    assert !needs_poll_timer(demo)
+
+    let live = AppState.offline(false)
+    assert needs_poll_timer(live)
+    live.mode = .Live
+    assert !needs_poll_timer(live)
+}

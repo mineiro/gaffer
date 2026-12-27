@@ -9,6 +9,7 @@ pub extern service SystemSys {
     priv fn menu_install() -> () = "gaffer_sys_menu_install";
     priv fn menu_sync(status: [u8], cues: [u8], active_cue: i32, flags: i32) -> () = "gaffer_sys_menu_sync";
     priv fn poll_action() -> i32 = "gaffer_sys_poll_action";
+    priv fn take_prefs_dirty() -> i32 = "gaffer_sys_take_prefs_dirty";
     priv fn menu_teardown() -> () = "gaffer_sys_menu_teardown";
 }
 
@@ -36,6 +37,9 @@ pub fn system_menu_sync(status: str, cues_nl: str, active_cue: i32, flags: i32) 
 
 /// Poll the next queued native macOS menu / Menu Bar Extra action code (0 if none).
 pub fn system_poll_menu_action() -> i32 needs { SystemSys } { SystemSys.poll_action() }
+
+/// Returns true once whenever macOS notifies that appearance, accent color, or Reduce Motion changed.
+pub fn system_take_prefs_dirty() -> bool needs { SystemSys } { SystemSys.take_prefs_dirty() != 0 }
 
 /// Cleanly remove the NSStatusBar Menu Bar Extra before process exit.
 pub fn system_menu_teardown() needs { SystemSys } { SystemSys.menu_teardown() }

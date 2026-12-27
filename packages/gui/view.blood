@@ -54,6 +54,11 @@ pub fn mini_window_spec(s: AppState) -> ui.app.WindowSpec {
     }
 }
 
+/// Whether the 1 Hz `.Tick` timer needs to run (toast countdown or offline reconnect).
+pub fn needs_poll_timer(s: AppState) -> bool {
+    s.toast_ttl > 0u64 || (s.mode is .Offline && s.auto_reconnect)
+}
+
 pub fn shell(s: AppState, mut sh: ui.app.Shell<DeskWin, Msg>) {
     if s.show_main {
         sh.window_with(DeskWin.Main, "Gaffer", window_spec(s))
@@ -66,7 +71,11 @@ pub fn shell(s: AppState, mut sh: ui.app.Shell<DeskWin, Msg>) {
     if s.sub_fd is .Some(fd) {
         sh.fd(fd, .DaemonReadable)
     }
-    sh.every("poll", std.time.millis(1000), .Tick)
+    // Only arm the 1 Hz tick while a toast is expiring or an offline desk is waiting to reconnect;
+    // when settled, zero timers run so idle CPU and GPU drop to 0.0%.
+    if needs_poll_timer(s) {
+        sh.every("poll", std.time.millis(1000), .Tick)
+    }
 }
 
 pub fn draw_win(w: DeskWin, s: AppState, mut v: ui.View<Msg>) {

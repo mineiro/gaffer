@@ -3,6 +3,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -105,6 +106,7 @@ static uint32_t g_act_tail = 0;
 
 static id g_bridge = nil;
 static int g_menus_installed = 0;
+static _Atomic int32_t g_prefs_dirty = 0;
 static id g_desk_menu = nil;
 static id g_cue_menu = nil;
 static id g_view_insp_item = nil;
@@ -181,6 +183,14 @@ static void bridge_on_menu_item(id self, SEL _cmd, id sender) {
     push_action((int32_t)tag);
 }
 
+static void bridge_on_prefs_changed(id self, SEL _cmd, id note) {
+    (void)self;
+    (void)_cmd;
+    (void)note;
+    atomic_store(&g_prefs_dirty, 1);
+    wake_appkit();
+}
+
 static id ensure_bridge(void) {
     if (g_bridge) return g_bridge;
     Class cls = objc_getClass("GafferMenuBridge");
@@ -190,6 +200,7 @@ static id ensure_bridge(void) {
         cls = objc_allocateClassPair(base, "GafferMenuBridge", 0);
         if (!cls) return nil;
         class_addMethod(cls, sel_registerName("onMenuItem:"), (IMP)bridge_on_menu_item, "v@:@");
+        class_addMethod(cls, sel_registerName("onPrefsChanged:"), (IMP)bridge_on_prefs_changed, "v@:@");
         objc_registerClassPair(cls);
     }
     id inst = ((id(*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
@@ -389,6 +400,35 @@ void gaffer_sys_menu_install(void) {
         g_view_mb_item = add_item(view_menu, nsstr("Show in Menu Bar"), "", 0ULL, ACT_MENUBAR_TOG, 1);
     }
 
+    // 5. Event-driven observers for Appearance, Accent Color, and Reduce Motion so the
+    //    app reacts immediately without needing a 1 Hz polling timer at idle.
+    id bridge = ensure_bridge();
+    if (bridge) {
+        SEL on_prefs = sel_registerName("onPrefsChanged:");
+        Class dnc_cls = objc_getClass("NSDistributedNotificationCenter");
+        if (dnc_cls) {
+            id dnc = ((id(*)(id, SEL))objc_msgSend)((id)dnc_cls, sel_registerName("defaultCenter"));
+            if (dnc) {
+                ((void(*)(id, SEL, id, SEL, id, id))objc_msgSend)(
+                    dnc, sel_registerName("addObserver:selector:name:object:"),
+                    bridge, on_prefs, nsstr("AppleInterfaceThemeChangedNotification"), nil);
+                ((void(*)(id, SEL, id, SEL, id, id))objc_msgSend)(
+                    dnc, sel_registerName("addObserver:selector:name:object:"),
+                    bridge, on_prefs, nsstr("AppleColorPreferencesChangedNotification"), nil);
+            }
+        }
+        Class ws_cls = objc_getClass("NSWorkspace");
+        if (ws_cls) {
+            id ws = ((id(*)(id, SEL))objc_msgSend)((id)ws_cls, sel_registerName("sharedWorkspace"));
+            id nc = ws ? ((id(*)(id, SEL))objc_msgSend)(ws, sel_registerName("notificationCenter")) : nil;
+            if (nc) {
+                ((void(*)(id, SEL, id, SEL, id, id))objc_msgSend)(
+                    nc, sel_registerName("addObserver:selector:name:object:"),
+                    bridge, on_prefs, nsstr("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"), nil);
+            }
+        }
+    }
+
     objc_autoreleasePoolPop(pool);
 }
 
@@ -491,8 +531,25 @@ int32_t gaffer_sys_poll_action(void) {
     return out;
 }
 
+int32_t gaffer_sys_take_prefs_dirty(void) {
+    return atomic_exchange(&g_prefs_dirty, 0);
+}
+
 void gaffer_sys_menu_teardown(void) {
     void *pool = objc_autoreleasePoolPush();
+    if (g_bridge) {
+        Class dnc_cls = objc_getClass("NSDistributedNotificationCenter");
+        if (dnc_cls) {
+            id dnc = ((id(*)(id, SEL))objc_msgSend)((id)dnc_cls, sel_registerName("defaultCenter"));
+            if (dnc) ((void(*)(id, SEL, id))objc_msgSend)(dnc, sel_registerName("removeObserver:"), g_bridge);
+        }
+        Class ws_cls = objc_getClass("NSWorkspace");
+        if (ws_cls) {
+            id ws = ((id(*)(id, SEL))objc_msgSend)((id)ws_cls, sel_registerName("sharedWorkspace"));
+            id nc = ws ? ((id(*)(id, SEL))objc_msgSend)(ws, sel_registerName("notificationCenter")) : nil;
+            if (nc) ((void(*)(id, SEL, id))objc_msgSend)(nc, sel_registerName("removeObserver:"), g_bridge);
+        }
+    }
     ensure_status_item(0, 0);
     if (g_status_menu) {
         ((void(*)(id, SEL))objc_msgSend)(g_status_menu, sel_registerName("release"));

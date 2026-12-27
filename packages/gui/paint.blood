@@ -334,14 +334,16 @@ priv fn paint_spectrum_slider(
     round_dot(mut c, left_cx, cy, half_h, spectrum_color(kind, 0.0, p, lit))
     round_dot(mut c, right_cx, cy, half_h, spectrum_color(kind, 1.0, p, lit))
 
-    // Butt-capped vertical strips across the capsule interior (capped at 136 strips so total
-    // canvas strokes stay comfortably below the 256-stroke budget).
+    // Butt-capped vertical strips across the capsule interior: 72 strips (5°/strip) for Hue
+    // and 44 strips for smooth monotonic Kelvin/Saturation gradients — visually identical while
+    // cutting active per-frame GPU stroke primitives by ~2.7x.
     let span_w: f32 = right_cx - left_cx
     if span_w > 0.5 {
-        let count_f: f32 = std.num.clamp(std.f32.ceil(span_w), 24.0, 136.0)
+        let cap: f32 = if kind is .Hue { 72.0 } else { 44.0 }
+        let count_f: f32 = std.num.clamp(std.f32.ceil(span_w * 0.5), 24.0, cap)
         let n: u64 = count_f.to_u64()
         let step: f32 = span_w / n.to_f32()
-        let bar_w: f32 = step + 0.35
+        let bar_w: f32 = step + 0.45
         let i: u64 = 0u64
         while i < n {
             let cx_i: f32 = left_cx + (i.to_f32() + 0.5) * step

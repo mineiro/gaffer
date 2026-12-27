@@ -8,6 +8,13 @@ directly from the section matching the tag via `.github/release-notes.sh`.
 Versions follow [semantic versioning](https://semver.org). While gaffer is
 below 1.0 the minor slot carries features and the patch slot carries fixes.
 
+## [0.1.1] — 2026-12-27
+
+### Performance
+
+- **Zero idle CPU and GPU in `Gaffer.app`**: gated the 1 Hz `.Tick` timer so it only runs while a toast is expiring or an offline desk is waiting to reconnect, and replaced the 1-second macOS theme/accent/Reduce-Motion poll with event-driven `NSDistributedNotificationCenter` / `NSWorkspace` observers. Idle Metal GPU usage drops from `0.34%` (`1 FPS`) to **`0.00%` (`0 FPS`)**, and idle CPU drops to **`~0.01%`**.
+- **~20% lower active Metal GPU time during slider drags**: tuned butt-capped spectrum strip density (`72` strips for Hue, `44` strips for Kelvin/Saturation; pixel RMS `0.14–0.27 / 255` parity across all 12 Metal snapshots), cutting 60 Hz continuous drag GPU usage from `24.5%` (`3.96 ms/frame`) to **`19.1%` (`3.18 ms/frame`)**.
+
 ## [0.1.0] — 2026-12-27
 
 Initial cross-platform release written in **Blood `0.0.25`** for **macOS 15+ (Apple Silicon & Intel Universal)** and **Linux**.

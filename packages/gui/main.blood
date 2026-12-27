@@ -524,7 +524,6 @@ fn run_gui(cfg: Config) -> u8 needs {
     let last_menu_cues: str = ""
     let last_menu_active: i32 = -2i32
     let last_menu_flags: i32 = -1i32
-    let last_sync: i64 = 0i64
     while r.next(mut state, shell, draw_win, update) {
         if !checked_open {
             checked_open = true
@@ -559,8 +558,7 @@ fn run_gui(cfg: Config) -> u8 needs {
                 }
             }
         }
-        let now_ns: i64 = std.sys.Clock.wall().ns
-        if now_ns - last_sync >= 1_000_000_000i64 {
+        if system_take_prefs_dirty() {
             let prev_dark: bool = state.theme_dark
             let prev_sys: bool = state.system_dark
             let prev_rm: bool = state.reduce_motion
@@ -569,7 +567,6 @@ fn run_gui(cfg: Config) -> u8 needs {
             if state.theme_dark != prev_dark || state.system_dark != prev_sys || state.reduce_motion != prev_rm || !(state.accent_rgb == prev_accent) {
                 acted = true
             }
-            last_sync = now_ns
         }
         if state.pending_haptic {
             state.pending_haptic = false
