@@ -1,6 +1,6 @@
 Package {
     name: "gafferd"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "gafferd.main"
     caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]
     test_caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]

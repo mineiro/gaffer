@@ -1,6 +1,6 @@
 Package {
     name: "gaffer.cli"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "gaffer.cli.main"
     caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
     test_caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
