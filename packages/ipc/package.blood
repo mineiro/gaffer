@@ -1,6 +1,6 @@
 Package {
     name: "gaffer.ipc"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: [.Env, .Fs, .Net, .Clock, .Process]
     test_caps: [.Env, .Fs, .Net, .Clock, .Process]
     deps: [
