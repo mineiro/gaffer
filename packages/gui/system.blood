@@ -10,6 +10,7 @@ pub extern service SystemSys {
     priv fn menu_sync(status: [u8], cues: [u8], active_cue: i32, flags: i32) -> () = "gaffer_sys_menu_sync";
     priv fn poll_action() -> i32 = "gaffer_sys_poll_action";
     priv fn take_prefs_dirty() -> i32 = "gaffer_sys_take_prefs_dirty";
+    priv fn show_about() -> () = "gaffer_sys_show_about";
     priv fn menu_teardown() -> () = "gaffer_sys_menu_teardown";
 }
 
@@ -40,6 +41,9 @@ pub fn system_poll_menu_action() -> i32 needs { SystemSys } { SystemSys.poll_act
 
 /// Returns true once whenever macOS notifies that appearance, accent color, or Reduce Motion changed.
 pub fn system_take_prefs_dirty() -> bool needs { SystemSys } { SystemSys.take_prefs_dirty() != 0 }
+
+/// Open macOS's standard About Gaffer panel (no-op on Linux, which shows an in-app About sheet).
+pub fn system_show_about() needs { SystemSys } { SystemSys.show_about() }
 
 /// Cleanly remove the NSStatusBar Menu Bar Extra before process exit.
 pub fn system_menu_teardown() needs { SystemSys } { SystemSys.menu_teardown() }

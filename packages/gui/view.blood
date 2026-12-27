@@ -2662,8 +2662,12 @@ priv fn draw_prefs_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
             let rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
             v.rect("rule1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
             let summary: str = "${plural_count(s.desk.lights.len(), "light", "lights")} · ${plural_count(s.desk.links.len(), "gang", "gangs")} · ${plural_count(s.desk.scenes.len(), "cue", "cues")}"
-            let ss = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
-            v.text("summary", summary, ss)
+            v.row("summary_row", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                let ss = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
+                v.text("summary", summary, ss)
+                v.space()
+                pill_sized(mut v, p, "about_btn", "About Gaffer", PillTone.Ghost, 22.0, 7.0, 10.2, .ShowAbout)
+            })
             v.row("rescan_row", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
                 if s.mode is .Demo {
                     pill_sized(mut v, p, "exit_demo", "Exit Demo Studio", PillTone.Accent, 24.0, 9.0, 10.5, .ExitDemo)
@@ -2876,6 +2880,64 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
     })
 }
 
+/// Clean modal About sheet (used on Linux where there is no native macOS About panel).
+priv fn draw_about_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    let scrim = if p.dark {
+        p.canvas.with_alpha(0.76)
+    } else {
+        ui.Color.from_rgb(0x14181Fu32, 0.34)
+    }
+    let overlay_st = v.style(ui.Style {
+        bg: .Some(scrim)
+        overlay: true
+        blocks_input: true
+    })
+    v.stack("about_overlay", ui.Box { style: overlay_st, w: .Fill, h: .Fill }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePanel)
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.ClosePanel)
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.deck)
+                border_w: 0.75
+                border: .Some(p.hairline)
+                corners: .Squircle
+                radius: 16.0
+                pad: ui.Insets { left: 26.0, top: 22.0, right: 26.0, bottom: 20.0 }
+                shadow_blur: 32.0
+                shadow_dy: 12.0
+                shadow_alpha: if p.dark { 0.54 } else { 0.18 }
+                glass_rim: .Some(glass_rim())
+            })
+            v.col("about_card", ui.Box { style: panel_st, w: .Fixed { pt: 360.0 }, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                let title_st = v.style(ui.Style { font: ui.Font.aligned(20.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.ink) })
+                let ver_st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, .Center), color: .Some(p.muted) })
+                let tag_st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: .Some(p.ink) })
+                let url_st = v.style(ui.Style { font: ui.Font.aligned(11.2, ui.FACE_MEDIUM, .Center), color: .Some(p.accent_ink) })
+                let meta_st = v.style(ui.Style { font: ui.Font.aligned(10.2, ui.FACE_MEDIUM, .Center), color: .Some(p.muted) })
+
+                v.text("name", "Gaffer", title_st)
+                let ver_line: str = if !s.desk.version.is_empty() && s.mode is .Live {
+                    "Version ${gaffer.core.VERSION} · gafferd ${s.desk.version}"
+                } else {
+                    "Version ${gaffer.core.VERSION}"
+                }
+                v.text("version", ver_line, ver_st)
+                v.text("tagline", "Studio lights, on cue.", tag_st)
+                v.text("url", "github.com/mineiro/gaffer", url_st)
+                let rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
+                v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                v.text("copy", "© 2026 José Tiburcio Ribeiro Netto · GPL-3.0-or-later", meta_st)
+                v.text("tech", "Written in Blood. Licences in share/doc/gaffer.", meta_st)
+                v.row("actions", ui.Box { h: .Hug, w: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                    pill_sized(mut v, p, "close", "Close", PillTone.Accent, 26.0, 16.0, 11.2, .ClosePanel)
+                })
+            })
+        })
+    })
+}
+
 /// Bottom toast banner seated cleanly above The Hand footer (never covering Master).
 priv fn draw_toast(s: AppState, mut v: ui.View<Msg>, p: Look) {
     let ink: ui.Color = match s.toast_tone {
@@ -2987,8 +3049,9 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
             .MoreCues => draw_more_cues_popover(s, mut v, p)
             .Prefs => draw_prefs_popover(s, mut v, p)
             .HandCurves => draw_hand_curves(s, mut v, p)
+            .About => draw_about_sheet(s, mut v, p)
         }
-        if !s.toast.is_empty() && !(s.open_panel is .HandCurves) {
+        if !s.toast.is_empty() && !(s.open_panel is .HandCurves) && !(s.open_panel is .About) {
             draw_toast(s, mut v, p)
         }
     })

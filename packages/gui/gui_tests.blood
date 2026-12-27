@@ -1357,3 +1357,18 @@ test "idle poll timer only arms for expiring toasts or offline auto-reconnect" {
     live.mode = .Live
     assert !needs_poll_timer(live)
 }
+
+test "ShowAbout triggers native About panel on macOS or modal About sheet on Linux" {
+    let st = AppState.for_demo(false)
+    st.open_panel = .Prefs
+    reduce(mut st, .ShowAbout)
+    if std.os.macos() {
+        assert st.pending_about
+        assert st.open_panel is .None
+    } else {
+        assert !st.pending_about
+        assert st.open_panel is .About
+        reduce(mut st, .Escape)
+        assert st.open_panel is .None
+    }
+}

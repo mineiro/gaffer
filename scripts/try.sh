@@ -26,6 +26,7 @@ for app in "$work/disk/Gaffer.app" "$work/zip/Gaffer.app"; do
         *) echo "gafferd says '$daemon_said'" >&2; exit 1 ;;
     esac
     [ -f "$app/Contents/Resources/Gaffer.icns" ] || { echo "Gaffer.icns is missing" >&2; exit 1; }
+    [ -f "$app/Contents/Resources/Credits.html" ] || { echo "Credits.html is missing" >&2; exit 1; }
     [ -f "$app/Contents/Resources/Licenses/Gaffer.txt" ] || { echo "Gaffer.txt license is missing" >&2; exit 1; }
     [ -f "$app/Contents/Resources/Licenses/Blood.txt" ] || { echo "Blood.txt license is missing" >&2; exit 1; }
 done

@@ -568,6 +568,10 @@ fn run_gui(cfg: Config) -> u8 needs {
                 acted = true
             }
         }
+        if state.pending_about {
+            state.pending_about = false
+            system_show_about()
+        }
         if state.pending_haptic {
             state.pending_haptic = false
             let h_main: u64 = r.window_handle(DeskWin.Main)

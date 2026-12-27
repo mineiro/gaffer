@@ -8,6 +8,14 @@ directly from the section matching the tag via `.github/release-notes.sh`.
 Versions follow [semantic versioning](https://semver.org). While gaffer is
 below 1.0 the minor slot carries features and the patch slot carries fixes.
 
+## [0.1.2] — 2026-12-27
+
+### Added
+
+- **About Gaffer**:
+  - Native macOS **About Gaffer** item at the top of the **Gaffer** menu and in the **Menu Bar Extra**, wired to macOS's standard About panel with `Gaffer.icns`, version, copyright, and bundled `Credits.html`.
+  - Accessible from the **Settings** popover on both macOS (native About panel) and Linux (frosted modal **About Gaffer** sheet).
+
 ## [0.1.1] — 2026-12-27
 
 ### Performance

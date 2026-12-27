@@ -23,4 +23,5 @@ void gaffer_sys_menu_sync(
 }
 int32_t gaffer_sys_poll_action(void) { return 0; }
 int32_t gaffer_sys_take_prefs_dirty(void) { return 0; }
+void gaffer_sys_show_about(void) {}
 void gaffer_sys_menu_teardown(void) {}

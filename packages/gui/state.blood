@@ -87,6 +87,7 @@ pub enum OpenPanel {
     MoreCues
     Prefs
     HandCurves
+    About
 }
 
 /// Which slider a continuous drag or scroll-wheel gesture targets.
@@ -131,6 +132,7 @@ pub struct AppState {
     pub show_mini: bool = false
     pub show_menubar_extra: bool = true
     pub want_quit: bool = false
+    pub pending_about: bool = false
     pub mini_drag_active: bool = false
     pub mini_drag_grab_x: f32 = 0.0
     pub mini_drag_grab_y: f32 = 0.0
@@ -234,6 +236,7 @@ pub enum Msg {
     ToggleSaveScene
     ToggleMoreCues
     ToggleHandCurves
+    ShowAbout
     CloseMain
     ShowMainDesk
     ToggleMiniDesk
@@ -2525,6 +2528,14 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         }
         .ToggleHandCurves => {
             s.open_panel = if s.open_panel is .HandCurves { .None } else { .HandCurves }
+        }
+        .ShowAbout => {
+            if std.os.macos() {
+                s.open_panel = .None
+                s.pending_about = true
+            } else {
+                s.open_panel = if s.open_panel is .About { .None } else { .About }
+            }
         }
         .CloseMain => {
             s.show_main = false

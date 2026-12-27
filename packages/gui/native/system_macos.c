@@ -94,6 +94,7 @@ enum {
     ACT_SHOW_MAIN     = 13,
     ACT_MENUBAR_TOG   = 14,
     ACT_QUIT          = 15,
+    ACT_ABOUT         = 16,
     ACT_MASTER_BASE   = 100,  // 100 + pct (0..100)
     ACT_CUE_BASE      = 1000, // 1000 + idx
 };
@@ -169,11 +170,25 @@ static void push_action(int32_t act) {
     wake_appkit();
 }
 
+void gaffer_sys_show_about(void) {
+    void *pool = objc_autoreleasePoolPush();
+    id app = shared_app();
+    if (app) {
+        ((void(*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
+        ((void(*)(id, SEL, id))objc_msgSend)(app, sel_registerName("orderFrontStandardAboutPanel:"), nil);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
 static void bridge_on_menu_item(id self, SEL _cmd, id sender) {
     (void)self;
     (void)_cmd;
     if (!sender) return;
     int64_t tag = ((int64_t(*)(id, SEL))objc_msgSend)(sender, sel_registerName("tag"));
+    if (tag == ACT_ABOUT) {
+        gaffer_sys_show_about();
+        return;
+    }
     if (tag == ACT_SHOW_MAIN) {
         id app = shared_app();
         if (app) {
@@ -346,7 +361,7 @@ void gaffer_sys_menu_install(void) {
     }
     g_menus_installed = 1;
 
-    // 1. Add Settings… (⌘,) to the App menu (index 0).
+    // 1. Add About Gaffer (index 0) and Settings… (⌘,, index 2) to the App menu.
     id arr = ((id(*)(id, SEL))objc_msgSend)(bar, sel_registerName("itemArray"));
     uint64_t top_n = ((uint64_t(*)(id, SEL))objc_msgSend)(arr, sel_registerName("count"));
     if (top_n > 0) {
@@ -355,6 +370,16 @@ void gaffer_sys_menu_install(void) {
         if (app_sub) {
             Class mi_cls = objc_getClass("NSMenuItem");
             id bridge = ensure_bridge();
+            id about = ((id(*)(id, SEL))objc_msgSend)((id)mi_cls, sel_registerName("alloc"));
+            about = ((id(*)(id, SEL, id, SEL, id))objc_msgSend)(
+                about,
+                sel_registerName("initWithTitle:action:keyEquivalent:"),
+                nsstr("About Gaffer"),
+                sel_registerName("orderFrontStandardAboutPanel:"),
+                nsstr(""));
+            ((void(*)(id, SEL, id))objc_msgSend)(about, sel_registerName("setTarget:"), app);
+            id sep0 = ((id(*)(id, SEL))objc_msgSend)((id)mi_cls, sel_registerName("separatorItem"));
+
             id prefs = ((id(*)(id, SEL))objc_msgSend)((id)mi_cls, sel_registerName("alloc"));
             prefs = ((id(*)(id, SEL, id, SEL, id))objc_msgSend)(
                 prefs,
@@ -365,9 +390,13 @@ void gaffer_sys_menu_install(void) {
             ((void(*)(id, SEL, id))objc_msgSend)(prefs, sel_registerName("setTarget:"), bridge);
             ((void(*)(id, SEL, uint64_t))objc_msgSend)(prefs, sel_registerName("setKeyEquivalentModifierMask:"), MOD_CMD);
             ((void(*)(id, SEL, int64_t))objc_msgSend)(prefs, sel_registerName("setTag:"), (int64_t)ACT_SETTINGS);
-            ((void(*)(id, SEL, id, int64_t))objc_msgSend)(app_sub, sel_registerName("insertItem:atIndex:"), prefs, 0);
-            id sep = ((id(*)(id, SEL))objc_msgSend)((id)mi_cls, sel_registerName("separatorItem"));
-            ((void(*)(id, SEL, id, int64_t))objc_msgSend)(app_sub, sel_registerName("insertItem:atIndex:"), sep, 1);
+            id sep1 = ((id(*)(id, SEL))objc_msgSend)((id)mi_cls, sel_registerName("separatorItem"));
+
+            ((void(*)(id, SEL, id, int64_t))objc_msgSend)(app_sub, sel_registerName("insertItem:atIndex:"), about, 0);
+            ((void(*)(id, SEL, id, int64_t))objc_msgSend)(app_sub, sel_registerName("insertItem:atIndex:"), sep0, 1);
+            ((void(*)(id, SEL, id, int64_t))objc_msgSend)(app_sub, sel_registerName("insertItem:atIndex:"), prefs, 2);
+            ((void(*)(id, SEL, id, int64_t))objc_msgSend)(app_sub, sel_registerName("insertItem:atIndex:"), sep1, 3);
+            ((void(*)(id, SEL))objc_msgSend)(about, sel_registerName("release"));
             ((void(*)(id, SEL))objc_msgSend)(prefs, sel_registerName("release"));
         }
     }
@@ -513,6 +542,7 @@ void gaffer_sys_menu_sync(
         id mini_it = add_item(g_status_menu, nsstr("Pop-Out Mini Desk"), "", 0ULL, ACT_MINI_DESK, 1);
         set_item_state(mini_it, mini_open);
         add_item(g_status_menu, nsstr("Show Gaffer"), "", 0ULL, ACT_SHOW_MAIN, 1);
+        add_item(g_status_menu, nsstr("About Gaffer"), "", 0ULL, ACT_ABOUT, 1);
         add_sep(g_status_menu);
         add_item(g_status_menu, nsstr("Quit Gaffer"), "", 0ULL, ACT_QUIT, 1);
     }
