@@ -8,6 +8,15 @@ directly from the section matching the tag via `.github/release-notes.sh`.
 Versions follow [semantic versioning](https://semver.org). While gaffer is
 below 1.0 the minor slot carries features and the patch slot carries fixes.
 
+## [0.2.0] — 2026-12-27
+
+### Added
+
+- **Global macOS hotkeys**: system-wide **`⌥⇧⌘G`** (toggle Pop-Out Mini Desk) and **`⌥⇧⌘B`** (toggle Blackout / Restore) work from any app (Zoom, OBS, Keynote) and transfer seamlessly to Mini Desk if the main window is closed; toggleable in **Settings**.
+- **Open at Login (macOS)**: native `SMAppService.mainAppService` integration in **Settings** and the **Menu Bar Extra**, with System Settings approval handling when needed.
+- **Prebuilt Linux GUI release archives**: `gaffer-app-linux-{x86_64,arm64}.tar.gz` built with Clang 19 + statically linked `wgpu-native` (`v29.0.1.1`), `.desktop` entry, hicolor icons, and license notices, verified and attested alongside the static musl CLI/daemon archives.
+- **Optional release names**: `scripts/release.sh VERSION [NAME]` (`git release VERSION [NAME]`) stores an optional single-line release title (`vVERSION — NAME`) in the annotated tag subject for GitHub Releases, falling back cleanly to `vVERSION`.
+
 ## [0.1.2] — 2026-12-27
 
 ### Added

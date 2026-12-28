@@ -65,7 +65,15 @@ nix profile install github:mineiro/gaffer#gaffer-app   # Gaffer.app (macOS)
 
 NixOS users can also import `nixosModules.gaffer` for on-demand D-Bus + systemd user service activation.
 
-## Build & Test From Source
+### Linux Desktop App (Prebuilt)
+
+Download `gaffer-app-linux-x86_64.tar.gz` or `gaffer-app-linux-arm64.tar.gz` from [Releases](https://github.com/mineiro/gaffer/releases) (statically linked with `wgpu-native`, with `.desktop` entry and hicolor icons) and unpack into `~/.local` or `/usr/local`:
+
+```sh
+tar -xzf gaffer-app-linux-x86_64.tar.gz -C ~/.local
+```
+
+### Build & Test From Source
 
 Requires **Blood `0.0.25`** and **Clang 16+** (on macOS, Xcode Command Line Tools).
 
