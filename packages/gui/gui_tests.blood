@@ -1415,3 +1415,35 @@ test "global hotkeys register, deliver EV_HOTKEY to Main and Mini, and unregiste
         assert !r.next(mut st, shell, draw_win, update)
     }
 }
+
+test "Open at Login state machine handles off, on, approval waiting, failure, and menu dispatch" {
+    let st = AppState.for_demo(false)
+    // Unbundled / Linux (state 0): ToggleLoginItem is a safe no-op.
+    assert st.login_item_state == 0i32
+    reduce(mut st, .ToggleLoginItem)
+    assert st.pending_login_set is .None
+
+    // Bundled app starting Off (1): toggle requests On, result On updates state & menu flags.
+    st.login_item_state = 1i32
+    assert apply_menu_action(mut st, 17i32)
+    assert st.pending_login_set == .Some(true)
+    apply_login_result(mut st, true, 2i32)
+    assert st.login_item_state == 2i32
+    assert st.toast.contains("open at login")
+    assert ((menu_sync_flags(st) >> 6i32) & 3i32) == 2i32
+
+    // Waiting for macOS approval (3) shows clear guidance toast.
+    apply_login_result(mut st, true, 3i32)
+    assert st.login_item_state == 3i32
+    assert st.toast.contains("System Settings")
+
+    // Toggling off succeeds cleanly.
+    apply_login_result(mut st, false, 1i32)
+    assert st.login_item_state == 1i32
+    assert st.toast.contains("Removed")
+
+    // Failure preserves previous state and sets danger toast.
+    apply_login_result(mut st, true, 4i32)
+    assert st.login_item_state == 1i32
+    assert st.toast_tone is .Danger
+}

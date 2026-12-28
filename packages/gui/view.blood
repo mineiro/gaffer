@@ -2664,6 +2664,15 @@ priv fn draw_prefs_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
                     v.space()
                     power_toggle(mut v, p, "global_hotkeys", s.global_hotkeys, p.accent, .ToggleGlobalHotkeys)
                 })
+                if s.login_item_state != 0i32 {
+                    v.row("login_row", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                        let llab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+                        let text: str = if s.login_item_state == 3i32 { "Open at Login (Approve in Settings)" } else { "Open at Login" }
+                        v.text("label", text, llab)
+                        v.space()
+                        power_toggle(mut v, p, "login_item", s.login_item_state == 2i32, p.accent, .ToggleLoginItem)
+                    })
+                }
             }
             let rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
             v.rect("rule1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })

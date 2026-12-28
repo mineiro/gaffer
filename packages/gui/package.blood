@@ -14,7 +14,7 @@ Package {
         symbols: ["gaffer_sys_*"]
         macos: Link {
             c_sources: ["native/system_macos.c"]
-            frameworks: ["AppKit", "CoreFoundation"]
+            frameworks: ["AppKit", "CoreFoundation", "ServiceManagement"]
         }
         linux: Link {
             c_sources: ["native/system_stub.c"]

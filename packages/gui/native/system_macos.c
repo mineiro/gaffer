@@ -95,6 +95,7 @@ enum {
     ACT_MENUBAR_TOG   = 14,
     ACT_QUIT          = 15,
     ACT_ABOUT         = 16,
+    ACT_LOGIN_TOG     = 17,
     ACT_MASTER_BASE   = 100,  // 100 + pct (0..100)
     ACT_CUE_BASE      = 1000, // 1000 + idx
 };
@@ -168,6 +169,75 @@ static void push_action(int32_t act) {
     }
     pthread_mutex_unlock(&g_act_mu);
     wake_appkit();
+}
+
+// Launch at Login via SMAppService.mainAppService (macOS 13+).
+// Codes match packages/gui/state.blood: 0=unavailable, 1=off, 2=on, 3=waiting, 4=failed.
+enum {
+    LOGIN_UNAVAILABLE = 0,
+    LOGIN_OFF         = 1,
+    LOGIN_ON          = 2,
+    LOGIN_WAITING     = 3,
+    LOGIN_FAILED      = 4,
+};
+
+static int is_bundled_app(void) {
+    Class b_cls = objc_getClass("NSBundle");
+    if (!b_cls) return 0;
+    id mb = ((id(*)(id, SEL))objc_msgSend)((id)b_cls, sel_registerName("mainBundle"));
+    if (!mb) return 0;
+    id path = ((id(*)(id, SEL))objc_msgSend)(mb, sel_registerName("bundlePath"));
+    if (!path) return 0;
+    return ((BOOL(*)(id, SEL, id))objc_msgSend)(path, sel_registerName("hasSuffix:"), nsstr(".app")) ? 1 : 0;
+}
+
+static id main_app_service(void) {
+    if (!is_bundled_app()) return nil;
+    Class cls = objc_getClass("SMAppService");
+    if (!cls) return nil;
+    return ((id(*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("mainAppService"));
+}
+
+int32_t gaffer_sys_login_state(void) {
+    void *pool = objc_autoreleasePoolPush();
+    int32_t out = LOGIN_UNAVAILABLE;
+    id svc = main_app_service();
+    if (svc) {
+        int64_t st = ((int64_t(*)(id, SEL))objc_msgSend)(svc, sel_registerName("status"));
+        if (st == 1) out = LOGIN_ON;            // SMAppServiceStatusEnabled
+        else if (st == 2) out = LOGIN_WAITING;  // SMAppServiceStatusRequiresApproval
+        else out = LOGIN_OFF;
+    }
+    objc_autoreleasePoolPop(pool);
+    return out;
+}
+
+int32_t gaffer_sys_login_set(int32_t on) {
+    void *pool = objc_autoreleasePoolPush();
+    int32_t was = gaffer_sys_login_state();
+    if (was == LOGIN_UNAVAILABLE || was == (on ? LOGIN_ON : LOGIN_OFF)) {
+        objc_autoreleasePoolPop(pool);
+        return was;
+    }
+    id svc = main_app_service();
+    int32_t out = LOGIN_FAILED;
+    if (svc) {
+        id err = nil;
+        SEL sel = on ? sel_registerName("registerAndReturnError:") : sel_registerName("unregisterAndReturnError:");
+        BOOL ok = ((BOOL(*)(id, SEL, id *))objc_msgSend)(svc, sel, &err);
+        int32_t now = gaffer_sys_login_state();
+        if (on && now == LOGIN_WAITING) {
+            Class cls = objc_getClass("SMAppService");
+            if (cls) {
+                ((void(*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("openSystemSettingsLoginItems"));
+            }
+            out = LOGIN_WAITING;
+        } else if (ok) {
+            out = now;
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return out;
 }
 
 void gaffer_sys_show_about(void) {
@@ -542,6 +612,14 @@ void gaffer_sys_menu_sync(
         id mini_it = add_item(g_status_menu, nsstr("Pop-Out Mini Desk"), "", 0ULL, ACT_MINI_DESK, 1);
         set_item_state(mini_it, mini_open);
         add_item(g_status_menu, nsstr("Show Gaffer"), "", 0ULL, ACT_SHOW_MAIN, 1);
+        int32_t login_st = gaffer_sys_login_state();
+        if (login_st != LOGIN_UNAVAILABLE) {
+            id login_it = add_item(g_status_menu, nsstr("Open at Login"), "", 0ULL, ACT_LOGIN_TOG, 1);
+            if (login_it) {
+                int64_t ns_st = login_st == LOGIN_ON ? 1LL : (login_st == LOGIN_WAITING ? -1LL : 0LL);
+                ((void(*)(id, SEL, int64_t))objc_msgSend)(login_it, sel_registerName("setState:"), ns_st);
+            }
+        }
         add_item(g_status_menu, nsstr("About Gaffer"), "", 0ULL, ACT_ABOUT, 1);
         add_sep(g_status_menu);
         add_item(g_status_menu, nsstr("Quit Gaffer"), "", 0ULL, ACT_QUIT, 1);

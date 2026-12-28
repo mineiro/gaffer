@@ -136,6 +136,8 @@ pub struct AppState {
     pub show_mini: bool = false
     pub show_menubar_extra: bool = true
     pub global_hotkeys: bool = true
+    pub login_item_state: i32 = 0
+    pub pending_login_set: Option<bool> = .None
     pub want_quit: bool = false
     pub pending_about: bool = false
     pub mini_drag_active: bool = false
@@ -248,6 +250,7 @@ pub enum Msg {
     CloseMiniDesk
     ToggleMenuBarExtra
     ToggleGlobalHotkeys
+    ToggleLoginItem
     MasterPreset { pct: u8 }
     MiniDragDown { x: f32, y: f32 }
     MiniDragMove { x: f32, y: f32 }
@@ -2570,6 +2573,11 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
                 set_toast(mut s, "Global hotkeys off", .Info)
             }
         }
+        .ToggleLoginItem => {
+            if s.login_item_state != 0i32 {
+                s.pending_login_set = .Some(s.login_item_state != 2i32)
+            }
+        }
         .MasterPreset { pct } => {
             let p = gaffer.core.state.StatePatch.empty()
             if pct == 0u8 {
@@ -2892,7 +2900,27 @@ pub fn menu_sync_flags(s: AppState) -> i32 {
     if s.is_inspector_open() { f = f | 8i32 }
     if s.pro_mode { f = f | 16i32 }
     if s.show_menubar_extra { f = f | 32i32 }
+    f = f | ((s.login_item_state & 3i32) << 6i32)
     f
+}
+
+/// Apply the result of `system_login_set(want)` back onto `AppState` with clear user feedback.
+pub fn apply_login_result(mut s: AppState, want: bool, res: i32) {
+    if res == 2i32 {
+        s.login_item_state = 2i32
+        set_toast(mut s, "Gaffer will open at login", .Ok)
+    } else if res == 1i32 {
+        s.login_item_state = 1i32
+        set_toast(mut s, "Removed Gaffer from Login Items", .Info)
+    } else if res == 3i32 {
+        s.login_item_state = 3i32
+        set_toast(mut s, "Approve Gaffer in System Settings → Login Items", .Warn)
+    } else if res == 0i32 {
+        s.login_item_state = 0i32
+    } else {
+        let msg: str = if want { "Couldn't enable Open at Login" } else { "Couldn't disable Open at Login" }
+        set_toast(mut s, msg, .Danger)
+    }
 }
 
 /// Apply a queued native macOS menu / Menu Bar Extra action code to `AppState`.
@@ -2965,6 +2993,10 @@ pub fn apply_menu_action(mut s: AppState, act: i32) -> bool {
     }
     if act == 15i32 {
         reduce(mut s, .QuitApp)
+        return true
+    }
+    if act == 17i32 {
+        reduce(mut s, .ToggleLoginItem)
         return true
     }
     if act >= 100i32 && act <= 200i32 {

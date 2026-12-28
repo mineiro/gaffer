@@ -460,6 +460,7 @@ fn pump_external(mut session: Session, mut state: AppState, sock: str) -> bool n
 fn apply_system(mut s: AppState, accent_override: Option<u32>) needs { SystemSys } {
     s.system_dark = system_is_dark()
     s.reduce_motion = system_reduce_motion()
+    s.login_item_state = system_login_state()
     s.accent_rgb = match accent_override {
         .Some(a) => .Some(a),
         .None => system_accent_rgb(),
@@ -597,6 +598,12 @@ fn run_gui(cfg: Config) -> u8 needs {
         if state.pending_about {
             state.pending_about = false
             system_show_about()
+        }
+        if state.pending_login_set is .Some(want) {
+            state.pending_login_set = .None
+            let res: i32 = system_login_set(want)
+            apply_login_result(mut state, want, res)
+            acted = true
         }
         if state.pending_haptic {
             state.pending_haptic = false
