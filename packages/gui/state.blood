@@ -76,6 +76,10 @@ pub enum DeskWin {
     Mini
 }
 
+/// Carbon system-wide hotkey IDs (macOS).
+pub const HOTKEY_MINI_DESK: u32 = 1u32
+pub const HOTKEY_BLACKOUT: u32 = 2u32
+
 /// Which transient anchored panel (popover or sheet) is open; at most one at a time.
 @derive(Copy, Eq, Show)
 pub enum OpenPanel {
@@ -131,6 +135,7 @@ pub struct AppState {
     pub show_main: bool = true
     pub show_mini: bool = false
     pub show_menubar_extra: bool = true
+    pub global_hotkeys: bool = true
     pub want_quit: bool = false
     pub pending_about: bool = false
     pub mini_drag_active: bool = false
@@ -242,6 +247,7 @@ pub enum Msg {
     ToggleMiniDesk
     CloseMiniDesk
     ToggleMenuBarExtra
+    ToggleGlobalHotkeys
     MasterPreset { pct: u8 }
     MiniDragDown { x: f32, y: f32 }
     MiniDragMove { x: f32, y: f32 }
@@ -2555,6 +2561,14 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         }
         .ToggleMenuBarExtra => {
             s.show_menubar_extra = !s.show_menubar_extra
+        }
+        .ToggleGlobalHotkeys => {
+            s.global_hotkeys = !s.global_hotkeys
+            if s.global_hotkeys {
+                set_toast(mut s, "Global hotkeys on (⌥⇧⌘G Mini · ⌥⇧⌘B Blackout)", .Info)
+            } else {
+                set_toast(mut s, "Global hotkeys off", .Info)
+            }
         }
         .MasterPreset { pct } => {
             let p = gaffer.core.state.StatePatch.empty()

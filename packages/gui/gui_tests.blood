@@ -1372,3 +1372,46 @@ test "ShowAbout triggers native About panel on macOS or modal About sheet on Lin
         assert st.open_panel is .None
     }
 }
+
+test "global hotkeys register, deliver EV_HOTKEY to Main and Mini, and unregister cleanly" {
+    provide { std.sys.Host, ui.WindowHost, SystemSys } {
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+
+        let st = AppState.for_demo(false)
+        assert r.next(mut st, shell, draw_win, update)
+        if !std.os.macos() && r.open_count() == 0u64 && r.has_open_error(DeskWin.Main) {
+            return
+        }
+        let h_main: u64 = r.window_handle(DeskWin.Main)
+        assert h_main != 0u64
+        let hk_host: u64 = sync_global_hotkeys(0u64, h_main)
+        assert hk_host == h_main
+
+        // Post EV_HOTKEY (1 = Mini Desk) -> opens Mini Desk!
+        let _ = ui.WindowHost.post_event(h_main, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOTKEY_MINI_DESK.to_i64(), 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.show_mini
+        assert r.next(mut st, shell, draw_win, update)
+        let h_mini: u64 = r.window_handle(DeskWin.Mini)
+        assert h_mini != 0u64
+
+        // Post EV_HOTKEY (2 = Blackout) on Mini Desk -> blackouts & restores!
+        let _ = ui.WindowHost.post_event(h_mini, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOTKEY_BLACKOUT.to_i64(), 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert st.blackout_active && lit_count(st.desk) == 0u32
+        let _ = ui.WindowHost.post_event(h_mini, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOTKEY_BLACKOUT.to_i64(), 0i64)
+        assert r.next(mut st, shell, draw_win, update)
+        assert !st.blackout_active && lit_count(st.desk) == 4u32
+
+        // Toggle global hotkeys off -> unregisters cleanly.
+        reduce(mut st, .ToggleGlobalHotkeys)
+        assert !st.global_hotkeys
+        hk_host = sync_global_hotkeys(hk_host, 0u64)
+        assert hk_host == 0u64
+
+        r.request_quit()
+        assert !r.next(mut st, shell, draw_win, update)
+    }
+}

@@ -467,6 +467,25 @@ fn apply_system(mut s: AppState, accent_override: Option<u32>) needs { SystemSys
     sync_theme(mut s)
 }
 
+/// Synchronize macOS system-wide Carbon hotkeys (⌥⇧⌘G Mini Desk, ⌥⇧⌘B Blackout)
+/// onto whichever live window handle is open, or unregister them when disabled.
+pub fn sync_global_hotkeys(current_host: u64, want_host: u64) -> u64 needs { ui.WindowHost } {
+    if current_host == want_host {
+        return current_host
+    }
+    if current_host != 0u64 {
+        let _ = ui.WindowHost.unregister_hotkey(current_host, HOTKEY_MINI_DESK.to_u64())
+        let _ = ui.WindowHost.unregister_hotkey(current_host, HOTKEY_BLACKOUT.to_u64())
+    }
+    if want_host != 0u64 {
+        // UI_MOD_CMD (1) | UI_MOD_SHIFT (2) | UI_MOD_OPT (4) = 7; kVK_ANSI_G = 5, kVK_ANSI_B = 11.
+        let mods: u64 = 7u64
+        let _ = ui.WindowHost.register_hotkey(want_host, HOTKEY_MINI_DESK.to_u64(), 5u64, mods)
+        let _ = ui.WindowHost.register_hotkey(want_host, HOTKEY_BLACKOUT.to_u64(), 11u64, mods)
+    }
+    want_host
+}
+
 fn run_gui(cfg: Config) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -524,6 +543,7 @@ fn run_gui(cfg: Config) -> u8 needs {
     let last_menu_cues: str = ""
     let last_menu_active: i32 = -2i32
     let last_menu_flags: i32 = -1i32
+    let hotkey_host: u64 = 0u64
     while r.next(mut state, shell, draw_win, update) {
         if !checked_open {
             checked_open = true
@@ -536,6 +556,12 @@ fn run_gui(cfg: Config) -> u8 needs {
             system_menu_install()
             menus_inited = true
         }
+        let active_h: u64 = {
+            let hm: u64 = r.window_handle(DeskWin.Main)
+            if hm != 0u64 { hm } else { r.window_handle(DeskWin.Mini) }
+        }
+        let want_hk: u64 = if state.global_hotkeys { active_h } else { 0u64 }
+        hotkey_host = sync_global_hotkeys(hotkey_host, want_hk)
         let acted: bool = false
         let act: i32 = system_poll_menu_action()
         while act != 0i32 {

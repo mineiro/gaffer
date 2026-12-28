@@ -2658,6 +2658,12 @@ priv fn draw_prefs_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
                     v.space()
                     power_toggle(mut v, p, "menubar_extra", s.show_menubar_extra, p.accent, .ToggleMenuBarExtra)
                 })
+                v.row("hotkeys_row", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                    let hlab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+                    v.text("label", "Global Hotkeys (⌥⇧⌘G · ⌥⇧⌘B)", hlab)
+                    v.space()
+                    power_toggle(mut v, p, "global_hotkeys", s.global_hotkeys, p.accent, .ToggleGlobalHotkeys)
+                })
             }
             let rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
             v.rect("rule1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
@@ -3003,6 +3009,8 @@ fn bind_keys(s: AppState, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 44u32 }, cmd_mod, .TogglePrefs)
     v.key(ui.KeyIn.Escape, no_mod, .Escape)
     v.key(ui.KeyIn.Char { ch: 122u32 }, cmd_mod, .Back)
+    v.key(ui.KeyIn.Hotkey { id: HOTKEY_MINI_DESK }, no_mod, .ToggleMiniDesk)
+    v.key(ui.KeyIn.Hotkey { id: HOTKEY_BLACKOUT }, no_mod, .ToggleBlackout)
     let n: u64 = std.num.min(9u64, s.desk.scenes.len())
     for i in 0..n {
         let ch: u32 = 49u32 + i.to_u32()
@@ -3095,6 +3103,8 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 109u32 }, shift_cmd, .ToggleMiniDesk)
         v.key(ui.KeyIn.Char { ch: 77u32 }, shift_cmd, .ToggleMiniDesk)
         v.key(ui.KeyIn.Char { ch: 119u32 }, cmd_mod, .CloseMiniDesk)
+        v.key(ui.KeyIn.Hotkey { id: HOTKEY_MINI_DESK }, no_mod, .ToggleMiniDesk)
+        v.key(ui.KeyIn.Hotkey { id: HOTKEY_BLACKOUT }, no_mod, .ToggleBlackout)
         let n_sc: u64 = std.num.min(9u64, s.desk.scenes.len())
         for i in 0..n_sc {
             let ch: u32 = 49u32 + i.to_u32()
