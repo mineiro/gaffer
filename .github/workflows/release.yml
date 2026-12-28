@@ -58,9 +58,11 @@ jobs:
           else
             scripts/package.sh "$TARGET"
           fi
-      - name: Extract release notes from CHANGELOG.md
+      - name: Read release title and extract notes from CHANGELOG.md
         if: matrix.target == 'macos'
-        run: .github/release-notes.sh "${GITHUB_REF_NAME#v}" > build/notes.md
+        run: |
+          git tag --list "$GITHUB_REF_NAME" --format='%(if:equals=tag)%(objecttype)%(then)%(subject)%(end)' > build/title.txt
+          .github/release-notes.sh "${GITHUB_REF_NAME#v}" > build/notes.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
@@ -68,6 +70,7 @@ jobs:
             build/gaffer-*.tar.gz
             build/gaffer-*.tar.gz.sha256
             build/notes.md
+            build/title.txt
           if-no-files-found: error
           retention-days: 1
   app:
@@ -212,5 +215,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "gaffer ${GITHUB_REF_NAME#v}" \
+          title=$(<title.txt)
+          [[ "$title" == "$GITHUB_REF_NAME — "?* && ! "$title" =~ [[:cntrl:]] ]] || title=$GITHUB_REF_NAME
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" \
             --notes-file notes.md gaffer-*.tar.gz gaffer-*.tar.gz.sha256 Gaffer-*

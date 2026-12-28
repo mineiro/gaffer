@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
-# Releases a version everywhere: release.sh 0.1.0. Checks everything here first, then pushes the
-# tag that makes GitHub build, sign and publish it, waits, and points Homebrew and Nix at it.
+# Releases a version everywhere: release.sh 0.1.3 ["Release Name"]. Checks everything here first,
+# then pushes the tag that makes GitHub build, sign and publish it, waits, and points Homebrew
+# and Nix at it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 fail() { echo "$1" >&2; exit 1; }
 
 repo=mineiro/gaffer
-version=${1:?usage: release.sh VERSION}
+(( $# == 1 || $# == 2 )) || fail 'usage: release.sh VERSION [NAME]'
+version=$1
 tag="v$version"
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$version isn't a version like 0.1.0."
+title=$tag
+if (( $# == 2 )); then
+    [[ $2 =~ [^[:space:]] && ! $2 =~ [[:cntrl:]] ]] || fail "give the release a nonempty, single-line name."
+    title="$tag — $2"
+fi
 [ -z "$(git status --porcelain)" ] || fail "commit or stash your changes first."
 [ "$(git branch --show-current)" = main ] || fail "releases are made from main."
 git fetch --quiet --tags origin main
@@ -34,7 +41,7 @@ scripts/app.sh --universal
 if [ -n "$(git status --porcelain)" ]; then
     git commit -q -m "Release $version" packages/*/package.blood packages/core/lib.blood Makefile
 fi
-git tag -a "$tag" -m "$tag"
+git tag -a "$tag" -m "$title"
 # The checks just ran on this commit.
 git push --no-verify --atomic origin main "$tag"
 

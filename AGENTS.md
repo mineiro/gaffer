@@ -60,6 +60,8 @@ Requires **Blood `0.0.25`** and Clang 16+.
 - `blood lint` — run linter across all 8 workspace packages (must stay at 0 findings).
 - `blood test` — run the full unit & integration test suite (needs no hardware or LAN).
 - `scripts/check` — runs `blood check`, `blood lint`, and `blood test` (`--quick` skips tests).
+- `scripts/audit.sh` — runs `gitleaks`, `shellcheck`, `actionlint`, and `zizmor --persona pedantic`.
+- `scripts/release.sh VERSION [NAME]` (or `git release VERSION [NAME]`) — checks, packages, commits, tags `vVERSION` (with optional single-line release title `vVERSION — NAME` stored in the annotated tag subject, falling back to `vVERSION`), triggers `.github/workflows/release.yml`, and publishes to Nix and Homebrew.
 - `make build` — compiles all 6 binaries into `build/release/`.
 - `make macos-app` — packages `build/Gaffer.app` with `assets/icon/Gaffer.icns`.
 - `make e2e` — runs 15 live end-to-end checks against `gaffer-sim` (including UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, undo, MCP, TUI PTY, and 3-strike offline recovery).
