@@ -12,7 +12,7 @@ UNITDIR     ?= $(PREFIX)/lib/systemd/user
 DBUSDIR     ?= $(DATADIR)/dbus-1/services
 APPDIR      ?= $(DATADIR)/applications
 ICONDIR     ?= $(DATADIR)/icons/hicolor
-VERSION     ?= 0.2.0
+VERSION     ?= 0.3.0
 
 BLOOD       ?= blood
 ARTIFACTDIR ?= build/release
