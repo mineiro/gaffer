@@ -39,6 +39,9 @@ pub fn help_text(topic: str) -> str {
     if t == "blackout" {
         return blackout_help()
     }
+    if t == "output" {
+        return "gaffer output — inspect shared Studio output\n\nUSAGE\n  gaffer output [reset]\n\nReset sets Master to 100%, ends Solo and lifts Blackout in one undoable move.\nLights can turn on at their saved levels. Requires gafferd protocol v2.\n"
+    }
     if t == "option" {
         return option_help()
     }
@@ -93,6 +96,7 @@ priv fn global_help() -> str {
     out.push("  scene rm|delete|forget <name>    Forget a saved scene\n")
     out.push("  back                             Put the lights back as they were before the last move\n")
     out.push("  blackout                         Turn every light off; `gaffer back` restores the lit lights\n")
+    out.push("  output [reset]                   Show or reset Master, Solo and Blackout\n")
     out.push("  option [name [state]] [--json]   List what can be switched on, or switch one\n")
     out.push("  rescan                           Re-probe the network for lights\n")
     out.push("  refresh [selector]               Read current state back from the hardware\n")
@@ -311,11 +315,15 @@ priv fn bash_completions() -> str {
     out.push("    COMPREPLY=( $$(compgen -W \"--power-on --default-brightness --default-kelvin --studio-mode --energy-saving --min-battery --disable-wifi-on-low --wifi-led --json\" -- \"$$cur\") )\n")
     out.push("    return 0\n")
     out.push("  fi\n")
+    out.push("  if [ \"$$cmd\" = \"output\" ]; then\n")
+    out.push("    COMPREPLY=( $$(compgen -W reset -- \"$$cur\") )\n")
+    out.push("    return 0\n")
+    out.push("  fi\n")
     out.push("  if [ \"$$cmd\" = \"list\" ]; then\n")
     out.push("    COMPREPLY=( $$(compgen -W \"--json --all\" -- \"$$cur\") )\n")
     out.push("    return 0\n")
     out.push("  fi\n")
-    out.push("  COMPREPLY=( $$(compgen -W \"list set on off toggle identify info settings link unlink scene back blackout option rescan refresh device watch daemon version completions help --socket --help --version\" -- \"$$cur\") )\n")
+    out.push("  COMPREPLY=( $$(compgen -W \"list set on off toggle identify info settings link unlink scene back blackout output option rescan refresh device watch daemon version completions help --socket --help --version\" -- \"$$cur\") )\n")
     out.push("  return 0\n")
     out.push("}\n")
     out.push("complete -F _gaffer gaffer\n")
@@ -342,6 +350,7 @@ priv fn zsh_completions() -> str {
     out.push("    'scene:Save, restore or list scenes'\n")
     out.push("    'back:Undo the last move'\n")
     out.push("    'blackout:Turn every light off'\n")
+    out.push("    'output:Show or reset Studio output'\n")
     out.push("    'option:List or switch options'\n")
     out.push("    'rescan:Re-probe the network for lights'\n")
     out.push("    'refresh:Read state back from hardware'\n")
@@ -363,6 +372,7 @@ priv fn zsh_completions() -> str {
     out.push("      case \"$$words[1]\" in\n")
     out.push("        link) _values 'link command' list mode level mirror offset --mirror ;;\n")
     out.push("        scene) _values 'scene command' save apply rm delete forget --json ;;\n")
+    out.push("        output) _values 'output action' reset ;;\n")
     out.push("        device) _values 'device command' add remove rename hide unhide ;;\n")
     out.push("        daemon) _values 'daemon action' status start stop socket ;;\n")
     out.push("        watch) _values 'watch option' --waybar --sketchybar --json --once ;;\n")
@@ -397,6 +407,8 @@ priv fn fish_completions() -> str {
     out.push("complete -c gaffer -n '__fish_use_subcommand' -a scene -d 'Manage scenes'\n")
     out.push("complete -c gaffer -n '__fish_use_subcommand' -a back -d 'Undo the last move'\n")
     out.push("complete -c gaffer -n '__fish_use_subcommand' -a blackout -d 'Turn every light off'\n")
+    out.push("complete -c gaffer -n '__fish_use_subcommand' -a output -d 'Show or reset Studio output'\n")
+    out.push("complete -c gaffer -n '__fish_seen_subcommand_from output' -a reset\n")
     out.push("complete -c gaffer -n '__fish_use_subcommand' -a option -d 'List or switch options'\n")
     out.push("complete -c gaffer -n '__fish_use_subcommand' -a rescan -d 'Re-probe the network for lights'\n")
     out.push("complete -c gaffer -n '__fish_use_subcommand' -a refresh -d 'Read state back from hardware'\n")

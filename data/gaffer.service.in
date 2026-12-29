@@ -1,15 +1,13 @@
 [Unit]
 Description=gaffer — studio light daemon
 Documentation=https://github.com/mineiro/gaffer
-# The session bus is the daemon's entire client API, so there is no point
-# starting without it.
+# The user service needs the session bus for activation and readiness.
 After=dbus.socket
 Requires=dbus.socket
 
 [Service]
-# Type=dbus makes systemd consider the unit started once the well-known name is
-# on the bus — which gafferd claims only after every object is registered. A
-# client that activates gaffer therefore never races against an empty tree.
+# gafferd binds its client socket before claiming the bus name. Discovery
+# continues after systemd considers the service ready.
 Type=dbus
 BusName=io.mineiro.gaffer
 ExecStart=@BINDIR@/gafferd
@@ -39,7 +37,5 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
 [Install]
-# Optional. D-Bus activation already starts gaffer on first use; enabling the
-# service as well keeps it warm from login so discovery has already settled by
-# the time you press a key.
+# Optional. Start at login to give discovery a head start.
 WantedBy=default.target

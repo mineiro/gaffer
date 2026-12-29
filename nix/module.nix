@@ -23,14 +23,11 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Start gaffer at login rather than on first use.
-
-        gaffer is D-Bus activated, so this is not needed to make it work.
-        Activation returns as soon as the daemon claims its bus name, which is
-        before mDNS discovery has found anything — so the first command after a
-        cold start can report no lights. Enable this when something is always
-        watching, such as a status-bar applet, and discovery will have settled
-        long before anything asks.
+        Start the systemd user service at login to give discovery a head start.
+        Otherwise, you can start the service with systemctl or D-Bus activation.
+        Gaffer clients can also launch a standalone daemon when the socket is
+        unavailable. The first command after a cold start can report no lights
+        while discovery is still running.
       '';
     };
 

@@ -1,0 +1,196 @@
+namespace gaffer.gui
+
+// D7 Devices page body: fixture inventory, live telemetry, errors and device settings access.
+priv fn dev_join(a: str, b: str) -> str {
+    if b.is_empty() { a.clone() } else if a.is_empty() { b.clone() } else { "${a} · ${b}" }
+}
+priv fn dev_tel(l: gaffer.ipc.LightView) -> str {
+    let out: str = ""
+    if l.battery is .Some(_) { out = dev_join(out, battery_text(l)) }
+    if l.wifi is .Some(w) { out = dev_join(out, "${w.ssid} · ${w.rssi} dBm") }
+    if l.power_info is .Some(pw) { out = dev_join(out, "${pw.maximum_lumen} lm · mode ${pw.operation_mode}") }
+    if l.remote_info is .Some(_) { out = dev_join(out, remote_text(l)) }
+    match l.gang.clone() { .Some(g) => out = dev_join(out, if g.mode == "mirror" { "Mirror link" } else { "Offset link" }), .None => {} }
+    if l.led_count > 1u32 { out = dev_join(out, "${l.led_count} LEDs") }
+    out
+}
+// The dot is connectivity. The adjacent state describes the light after
+// Master, Solo and Blackout, even when its own power switch is still on.
+fn device_status(s: AppState, l: gaffer.ipc.LightView) -> str {
+    if s.mode is .Offline { return "Cached" }
+    if !l.online { return "Offline" }
+    if l.hidden { return "Hidden" }
+    if !l.state.on { return "Off" }
+    if s.blackout_active { return "Blackout" }
+    if !s.studio.solo.is_empty() && s.studio.solo != l.id { return "Muted" }
+    let output = studio_output(s, l)
+    if output == 0u8 || s.studio.scale != 100u8 { "${output}% out" } else { "On" }
+}
+
+priv fn dev_row(s: AppState, mut v: ui.View<Msg>, p: Look, ix: u64, width: f32, compact: bool) {
+    let l = s.desk.lights[ix]
+    let lid: str = l.id.clone()
+    let name: str = l.name.clone()
+    let connected = l.online && !(s.mode is .Offline)
+    let state_txt = device_status(s, l)
+    let state_ink = if !connected { p.warn } else if !l.hidden && studio_output(s, l) > 0u8 { p.online } else { p.muted }
+    let model: str = if !l.model.is_empty() { l.model.clone() } else if !l.device_name.is_empty() { l.device_name.clone() } else { gaffer.core.accessory.kind_label(l.kind) }
+    let meta: str = dev_join(model, l.address)
+    if !compact && !l.firmware.is_empty() { meta = dev_join(meta, "fw ${l.firmware}") }
+    let tel: str = dev_tel(l)
+    let err_txt: str = if !l.last_error.is_empty() { l.last_error.clone() } else if !l.online { "No response · cached state" } else { "" }
+    let active: bool = s.is_inspector_open() && s.inspector_id == lid
+    v.row("fixture_${ix}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { left: if width < 440.0 { 10.0 } else { 14.0 }, top: 9.0, right: if compact { 6.0 } else { 10.0 }, bottom: 9.0 } }, |mut v| {
+        let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(if connected { p.online } else { p.warn }) })
+        v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                studio_line(mut v, "name", if compact { studio_short(name) } else { name.clone() }, 13.0, ui.FACE_SEMIBOLD, if connected { p.ink } else { p.muted })
+                studio_text(mut v, "state", state_txt, 11.0, ui.FACE_MEDIUM, readable_ink(state_ink, p.card))
+            })
+            studio_line(mut v, "meta", meta, 11.0, ui.FACE_REGULAR, p.muted)
+            if !tel.is_empty() { studio_line(mut v, "tel", tel, 10.8, ui.FACE_REGULAR, p.muted) }
+            if !err_txt.is_empty() {
+                let err_st = v.style(ui.Style { font: label_font(err_txt, 10.8, ui.FACE_REGULAR), color: .Some(p.warn) })
+                v.text_box("err", err_txt, .Fill, .Hug, err_st)
+            }
+        })
+        if connected {
+            if compact {
+                studio_icon(mut v, p, "gear", .Settings, "Device settings for ${name}", active, .ToggleInspectorFor { id: lid.clone() })
+            } else {
+                studio_button(mut v, p, "settings", "Settings", active, .ToggleInspectorFor { id: lid.clone() })
+                v.describe_click_label("Device settings for ${name}")
+            }
+        }
+    })
+}
+priv fn dev_empty(s: AppState, mut v: ui.View<Msg>, p: Look, w: f32) {
+    v.row("empty_center", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 28.0, bottom: 28.0 } }, |mut v| {
+        v.col("empty", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            desk_icon(mut v, "icon", .BulbOff, 34.0, 28.0, 1u8, p.muted)
+            let title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.ink) })
+            v.text_box("title", if s.mode is .Offline { "Daemon offline" } else { "No lights found" }, .Fill, .Hug, title_st)
+            let body_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(p.muted) })
+            let msg: str = if s.mode is .Offline { "Reconnect to gafferd or explore the demo studio." } else { "Check that your lights are powered and on the same network, rescan, add one by IP address, or try the demo studio." }
+            v.text_box("body", msg, .Fill, .Hug, body_st)
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                studio_button(mut v, p, "rescan", if s.mode is .Offline { "Reconnect" } else { "Rescan" }, false, .Rescan)
+                if !(s.mode is .Offline) { studio_button(mut v, p, "add", "Add IP", false, .OpenAddDevice) }
+                if !(s.mode is .Demo) { studio_button(mut v, p, "demo", "Try demo studio", true, .EnterDemo) }
+            })
+        })
+    })
+}
+priv fn dev_offline_notice(mut v: ui.View<Msg>, p: Look) {
+    let notice_st = v.style(ui.Style { bg: .Some(tint_over(p.card, p.warn, if p.dark { 0.10 } else { 0.08 })), border_w: 0.75, border: .Some(p.hairline), corners: .Squircle, radius: 10.0, pad: ui.Insets.all(12.0) })
+    v.col("offline_notice", ui.Box { style: notice_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        studio_text(mut v, "msg", "Daemon offline · Showing cached fixtures", 12.0, ui.FACE_MEDIUM, p.warn)
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            studio_button(mut v, p, "reconnect", "Reconnect", false, .Rescan)
+            studio_button(mut v, p, "demo", "Try demo studio", true, .EnterDemo)
+        })
+    })
+}
+fn studio_devices(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32) {
+    let pad: f32 = if width < 480.0 { 12.0 } else { 20.0 }
+    let content_w: f32 = std.num.min(680.0, std.num.max(280.0, width - pad * 2.0))
+    let compact: bool = content_w < 520.0
+    let total: u64 = s.desk.lights.len()
+    let summary: str = if total == 0u64 {
+        if s.mode is .Offline { "Offline" } else { "No lights" }
+    } else if s.mode is .Offline {
+        "${plural_count(total, "light", "lights")} · Offline"
+    } else if s.desk.links.is_empty() {
+        "${plural_count(total, "light", "lights")} · ${s.desk.online_count} online"
+    } else {
+        "${plural_count(total, "light", "lights")} · ${s.desk.online_count} online · ${plural_count(s.desk.links.len(), "link", "links")}"
+    }
+    v.col("devices_root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.deck) }) }, |mut v| {
+        let head_st = v.style(ui.Style { bg: .Some(p.deck), pad: ui.Insets { left: pad, top: if compact { 12.0 } else { 18.0 }, right: pad, bottom: 10.0 } })
+        v.col("devices_header", ui.Box { style: head_st, w: .Fill, h: .Hug }, |mut v| {
+            v.row("header_center", ui.Box { w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+                v.col("header_inner", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, gap: 8.0 }, |mut v| {
+                    v.row("title_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        studio_text(mut v, "title", "Fixtures", 15.0, ui.FACE_SEMIBOLD, p.ink)
+                        v.space()
+                        studio_text(mut v, "summary", studio_clip(summary.clone(), 52u64), 11.0, ui.FACE_MEDIUM, p.muted)
+                    })
+                    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        studio_button(mut v, p, "rescan", if s.mode is .Offline { "Reconnect" } else { "Rescan" }, false, .Rescan)
+                        if !(s.mode is .Offline) { studio_button(mut v, p, "add_ip", "Add IP", false, .OpenAddDevice) }
+                        if total >= 2u64 && !(s.mode is .Offline) {
+                            let links_lbl: str = if s.desk.links.is_empty() { "Links" } else { "Links (${s.desk.links.len()})" }
+                            studio_button(mut v, p, "links", links_lbl, false, .StudioPanel { panel: .Links })
+                        }
+                    })
+                })
+            })
+        })
+        studio_rule(mut v, p, "header_rule")
+        v.scroll("devices_scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.deck) }) }, |mut v| {
+            v.row("body_center", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: pad, top: 12.0, right: pad, bottom: pad } }, |mut v| {
+                v.col("body", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, gap: 10.0 }, |mut v| {
+                    if total == 0u64 {
+                        dev_empty(s, mut v, p, std.num.min(360.0, content_w))
+                    } else {
+                        if s.mode is .Offline { dev_offline_notice(mut v, p) }
+                        let group_st = v.style(ui.Style { bg: .Some(p.card), border_w: 0.75, border: .Some(p.hairline), corners: .Squircle, radius: 10.0 })
+                        v.col("fixtures", ui.Box { style: group_st, w: .Fill, h: .Hug }, |mut v| {
+                            for ix in 0..total {
+                                if ix > 0u64 { studio_rule(mut v, p, "row_rule_${ix}") }
+                                dev_row(s, mut v, p, ix, content_w, compact)
+                            }
+                        })
+                    }
+                })
+            })
+        })
+    })
+}
+
+fn studio_empty(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    let live: bool = s.mode is .Live
+    let demo: bool = s.mode is .Demo
+    let discovering: bool = live && s.desk.lights.is_empty()
+    let title: str = if demo { "Demo studio is empty" } else if live { if discovering { "Looking for lights…" } else { "No lights online" } } else { "Can’t reach gafferd" }
+    let guide: str = if std.os.macos() {
+        "Allow Gaffer in System Settings → Privacy & Security → Local Network. Check lights are powered and on this network."
+    } else {
+        "Allow mDNS (UDP 5353) through your firewall. Check lights are powered and on this network."
+    }
+    let msg: str = if demo {
+        "Add a simulated light by IP address, or connect to gafferd to use your real lights."
+    } else if live {
+        if discovering { guide } else { "Known lights are offline. Check power and Wi-Fi, then rescan." }
+    } else {
+        "Gaffer can’t reach its background daemon. Start gafferd, then connect, or try the Demo Studio."
+    }
+    let symbol: DeskIcon = if demo { .Demo } else if discovering { .Discovery } else if live { .Warning } else { .Disconnected }
+    let tint: ui.Color = if discovering || demo { p.accent_ink } else if live { p.warn } else { p.muted }
+    v.col("empty_mixer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 20.0 } }, |mut v| {
+        let tile = v.style(ui.Style { bg: .Some(p.card), border_w: 0.75, border: .Some(p.hairline), corners: .Squircle, radius: 16.0 })
+        v.row("empty_icon", ui.Box { style: tile, w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 60.0 }, align: .Center, justify: .Center }, |mut v| {
+            desk_icon(mut v, "glyph", symbol, 34.0, 26.0, 1u8, tint)
+        })
+        v.col("empty_body", ui.Box { w: .Fixed { pt: 400.0 }, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let ts = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.ink) })
+            v.text_box("title", title, .Fill, .Hug, ts)
+            let bs = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(p.muted) })
+            v.text_box("body", msg, .Fill, .Hug, bs)
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                if live {
+                    studio_button(mut v, p, "rescan", "Rescan", true, .Rescan)
+                    studio_button(mut v, p, "add", "Add by IP", false, .OpenAddDevice)
+                    studio_button(mut v, p, "demo", "Try Demo", false, .EnterDemo)
+                } else if demo {
+                    studio_button(mut v, p, "add", "Add by IP", true, .OpenAddDevice)
+                    studio_button(mut v, p, "connect", "Connect", false, .ExitDemo)
+                } else {
+                    studio_button(mut v, p, "connect", "Connect", true, .Rescan)
+                    studio_button(mut v, p, "demo", "Try Demo", false, .EnterDemo)
+                }
+            })
+        })
+    })
+}

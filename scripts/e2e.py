@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Cross-platform live end-to-end integration test using gaffer-sim."""
+import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import urllib.request
 
@@ -47,6 +52,147 @@ def http_req(port, method, path, body=None):
     )
     with urllib.request.urlopen(req, timeout=5) as r:
         return r.status, json.loads(r.read().decode())
+
+
+def studio_output(devices):
+    """Check the GUI's output requests against both a subscriber and the lamps."""
+    def call(stream, number, request):
+        stream.write((json.dumps({"id": number, "req": request}) + "\n").encode())
+        stream.flush()
+        reply = json.loads(stream.readline())
+        assert reply["id"] == number and reply["ok"], reply
+        return reply["payload"]
+
+    def expect(side, on, brightness):
+        port = next(d["port"] for d in devices if side in d["name"])
+        deadline = time.monotonic() + 3
+        while True:
+            lamp = http_req(port, "GET", "/elgato/lights")[1]["lights"][0]
+            if bool(lamp["on"]) == on and lamp["brightness"] == brightness:
+                return
+            assert time.monotonic() < deadline, (side, lamp, on, brightness)
+            time.sleep(0.03)
+
+    with socket.socket(socket.AF_UNIX) as client, socket.socket(socket.AF_UNIX) as watch:
+        for sock in (client, watch):
+            sock.settimeout(4)
+            sock.connect(SOCK)
+        with client.makefile("rwb") as commands, watch.makefile("rwb") as events:
+            initial = call(events, 1, "Subscribe")["Subscribed"]["desk"]
+            assert initial["protocol_version"] >= 2
+            left = next(l["id"] for l in initial["lights"] if "Left" in l["name"])
+            steps = [
+                ({"SetOutput": {"scale": 50, "solo": ""}}, 50, "", False),
+                ({"SetOutput": {"scale": 50, "solo": left}}, 50, left, False),
+                ({"SetBlackout": {"on": True}}, 50, left, True),
+                ("Back", 50, left, False),
+                ("Redo", 50, left, True),
+                ({"SetBlackout": {"on": False}}, 50, left, False),
+                ({"SetOutput": {"scale": 100, "solo": ""}}, 100, "", False),
+            ]
+            for number, (request, scale, solo, blackout) in enumerate(steps, 1):
+                payload = call(commands, number, request)
+                desk = payload["BackResult" if isinstance(request, str) else "Desk"]["desk"]
+                while True:
+                    seen = json.loads(events.readline())["Snapshot"]["desk"]
+                    if seen["revision"] >= desk["revision"]:
+                        break
+                assert (seen["master_scale"], seen["solo_id"], seen["blackout"]) == (scale, solo, blackout)
+                levels = {l["name"]: l["state"]["brightness"] for l in seen["lights"]}
+                assert levels["Elgato Key Light Left"] == 55 and levels["Elgato Key Light Right"] == 30
+                expect("Left", not blackout, 55 if blackout or scale == 100 else 28)
+                expect("Right", not blackout and not solo, 30 if blackout or scale == 100 else 15)
+                if blackout:
+                    assert "Blackout" in cli("output").stdout
+                    assert "Master 50%" in cli("list").stdout
+                    group = json.loads(cli("watch", "--once", "--json").stdout)[-1]
+                    assert group["blackout"] and group["soloId"] == left and group["masterScale"] == 50
+            call(commands, 13, {"SetOutput": {"scale": 40, "solo": left}})
+            call(commands, 14, {"SetBlackout": {"on": True}})
+            assert cli("output", "reset").stdout.strip() == "Master 100%"
+            expect("Left", True, 55)
+            expect("Right", True, 30)
+            name = "studio-online"
+            call(commands, 8, {"SaveSceneOnline": {"name": name, "update": False}})
+            call(commands, 9, {"SetBrightnessAlone": {"id": left, "brightness": 68}})
+            expect("Left", True, 68)
+            expect("Right", True, 30)
+            call(commands, 10, {"ApplySceneOnline": {"name": name}})
+            expect("Left", True, 55)
+            call(commands, 11, {"SaveSceneOnline": {"name": name, "update": True}})
+            call(commands, 12, {"DeleteScene": {"name": name}})
+
+
+def compare_scenes(devices):
+    """Drive the live TUI through a private PTY. No terminal graphics support required."""
+    def snapshot():
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(4)
+            sock.connect(SOCK)
+            sock.sendall(b'{"id":1,"req":{"GetDesk":{"include_hidden":true}}}\n')
+            with sock.makefile("rb") as stream:
+                desk = json.loads(stream.readline())["payload"]["Desk"]["desk"]
+        intent = {lamp["id"]: lamp["state"] for lamp in desk["lights"]}
+        output = (desk["master_scale"], desk["solo_id"], desk["blackout"])
+        counts = []
+        for device in devices:
+            _, stats = http_req(device["port"], "GET", "/_sim/stats")
+            counts.append((stats["writes"], stats["identifies"]))
+        with open(CFG, "rb") as config:
+            return intent, output, desk["links"], desk["scene_previews"], counts, config.read()
+
+    def read_until(marker, count=1):
+        data = bytearray()
+        deadline = time.monotonic() + 5
+        while data.count(marker) < count:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([master], [], [], remaining)[0], (marker, data[-120:])
+            chunk = os.read(master, 65536)
+            assert chunk, (marker, data[-120:])
+            data.extend(chunk)
+        return bytes(data)
+
+    cli("scene", "save", "test-look")
+    before = snapshot()
+    env = dict(os.environ, TERM="xterm-kitty", TERM_PROGRAM="kitty", COLORTERM="truecolor")
+    for key in ("NO_COLOR", "OPENTUI_GRAPHICS", "TMUX", "STY", "ZELLIJ"):
+        env.pop(key, None)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 800, 480))
+    proc = subprocess.Popen(
+        [os.path.join(BIN, "gaffer-tui"), "--socket", SOCK],
+        stdin=slave, stdout=slave, stderr=slave, env=env,
+    )
+    os.close(slave)
+    try:
+        first = read_until(b"\x1b[c")
+        probe = re.search(rb"\x1b_Ga=q,i=(\d+),", first)
+        assert probe and b"a=T," not in first
+        os.write(master, b"\x1b_Gi=" + probe[1])
+        os.write(master, b";OK\x1b\\\x1b[?62;c")
+        assert b"a=T," in read_until(b"\x1b8")
+        os.write(master, b"\x1b[200~BXi q\x1b[201~v")
+        review = read_until(b"\x1b8", 2)
+        assert b"READ ONLY" in review and b"Reported:" in review
+        assert review.count(b"a=T,") == 2 and b"test-look" in review
+        # Exercise the immediate recall key and other live controls in review.
+        os.write(master, b"\x1bOP\r BXi[ul")
+        other = read_until(b"\x1b8")
+        assert b"studio-cam" in other and other.count(b"a=T,") == 1
+        os.write(master, b"w.")
+        wipe = read_until(b"\x1b8", 2)
+        assert b"55% split" in wipe and wipe.count(b"a=p,") == 2 and b"a=T," not in wipe
+        os.write(master, b"jk\x1b")
+        assert b"DESK" in read_until(b"\x1b8")
+        os.write(master, b"q")
+        assert b"a=d,d=I," in read_until(b"\x1b[?1049l")
+        assert proc.wait(timeout=4) == 0
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert before == snapshot(), "comparison changed desk, output, scenes, simulator counters or config"
 
 
 try:
@@ -142,6 +288,8 @@ try:
     cli("scene", "studio-cam")
     time.sleep(0.25)
 
+    studio_output(devices)
+
     cli("option", "tungsten", "TRUE")
     cli("option", "nod", "on")
     cli("identify", "left")
@@ -208,7 +356,7 @@ try:
     )
     assert mcp_p.returncode == 0
     mcp_lines = [json.loads(line) for line in mcp_p.stdout.strip().splitlines() if line.strip()]
-    assert len(mcp_lines[1]["result"]["tools"]) == 22
+    assert len(mcp_lines[1]["result"]["tools"]) == 23
     assert not mcp_lines[2]["result"].get("isError")
     time.sleep(0.25)
     arr = {x["name"]: x for x in json.loads(cli("list", "--json").stdout)}
@@ -227,6 +375,7 @@ try:
     arr = {x["name"]: x for x in json.loads(cli("list", "--json").stdout)}
     assert arr["Elgato Key Light Right"]["online"]
 
+    compare_scenes(devices)
     master_fd, slave_fd = pty.openpty()
     tui_p = subprocess.Popen(
         [os.path.join(BIN, "gaffer-tui"), "--socket", SOCK],
@@ -307,7 +456,7 @@ try:
     subprocess.run([os.path.join(BIN, "gaffer"), "--socket", sock2, "daemon", "stop"], check=True)
     daemon.wait(timeout=5)
 
-    print("ALL 15 E2E CHECKS PASSED")
+    print("ALL 17 E2E CHECKS PASSED")
 finally:
     if daemon and daemon.poll() is None:
         daemon.terminate()

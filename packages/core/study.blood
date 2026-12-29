@@ -1,0 +1,316 @@
+namespace gaffer.core.study
+
+// Pure matte and chrome lighting study shared by the desktop and terminal.
+// Geometry is fixed; only the linear-light mix changes on a fader move.
+
+@derive(Copy)
+pub struct StudyWeights {
+    left: f32
+    right: f32
+    rim_left: f32
+    rim_right: f32
+    wall: f32
+    sweep: f32
+}
+
+priv fn study_smooth(a: f32, b: f32, v: f32) -> f32 {
+    let s: f32 = std.num.min<f32>(1.0, std.num.max<f32>(0.0, (v - a) / (b - a)))
+    s * s * (3.0 - 2.0 * s)
+}
+
+priv fn study_box(x: f32, y: f32, w: f32, h: f32, feather: f32) -> f32 {
+    study_smooth(w + feather, w, std.f32.abs(x)) * study_smooth(h + feather, h, std.f32.abs(y))
+}
+
+priv fn study_gauss(x: f32, y: f32) -> f32 {
+    std.f32.exp(-x * x - y * y)
+}
+
+priv fn study_positive(v: f32) -> f32 {
+    std.num.max<f32>(0.0, v)
+}
+
+priv fn study_diffuse(x: f32) -> f32 {
+    (x + std.f32.sqrt(x * x + 0.063)) * 0.5
+}
+
+// Keep the chrome calculation and the single-pixel channel calculation below
+// out of line. Inlining them gave incorrect reflections and blue samples in
+// optimized x86-64 builds under Rosetta on Linux.
+@inline(never)
+priv fn study_chrome(x: f32, y: f32, paper: bool) -> StudyWeights {
+    let sx: f32 = (x - 0.372) / 0.208
+    let sy: f32 = (y - 0.077) / 0.208
+    let s2: f32 = sx * sx + sy * sy
+    let z: f32 = std.f32.sqrt(std.num.max<f32>(0.0, 1.0 - s2))
+    let rx: f32 = sx * 2.0 * z
+    let ry: f32 = sy * 2.0 * z
+    let rz: f32 = 2.0 * z * z - 1.0
+    let floor: f32 = study_smooth(0.006, 0.093, ry + 0.055 * rz)
+    let halo: f32 = 0.28 * std.f32.pow(1.0 - z, 2.0)
+    let ground: f32 = floor * (0.12 + 0.44 * ry) * study_smooth(1.0, 0.69, sy)
+    let reflection: f32 = study_gauss((rx + 0.89) / 0.34, (ry - 0.01) / 0.62) * study_smooth(0.79, 0.31, rz)
+    let shadow: f32 = study_smooth(0.34, -0.02, rz)
+    let left: f32 = study_box(rx + 0.81 + 0.12 * ry, ry + 0.38, 0.178, 0.31, 0.027) * study_smooth(-0.02, 0.12, rz)
+    let right: f32 = study_box(rx - 0.79 - 0.08 * ry, ry + 0.28, 0.168, 0.37, 0.023) * study_smooth(0.02, 0.22, rz)
+    let l: f32 = ground * (0.58 + 0.29 * rx) + 4.0 * left + 0.17 * reflection + 0.12 * study_positive(-ry) * study_positive(-rx) + 0.01
+    let r: f32 = ground * (0.42 - 0.25 * rx) + 4.0 * right + 0.52 * reflection + 0.095 * study_positive(-ry) * study_positive(rx) + 0.01
+    let a: f32 = shadow * study_box(rx + 0.73, ry + 0.26, 0.11, 0.6, 0.04) * 3.0
+    let b: f32 = shadow * study_box(rx - 0.65, ry + 0.22, 0.08, 0.57, 0.04) * 4.0 + 0.23 * std.f32.pow(1.0 - z, 3.0)
+    let w: f32 = shadow * (0.19 + 0.55 * study_gauss(rx, 0.45 + ry)) * (1.0 - reflection) + 0.18 * ground + halo
+    let sweep: f32 = 0.0
+    if paper {
+        let ceiling: f32 = study_smooth(-0.45, -0.94, ry)
+        let edge: f32 = study_smooth(0.0, 0.42, z)
+        sweep = (0.014 + 0.67 * ceiling + 0.32 * shadow + floor * (0.21 + 0.94 * ry) * study_smooth(1.0, 0.71, sy)) * (1.0 - 0.83 * reflection) * edge
+        w = w * (0.52 + 0.87 * edge)
+    }
+    StudyWeights { left: l, right: r, rim_left: a, rim_right: b, wall: w, sweep: sweep }
+}
+
+priv fn study_matte(x: f32, y: f32, paper: bool) -> StudyWeights {
+    let mx: f32 = (x + 0.17) / 0.337
+    let my: f32 = (y + 0.06) / 0.337
+    let m2: f32 = mx * mx + my * my
+    let z: f32 = std.f32.sqrt(std.num.max<f32>(0.0, 1.0 - m2))
+    let k: f32 = study_diffuse(-0.78 * mx - 0.56 * my + 0.27 * z)
+    let f: f32 = study_diffuse(0.87 * mx - 0.45 * my + 0.21 * z)
+    let edge: f32 = std.f32.pow(1.0 - z, 3.0)
+    let ground: f32 = study_positive(my) * study_positive(my)
+    let occ: f32 = 1.0 - 0.65 * study_gauss((mx - 0.87) / 0.24, (my - 0.48) / 0.27)
+    let bounce: f32 = 0.038 + 0.09 * ground
+    let l: f32 = occ * (1.75 * k + bounce + 0.32 * std.f32.pow(study_positive(-0.53 * mx - 0.415 * my + 0.736 * z), 18.0))
+    let r: f32 = occ * (1.17 * f + bounce + 0.14 * std.f32.pow(study_positive(0.62 * mx - 0.30 * my + 0.72 * z), 28.0))
+    let a: f32 = 3.4 * study_positive(-0.72 * mx - 0.32 * my - 0.6 * z)
+    let b: f32 = occ * 3.8 * study_positive(0.69 * mx - 0.42 * my - 0.58 * z)
+    let w: f32 = occ * (0.33 * edge + 0.16 * ground + 0.12 * study_positive(-my - 0.19 * z) + 0.018)
+    let contact: f32 = 1.0 - 0.92 * study_smooth(0.77, 1.0, my)
+    l = l * contact
+    r = r * contact
+    w = w * contact
+    let sweep: f32 = 0.0
+    if paper {
+        sweep = occ * contact * (0.045 + 0.18 * ground + 0.06 * edge)
+    }
+    StudyWeights { left: l, right: r, rim_left: a, rim_right: b, wall: w, sweep: sweep }
+}
+
+priv fn study_backdrop(x: f32, y: f32, paper: bool) -> StudyWeights {
+    let ground: f32 = study_smooth(0.052, 0.175, y)
+    let wrap: f32 = study_gauss(x / 0.88, (y - 0.01) / 0.39)
+    let rim: f32 = study_gauss(x / 1.39, (y - 0.12) / 0.19)
+    let key_shadow: f32 = study_gauss((x - 0.15) / 0.42, (y - 0.265 - 0.038 * x) / 0.068) +
+        0.85 * study_gauss((x - 0.54) / 0.24, (y - 0.278) / 0.042)
+    let fill_shadow: f32 = study_gauss((x + 0.4) / 0.36, (y - 0.266 + 0.03 * x) / 0.051) +
+        0.82 * study_gauss((x - 0.24) / 0.2, (y - 0.282) / 0.039)
+    let ao: f32 = (1.0 - 0.995 * study_gauss((x + 0.17) / 0.235, (y - 0.277) / 0.038)) *
+        (1.0 - 0.995 * study_gauss((x - 0.372) / 0.14, (y - 0.285) / 0.025))
+    let bg: f32 = 0.003 + 0.36 * wrap + 0.095 * rim
+    let w: f32 = ao * ((1.0 - ground) * bg + ground * (0.05 * rim + 0.052 * study_gauss(x / 0.87, (y - 0.28) / 0.2)))
+    let l: f32 = ao * ((1.0 - ground) * (0.014 + 0.047 * study_gauss((x + 0.57) / 0.8, (y - 0.14) / 0.37)) +
+        ground * (0.022 + 0.21 * study_gauss((x + 0.34) / 0.87, (y - 0.24) / 0.26)) * study_positive(1.0 - 1.25 * key_shadow))
+    let r: f32 = ao * ((1.0 - ground) * (0.012 + 0.05 * study_gauss((x - 0.64) / 0.75, (y - 0.1) / 0.3)) +
+        ground * (0.02 + 0.18 * study_gauss((x - 0.24) / 1.03, (y - 0.25) / 0.24)) * study_positive(1.0 - 1.25 * fill_shadow))
+    let a: f32 = 0.07 * study_gauss((x + 0.8) / 0.75, (y - 0.18) / 0.26) * ao
+    let b: f32 = 0.08 * study_gauss((x - 0.77) / 0.63, (y - 0.18) / 0.32) * ao
+    let vignette: f32 = 0.12 + 0.88 * study_gauss(x / 1.07, y / 0.73)
+    l = l * vignette
+    r = r * vignette
+    w = w * vignette
+    a = a * vignette
+    b = b * vignette
+    let sweep: f32 = 0.0
+    if paper {
+        let wall_w: f32 = 1.55 + 0.48 * (y + 0.5) - 0.96 * wrap - 0.29 * rim
+        let table: f32 = 2.18 - 0.48 * study_gauss(x / 0.88, (y - 0.27) / 0.14) - 0.59 * key_shadow - 0.42 * fill_shadow
+        sweep = ao * ((1.0 - ground) * wall_w + ground * table)
+        w = w * 5.3
+    }
+    StudyWeights { left: l, right: r, rim_left: a, rim_right: b, wall: w, sweep: sweep }
+}
+
+priv fn studio_weights(x: f32, y: f32, paper: bool, surface: u8) -> StudyWeights {
+    if surface == 2u8 {
+        study_chrome(x, y, paper)
+    } else if surface == 1u8 {
+        study_matte(x, y, paper)
+    } else {
+        study_backdrop(x, y, paper)
+    }
+}
+
+pub struct StudyMix {
+    pub c: [f32; 18]
+    pub peak: f32
+    pub bounce: f32
+    pub bright: bool
+    pub paper: bool
+}
+
+@derive(Copy)
+pub struct Lamp {
+    pub color: gaffer.core.color.Rgb
+    pub strip: bool
+    pub level: f32
+}
+
+/// Keep zero-output fixtures in the rig so switching one off never repositions
+/// the others. The first two white lights are the key and fill.
+pub fn mix(lamps: [Lamp], paper: bool) -> StudyMix {
+    let c: [f32; 18] = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    ]
+    let peak: f64 = 0.0
+    let white = 0u64
+    for lamp in lamps {
+        let base: u64 = if lamp.strip {
+            12u64
+        } else {
+            let slot = if white < 2 { white } else { 2 + white % 2 }
+            white += 1
+            slot * 3
+        }
+        let level = lamp.level
+        if level <= 0.0 {
+            continue
+        }
+        let a: f64 = level.to_f64() / 100.0
+        if a > peak {
+            peak = a
+        }
+        let rgb = lamp.color
+        let rr: f64 = std.f64.pow(rgb.r.to_f64() / 255.0, 2.2)
+        let gg: f64 = std.f64.pow(rgb.g.to_f64() / 255.0, 2.2)
+        let bb: f64 = std.f64.pow(rgb.b.to_f64() / 255.0, 2.2)
+        c[base] = (c[base].to_f64() + a * rr).to_f32()
+        c[base + 1u64] = (c[base + 1u64].to_f64() + a * gg).to_f32()
+        c[base + 2u64] = (c[base + 2u64].to_f64() + a * bb).to_f32()
+    }
+    let bounce: f64 = if paper { 1.0 - std.f64.exp(-3.0 * peak) } else { 0.0 }
+    c[15] = (0.98 * bounce).to_f32()
+    c[16] = bounce.to_f32()
+    c[17] = (1.05 * bounce).to_f32()
+    StudyMix {
+        c: c,
+        peak: peak.to_f32(),
+        bounce: bounce.to_f32(),
+        bright: bounce > 0.23,
+        paper: paper,
+    }
+}
+
+priv fn study_tone(x: f64) -> u8 {
+    let raw: f64 = x * 9200.0
+    let idx: f64 = if raw <= 0.0 {
+        0.0
+    } else if raw >= 65535.0 {
+        65535.0
+    } else {
+        std.f64.trunc(raw)
+    }
+    let t: f64 = idx / 9200.0
+    let y: f64 = 255.0 * std.f64.pow(1.0 - std.f64.exp(-t), 0.51)
+    std.f64.round_ties_even(std.f64.clamp(y, 0.0, 255.0)).to_u8()
+}
+
+@inline
+priv fn study_channel(m: StudyMix, weights: StudyWeights, j: u64) -> f32 {
+    weights.left * m.c[j] + weights.right * m.c[j + 3u64] +
+        weights.rim_left * m.c[j + 6u64] + weights.rim_right * m.c[j + 9u64] +
+        weights.wall * m.c[j + 12u64] + weights.sweep * m.c[j + 15u64]
+}
+
+@inline(never)
+priv fn sample_channel(m: StudyMix, weights: StudyWeights, j: u64) -> u8 {
+    study_tone(study_channel(m, weights, j).to_f64())
+}
+
+/// Matte and chrome pixel from the shared light mix and per-pixel fixture weights.
+pub fn sample(m: StudyMix, x: f32, y: f32, surface: Option<u8> = .None) -> gaffer.core.color.Rgb {
+    let weights = studio_weights(x, y, m.paper, surface ?? study_surface(x, y))
+    gaffer.core.color.Rgb {
+        r: sample_channel(m, weights, 0),
+        g: sample_channel(m, weights, 1),
+        b: sample_channel(m, weights, 2)
+    }
+}
+
+// Retain geometry outside AppState: pointer moves only remix linear light.
+pub struct StudyBuffer {
+    w: u64 = 0
+    h: u64 = 0
+    paper: bool = false
+    weights: Vec<StudyWeights> = []
+    pub rgba: Vec<u8> = []
+    last: Option<StudyMix> = .None
+}
+
+pub fn tone_table() -> Vec<u8> {
+    let tone: Vec<u8> = Vec.with_capacity(65536u64)
+    for i in 0..65536u64 {
+        tone.push(study_tone((i.to_f64() + 0.5) / 9200.0))
+    }
+    tone
+}
+
+priv fn study_surface(x: f32, y: f32) -> u8 {
+    let sx = x - 0.372
+    let sy = y - 0.077
+    if sx * sx + sy * sy < 0.208 * 0.208 { return 2u8 }
+    let mx = x + 0.17
+    let my = y + 0.06
+    if mx * mx + my * my < 0.337 * 0.337 { 1u8 } else { 0u8 }
+}
+
+priv fn study_build(mut buf: StudyBuffer, w: u64, h: u64, paper: bool) {
+    buf.w = w
+    buf.h = h
+    buf.paper = paper
+    buf.weights.clear()
+    buf.rgba = Vec.filled(w * h * 4u64, 255u8)
+    let unit: f32 = 1.0 / h.to_f32()
+    for j in 0..h {
+        let y: f32 = (j.to_f32() + 0.5) * unit - 0.5
+        for i in 0..w {
+            let x: f32 = (i.to_f32() + 0.5 - w.to_f32() * 0.5) * unit
+            buf.weights.push(studio_weights(x, y, paper, study_surface(x, y)))
+        }
+    }
+}
+
+priv fn study_same(a: StudyMix, b: StudyMix) -> bool {
+    for j in 0..18u64 {
+        if a.c[j] != b.c[j] { return false }
+    }
+    a.paper == b.paper
+}
+
+/// Returns true if the pixels changed. Callers own image lifetimes and
+/// re-upload cached pixels when their display loses its copy.
+pub fn StudyBuffer.render(
+    mut buf: StudyBuffer, tone: [u8], w: u64, h: u64, mix: StudyMix
+) -> bool {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 1048576 || tone.len() != 65536 {
+        return false
+    }
+    if w != buf.w || h != buf.h || buf.paper != mix.paper {
+        study_build(mut buf, w, h, mix.paper)
+    } else if buf.last is .Some(last) && study_same(mix, last) {
+        return false
+    }
+    let seed: u64 = 1123
+    for i in 0..buf.weights.len() {
+        let weights = buf.weights[i]
+        seed = (1664525u64 * seed + 1013904223u64) & 4294967295u64
+        let grain: i32 = if mix.paper { (seed >> 30u64).to_i32() } else { (seed >> 29u64).to_i32() - 2 }
+        for j in 0..3u64 {
+            let x = study_channel(mix, weights, j)
+            let bucket = std.num.clamp<f32>(x * 9200.0, 0.0, 65535.0).to_u64()
+            buf.rgba[i * 4u64 + j] = std.num.clamp(tone[bucket].to_i32() + grain, 0i32, 255i32).to_u8()
+        }
+    }
+    buf.last = .Some(mix.clone())
+    true
+}

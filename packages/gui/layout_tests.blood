@@ -1,0 +1,462 @@
+namespace gaffer.gui
+
+priv fn studio_layout_clean(s: AppState, wpt: f32, hpt: f32) {
+    let w = ui.Scene.open<Msg>(4096u64, wpt, hpt)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let n: u64 = w.node_count()
+    assert n > 16u64 && n < 4096u64
+    assert w.a11y_count() > 0u64
+    for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
+        assert f.rule != ui.LayoutRule.ContentOverflow
+        assert f.rule != ui.LayoutRule.CanvasOverflow
+    }
+}
+
+test "Studio pages render without overflow or dropped nodes across sizes and themes" {
+    let pages: [StudioPage; 4] = [.Mixer, .Devices, .Changes, .Settings]
+    let sizes: [(f32, f32); 3] = [(640.0, 480.0), (960.0, 670.0), (1220.0, 780.0)]
+    let themes: [bool; 2] = [true, false]
+    for page in pages {
+        for sz in sizes {
+            let (wpt, hpt) = sz
+            for dark in themes {
+                let s = AppState.for_demo(false)
+                reduce(mut s, .SetTheme { dark })
+                s.studio.enabled = true
+                s.studio.page = page
+                studio_layout_clean(s, wpt, hpt)
+            }
+        }
+    }
+}
+
+test "Studio panels render without overflow or dropped nodes across sizes and themes" {
+    let panels: [OpenPanel; 16] = [
+        .AddMenu, .AddDevice, .CreateGang, .SaveCue, .MoreCues, .Prefs, .HandCurves, .About,
+        .QuickFind, .Color, .Balance, .Shortcuts, .PreviewInfo, .Links, .Navigation, .ConfirmDelete,
+    ]
+    let sizes: [(f32, f32); 3] = [(640.0, 480.0), (960.0, 670.0), (1220.0, 780.0)]
+    let themes: [bool; 2] = [true, false]
+    for pan in panels {
+        for sz in sizes {
+            let (wpt, hpt) = sz
+            for dark in themes {
+                let s = AppState.for_demo(false)
+                reduce(mut s, .SetTheme { dark })
+                s.studio.enabled = true
+                s.studio.color_id = s.desk.lights[0u64].id.clone()
+                s.delete_name = "A long name for the studio’s main production scene"
+                s.open_panel = pan
+                studio_layout_clean(s, wpt, hpt)
+            }
+        }
+    }
+}
+
+test "vertical fader captures a drag past its ends and records one undo step" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096u64, 1100.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let bank = ui.key("root").child("studio").child("desk").child("bank").child("bank_body")
+    let id = s.desk.lights[0u64].id.clone()
+    let strip = bank.child("lights_page").child("strip_0").child("strip_${id}")
+    let .Some(r) = w.rect_of(strip.child("fader").child("fader_${id}").child("hit")) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut s, .Down { x, y }, draw, step_msg)
+    assert s.drag.active && s.studio.selected == id
+    assert s.desk.lights[0u64].state.brightness == 50u8
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Move { x, y: r.y - 22.0 }, draw, step_msg)
+    assert s.desk.lights[0u64].state.brightness == 100u8
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Move { x, y: r.y + r.h + 28.0 }, draw, step_msg)
+    assert s.desk.lights[0u64].state.brightness == 0u8
+    w.input_with(mut s, .Up { x, y }, draw, step_msg)
+    assert !s.drag.active && s.studio.past.len() == 1u64
+    reduce(mut s, .Back)
+    assert s.desk.lights[0u64].state.brightness == 78u8
+    assert s.desk.lights[1u64].state.brightness == 55u8
+    reduce(mut s, .StudioRedo)
+    assert s.desk.lights[0u64].state.brightness == 0u8
+}
+
+test "Quick find focuses the query, consumes typing and submits one linked command" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096u64, 960.0, 670.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 107 }, mods: ui.Mods { cmd: true } }, draw, step_msg)
+    assert s.open_panel is .QuickFind
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Commit { text: "1 60% 3200K" }, draw, step_msg)
+    assert s.studio.query.value == "1 60% 3200K"
+    assert s.studio.past.is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    assert s.open_panel is .None
+    assert s.studio.past.len() == 1u64
+    assert s.desk.lights[0u64].state.brightness == 60u8
+    assert s.desk.lights[1u64].state.brightness == 37u8
+    assert s.desk.lights[1u64].state.kelvin == 3200u16
+}
+
+test "wheel, focused fader keys and typed levels all edit the same linked strip" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096u64, 1100.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let bank = ui.key("root").child("studio").child("desk").child("bank").child("bank_body")
+    let id = s.desk.lights[0u64].id.clone()
+    let strip = bank.child("lights_page").child("strip_0").child("strip_${id}")
+    let hit = strip.child("fader").child("fader_${id}").child("hit")
+    let .Some(r) = w.rect_of(hit) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut s, .Wheel { x, y, dy: -5.0 }, draw, step_msg)
+    assert s.desk.lights[0u64].state.brightness == 79u8
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: hit }, draw, step_msg)
+    w.input_with(mut s, .Key { key: .PageDown }, draw, step_msg)
+    assert s.desk.lights[0u64].state.brightness == 69u8
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: strip.child("readout").child("pct") }, draw, step_msg)
+    assert s.edit_readout_key == "b:${id}"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Commit { text: "61%" }, draw, step_msg)
+    assert s.edit_readout_field.value == "61%"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    assert s.edit_readout_key.is_empty()
+    assert s.desk.lights[0u64].state.brightness == 61u8
+    assert s.desk.lights[1u64].state.brightness == 38u8
+}
+
+test "number selection follows a paged bank, keeps Master pinned and survives resize" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    for i in 5u64..12u64 {
+        let extra = s.desk.lights[4u64].clone()
+        extra.id = "extra${i}"
+        s.desk.lights.push(move extra)
+    }
+    let w = ui.Scene.open<Msg>(4096u64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let bank = ui.key("root").child("studio").child("desk").child("bank")
+    let body = bank.child("bank_body")
+    let page = body.child("lights_page")
+    let master = body.child("master_col")
+    let .Some(first) = w.rect_of(master) else { assert false; return }
+    assert w.rect_of(page.child("strip_0")).is_some()
+    assert w.rect_of(page.child("strip_8")).is_none()
+    w.input_with(mut s, .Key { key: .Char { ch: 57 } }, draw, step_msg)
+    assert s.studio.selected == "extra8"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(page.child("strip_8")).is_some()
+    let .Some(last) = w.rect_of(master) else { assert false; return }
+    assert first.x == last.x && first.w == last.w
+    w.input_with(mut s, .Key { key: .Left, mods: ui.Mods { shift: true } }, draw, step_msg)
+    assert s.desk.lights[8u64].state.brightness == 44u8
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: bank.child("bank_head").child("prev") }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(page.child("strip_0")).is_some()
+    w.input_with(mut s, .Resize { width: 1440.0, height: 940.0 }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(page.child("strip_11")).is_some()
+    assert w.rect_of(master).is_some()
+}
+
+test "save opens with focus, blocks native scene shortcuts and dismisses on Escape" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096u64, 960.0, 670.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 115 }, mods: ui.Mods { cmd: true } }, draw, step_msg)
+    assert s.open_panel is .SaveCue
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Commit { text: "booth" }, draw, step_msg)
+    assert s.scene_name.value == "booth" && !s.blackout_active
+    assert !apply_menu_action(mut s, 1001i32)
+    assert !apply_menu_action(mut s, 11i32)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Escape }, draw, step_msg)
+    assert s.open_panel is .None && s.desk.scenes.len() == 2u64
+    assert apply_menu_action(mut s, 150i32)
+    assert s.studio.scale == 50u8 && s.desk.lights[0u64].state.brightness == 78u8
+}
+
+test "Mini Desk fills the panel and has one unambiguous close control" {
+    for dark in [true, false] {
+        let s = AppState.for_demo(!dark)
+        s.studio.enabled = true
+        s.show_mini = true
+        let h = mini_window_height(s)
+        let w = ui.Scene.open<Msg>(512u64, 340.0, h)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
+        let panel = ui.key("mini_root").child("mini_shell")
+        let head = panel.child("mini_header")
+        let .Some(bounds) = w.rect_of(panel) else { assert false; return }
+        assert bounds.x == 0.0 && bounds.y == 0.0 && bounds.w == 340.0 && bounds.h == h
+        assert w.rect_of(head.child("drag_grip").child("dot")).is_none()
+        let close = head.child("mini_close")
+        let .Some(button) = w.rect_of(close) else { assert false; return }
+        if std.os.macos() {
+            assert button.x < 18.0 && button.y < 14.0
+            w.input_with(mut s, .Activate { id: head.child("mini_expand") }, draw_mini, step_msg)
+            assert s.pending_show_main && s.show_main && s.show_mini
+        }
+        w.input_with(mut s, .Activate { id: close }, draw_mini, step_msg)
+        assert s.show_main && !s.show_mini
+    }
+}
+
+test "Mini Desk fits the simulator's full set of Elgato light labels at minimum width" {
+    let s = AppState.for_demo(false)
+    s.mode = .Live
+    s.show_mini = true
+    // The simulator and discovered lights include a vendor prefix the demo omits.
+    for light in mut s.desk.lights {
+        light.name = "Elgato ${light.name}"
+    }
+    for studio in [true, false] {
+        s.studio.enabled = studio
+        let w = ui.Scene.open<Msg>(512u64, 320.0, mini_window_height(s))
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
+        for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
+            assert f.rule != ui.LayoutRule.ContentOverflow
+        }
+    }
+}
+
+test "Mini Desk keeps long scene buttons and the Modified badge inside its minimum width" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.mode = .Live
+    s.show_mini = true
+    s.show_main = false
+    s.desk.scenes = [
+        "Interview with a wide warm key and a narrow rim light",
+        "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        "東京スタジオ • 夜の照明 — Camera three, take twenty"
+    ]
+    s.desk.scene_previews[0].name = s.desk.scenes[0].clone()
+    s.desk.scene_previews[0].drifted = true
+    let w = ui.Scene.open<Msg>(512u64, 320.0, mini_window_height(s))
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
+    let row = ui.key("mini_root").child("mini_shell").child("mini_cues")
+    let edge = 0.0
+    for i in 0..3u64 {
+        let .Some(rect) = w.rect_of(row.child("mini_cue_${i}")) else { assert false; return }
+        assert rect.x >= edge && rect.w > 40.0
+        edge = rect.x + rect.w
+    }
+    let .Some(badge) = w.rect_of(row.child("mod_tag")) else { assert false; return }
+    assert badge.x >= edge && badge.x + badge.w <= 311.0
+    w.input_with(mut s, .Activate { id: row.child("mini_cue_2") }, draw_mini, step_msg)
+    assert s.pending_cmds.len() == 1
+    assert s.pending_cmds[0] == UiCommand.ApplySceneOnline { name: s.desk.scenes[2].clone() }
+}
+
+test "long scene and light names leave room for desk controls in both layouts" {
+    let s = AppState.for_demo(false)
+    let long = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+    s.desk.lights[0].name = long.clone()
+    s.desk.lights[1].name = "キーライト 右側"
+    assert short_word("Luz Café") == "Café" && short_word("東京") == "東京"
+    assert gang_compact_name(s.desk, s.desk.links[0]) == "${long} + 右側"
+    s.active_scene = long.clone()
+    s.desk.scenes[0] = long.clone()
+    s.desk.scene_previews[0].name = long.clone()
+    s.desk.scene_previews[0].drifted = true
+    for i in 1..6u64 { s.desk.scenes.push("${long} ${i}") }
+    s.studio.enabled = true
+    reduce(mut s, .StudioSolo { id: s.desk.lights[0].id.clone() })
+    // Long labels intentionally use host ellipsis. Check their allocated boxes
+    // and adjacent actions, independently of the unabridged text advance.
+    for width in [640.0f32, 818.0, 1100.0] {
+        let scene = ui.Scene.open<Msg>(4096u64, width, 480.0)
+        scene.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = scene.step_with(s, mut fake, ui.OutlineText {}, draw)
+        let desk = ui.key("root").child("studio").child("desk")
+        let bar = desk.child("bar")
+        let .Some(cue) = scene.rect_of(bar.child("cue").child("name")) else { assert false; return }
+        let .Some(blackout) = scene.rect_of(bar.child("blackout")) else { assert false; return }
+        assert cue.h <= 21.0 && cue.x + cue.w < blackout.x && blackout.x + blackout.w <= width
+        let bank = desk.child("bank")
+        let strip = bank.child("bank_body").child("lights_page").child("strip_0")
+        let .Some(slot) = scene.rect_of(strip) else { assert false; return }
+        let .Some(title) = scene.rect_of(strip.child("strip_${s.desk.lights[0].id}").child("head").child("name")) else { assert false; return }
+        assert title.x >= slot.x - 1.0 && title.x + title.w <= slot.x + slot.w + 1.0
+        let .Some(fade) = scene.rect_of(bank.child("bank_head").child("fade")) else { assert false; return }
+        let .Some(save_scene) = scene.rect_of(desk.child("status").child("save")) else { assert false; return }
+        assert fade.x + fade.w <= width && save_scene.x + save_scene.w <= width
+    }
+    s.studio.enabled = false
+    let w = ui.Scene.open<Msg>(4096u64, 820.0, 520.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let row = ui.key("root").child("page").child("cues")
+    let .Some(update_btn) = w.rect_of(row.child("update_cue")) else { assert false; return }
+    let .Some(more) = w.rect_of(row.child("more_cues")) else { assert false; return }
+    let .Some(save) = w.rect_of(row.child("save_toggle")) else { assert false; return }
+    assert update_btn.x + update_btn.w <= more.x && more.x + more.w <= save.x && save.x + save.w <= 820.0
+}
+
+test "compact Devices keeps status, telemetry and settings separate when inspecting long names" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.studio.page = .Devices
+    let long = "東京スタジオ · WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+    s.desk.lights[0].name = long.clone()
+    s.desk.lights[0].model = long.clone()
+    s.desk.lights[0].wifi = .Some(gaffer.core.settings.WifiInfo { ssid: long.clone(), rssi: -51 })
+    reduce(mut s, .ToggleBlackout)
+    reduce(mut s, .ToggleInspectorFor { id: s.desk.lights[0].id.clone() })
+    let root = ui.key("root").child("studio")
+    let fixtures = root.child("desk").child("devices_root").child("devices_scroll")
+        .child("body_center").child("body").child("fixtures")
+    let row = fixtures.child("fixture_0")
+    let info = row.child("info")
+    let top = info.child("top")
+    for width in [640.0f32, 1100.0] {
+        let w = ui.Scene.open<Msg>(4096, width, 480.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let button = if width == 640.0 { "gear" } else { "settings" }
+        let .Some(action) = w.rect_of(row.child(button)) else { assert false; return }
+        let .Some(title) = w.rect_of(top.child("name")) else { assert false; return }
+        let .Some(status) = w.rect_of(top.child("state")) else { assert false; return }
+        let .Some(drawer) = w.rect_of(root.child("inspector")) else { assert false; return }
+        assert title.w > 60.0 && title.x + title.w < status.x && status.x + status.w < action.x
+        assert action.w >= 28.0 && action.x + action.w < drawer.x
+        for key in ["meta", "tel"] {
+            let .Some(line) = w.rect_of(info.child(key)) else { assert false; return }
+            assert line.w > title.w && line.x + line.w < action.x && line.h < 18.0
+        }
+        w.input_with(mut s, .Activate { id: fixtures.child("fixture_1").child(button) }, draw, step_msg)
+        assert s.inspector_id == s.desk.lights[1].id && s.blackout_active
+        reduce(mut s, .ToggleInspectorFor { id: s.desk.lights[0].id.clone() })
+    }
+}
+
+test "Classic keeps all trim buttons and the mode switch reachable in a large gang" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = false
+    s.inspector_open = true
+    s.selected_row = 1
+    for i in 0..s.desk.lights.len() {
+        s.desk.lights[i].name = "照明機材WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW${i}"
+        if i >= 2 {
+            s.desk.links[0].members.push(gaffer.core.link.LinkOffset { id: s.desk.lights[i].id.clone(), offset: -23 })
+        }
+    }
+    let w = ui.Scene.open<Msg>(4096, 820.0, 520.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let body = ui.key("root").child("page").child("main_row").child("desk_pane")
+        .child("instruments_scroll").child("instruments").child("row_gang_0").child("gang_body")
+    let .Some(card) = w.rect_of(body) else { assert false; return }
+    let .Some(mode) = w.rect_of(body.child("trim").child("mode_seg")) else { assert false; return }
+    assert mode.x + mode.w <= card.x + card.w
+    for i in 0..5u64 {
+        let line = if i < 2 { "trim" } else { "trim_${i / 2}" }
+        let member = body.child(line).child("m_${i}")
+        let .Some(plus) = w.rect_of(member.child("m_plus_${i}")) else { assert false; return }
+        assert plus.w == 20.0 && plus.x + plus.w <= card.x + card.w
+        assert plus.y + plus.h <= card.y + card.h
+        if i < 2 { assert plus.x + plus.w < mode.x }
+    }
+}
+
+test "native Studio runner trims with Option and Shift and refreshes the preview only on changes" {
+    provide { std.sys.Host, ui.WindowHost, SystemSys } {
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+        let s = AppState.for_demo(false)
+        s.studio.enabled = true
+        assert r.next(mut s, shell, draw_win, update)
+        if !std.os.macos() && r.open_count() == 0u64 && r.has_open_error(DeskWin.Main) { return }
+        let h = r.window_handle(DeskWin.Main)
+        let .Some(info) = r.window(DeskWin.Main) else { assert false; return }
+        let cache = StudyCache {}
+        let scene = ui.Scene.open<Msg>(4096u64, info.w, info.h)
+        scene.prefer(.Instant)
+        let _ = r.with_window(DeskWin.Main, |mut sh| {
+            assert sync_study(mut cache, mut sh, mut s, info.w, info.h)
+            assert !s.studio.image.is_none()
+            assert !sync_study(mut cache, mut sh, mut s, info.w, info.h)
+            let _ = scene.step_host_with(s, mut sh, draw)
+        })
+        r.invalidate_all()
+        assert r.next(mut s, shell, draw_win, update)
+        let fill = s.desk.lights[1u64].id.clone()
+        let strip = ui.key("root").child("studio").child("desk").child("bank").child("bank_body")
+            .child("lights_page").child("strip_1").child("strip_${fill}")
+        let .Some(rect) = scene.rect_of(strip.child("fader").child("fader_${fill}").child("hit")) else { assert false; return }
+        let x = ((rect.x + rect.w * 0.5) * 16.0).to_i64()
+        let y = rect.y + 10.0 + (rect.h - 20.0) * 0.45
+        let end = ((y + (rect.h - 20.0) * 0.20) * 16.0).to_i64()
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 4u64, x, (y * 16.0).to_i64())
+        assert r.next(mut s, shell, draw_win, update)
+        assert s.drag.active && s.studio.trim
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_MOVE.to_u64(), 6u64, x, end)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 6u64, x, end)
+        assert r.next(mut s, shell, draw_win, update)
+        assert !s.drag.active && s.studio.past.len() == 1u64
+        assert s.desk.lights[0u64].state.brightness == 78u8 && s.desk.lights[1u64].state.brightness == 50u8
+        let _ = r.with_window(DeskWin.Main, |mut sh| {
+            assert sync_study(mut cache, mut sh, mut s, info.w, info.h)
+            assert !sync_study(mut cache, mut sh, mut s, info.w, info.h)
+        })
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 1u64, 122i64, 0i64)
+        assert r.next(mut s, shell, draw_win, update)
+        assert s.desk.lights[1u64].state.brightness == 55u8
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 3u64, 90i64, 0i64)
+        assert r.next(mut s, shell, draw_win, update)
+        assert s.desk.lights[1u64].state.brightness == 50u8
+        assert r.send(mut s, DeskWin.Main, .StudioPanel { panel: .Balance }, update)
+        let _ = r.with_window(DeskWin.Main, |mut sh| {
+            assert sync_study(mut cache, mut sh, mut s, info.w, info.h)
+            assert !s.studio.comparison.is_none()
+        })
+        r.invalidate_all()
+        assert r.next(mut s, shell, draw_win, update)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, x, (y * 16.0).to_i64())
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, x, (y * 16.0).to_i64())
+        assert r.next(mut s, shell, draw_win, update)
+        assert s.desk.lights[1u64].state.brightness == 50u8 && !s.drag.active
+        // Outside the sheet, a click dismisses it without changing the fader below.
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0u64, 160i64, 160i64)
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0u64, 160i64, 160i64)
+        assert r.next(mut s, shell, draw_win, update)
+        assert s.open_panel is .None && s.desk.lights[1u64].state.brightness == 50u8
+    }
+}

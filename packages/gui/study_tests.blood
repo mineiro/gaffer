@@ -1,0 +1,176 @@
+namespace gaffer.gui
+
+priv fn study_test_luma(c: ui.Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn study_color(m: gaffer.core.study.StudyMix, x: f32, y: f32, surface: u8) -> ui.Color {
+    let rgb = gaffer.core.study.sample(m, x, y, .Some(surface))
+    ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0)
+}
+
+priv fn study_test_at(m: gaffer.core.study.StudyMix, x: f32, y: f32, surface: u8) -> f32 {
+    study_test_luma(study_color(m, x, y, surface))
+}
+
+test "study preview separates light and dark backdrops and matte from chrome" {
+    let dark = AppState.for_demo(false)
+    dark.studio.enabled = true
+    let nd = studio_mix(dark, true)
+    assert !nd.paper && !nd.bright
+    let wall_dark: f32 = study_test_at(nd, 0.0, -0.4, 0u8)
+    let matte_dark: f32 = study_test_at(nd, -0.17, -0.06, 1u8)
+    let chrome_dark: f32 = study_test_at(nd, 0.372, 0.077, 2u8)
+    assert wall_dark > 0.01 && wall_dark < 0.06
+    assert std.f32.abs(matte_dark - chrome_dark) > 0.2
+
+    let light = AppState.for_demo(false)
+    light.studio.enabled = true
+    light.theme_dark = false
+    let paper = studio_mix(light, false)
+    assert paper.paper && paper.bright
+    let wall_light: f32 = study_test_at(paper, 0.0, -0.4, 0u8)
+    assert wall_light > wall_dark + 0.3
+    let matte_light: f32 = study_test_at(paper, -0.17, -0.06, 1u8)
+    let chrome_light: f32 = study_test_at(paper, 0.372, 0.077, 2u8)
+    assert std.f32.abs(matte_light - chrome_light) > 0.15
+}
+
+test "study preview darkens on solo, blackout and zero scale" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let full = studio_mix(s, true)
+    let lit: f32 = study_test_at(full, -0.17, -0.06, 1u8)
+    assert lit > 0.25
+
+    reduce(mut s, .StudioSolo { id: "AA:BB:CC:DD:00:04" })
+    let solo = studio_mix(s, true)
+    assert study_test_at(solo, -0.17, -0.06, 1u8) < lit * 0.25
+
+    reduce(mut s, .ToggleBlackout)
+    s.theme_dark = false
+    let out = studio_mix(s, true)
+    assert out.paper && !out.bright
+    assert study_test_at(out, 0.0, -0.4, 0u8) < 0.01
+    assert study_test_at(out, -0.17, -0.06, 1u8) < 0.01
+    assert study_test_at(out, 0.372, 0.077, 2u8) < 0.01
+
+    let zero = AppState.for_demo(false)
+    zero.studio.enabled = true
+    zero.theme_dark = false
+    reduce(mut zero, .StudioScale { value: 0u8 })
+    let off = studio_mix(zero, true)
+    assert off.paper && !off.bright && off.peak < 0.01
+    assert study_test_at(off, 0.0, -0.4, 0u8) < 0.01
+    assert study_test_at(off, -0.17, -0.06, 1u8) < 0.01
+    assert study_test_at(off, 0.372, 0.077, 2u8) < 0.01
+}
+
+test "study preview strip hue recolors the backdrop" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.theme_dark = false
+    let warm_mix = studio_mix(s, true)
+    let warm = study_color(warm_mix, 0.0, 0.0, 0u8)
+    reduce(mut s, .SetHue { id: "AA:BB:CC:DD:00:04", value: 210.0 })
+    let cool_mix = studio_mix(s, true)
+    let cool = study_color(cool_mix, 0.0, 0.0, 0u8)
+    assert warm_mix.bright && cool_mix.bright
+    assert cool.r < warm.r - 0.18
+    assert cool.b > warm.b + 0.18
+
+    // Pixel (14, 10) in a 51×21 frame is exposed wall, left of the matte ball.
+    // Paper grain adds 0–3 to each rendered channel; cell samples omit grain.
+    let table = gaffer.core.study.tone_table()
+    let buffer = gaffer.core.study.StudyBuffer {}
+    let offset = (10u64 * 51 + 14) * 4
+    assert buffer.render(table.view_of(), 51, 21, warm_mix)
+    let warm_r = buffer.rgba[offset]
+    let warm_b = buffer.rgba[offset + 2]
+    assert buffer.render(table.view_of(), 51, 21, cool_mix)
+    let pixel = gaffer.core.study.sample(cool_mix, -11.0 / 21.0, 0.0)
+    assert std.i32.abs(buffer.rgba[offset].to_i32() - pixel.r.to_i32()) <= 3
+    assert std.i32.abs(buffer.rgba[offset + 1].to_i32() - pixel.g.to_i32()) <= 3
+    assert std.i32.abs(buffer.rgba[offset + 2].to_i32() - pixel.b.to_i32()) <= 3
+    assert buffer.rgba[offset].to_i32() + 25 < warm_r.to_i32()
+    assert buffer.rgba[offset + 2].to_i32() > warm_b.to_i32() + 25
+}
+
+priv fn balance_test_frame(
+    mut r: ui.app.Runner<DeskWin, Msg>, mut s: AppState, mut cache: StudyCache,
+    ns: u64, move action: Option<Msg>
+) -> bool needs { ui.WindowHost } {
+    if move action is .Some(msg) {
+        assert r.send(mut s, DeskWin.Main, move msg, update)
+    }
+    // Runner.send samples the host clock. Set the frame time afterwards so
+    // even slow software rendering cannot advance the spring between samples.
+    let .Some(slot) = r.take_slot(0u64) else { assert false; return false }
+    slot.session.scene.input_with(mut s, .Tick { now_ns: ns }, draw, step_msg)
+    assert slot.session.now_ns() == ns
+    r.restore_slot(0u64, move slot)
+    assert next_gui(mut r, mut s, mut cache)
+    let changed = false
+    let _ = r.with_window(DeskWin.Main, |mut sh| {
+        changed = sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+    })
+    if changed { r.invalidate(DeskWin.Main) }
+    changed
+}
+
+test "Balance relights the comparison over time and leaves the mixer and lamps alone" {
+    provide { ui.WindowHost } {
+        for light in [false, true] {
+            let s = AppState.for_demo(light)
+            s.studio.enabled = true
+            reduce(mut s, .StudioPanel { panel: .Balance })
+            let desk = s.desk.clone()
+            let r = ui.app.Runner.open_headless<DeskWin, Msg>(.Retina2x)
+            defer r.close()
+            r.set_idle_wait_ms(0u64)
+            assert r.next(mut s, shell, draw_win, update)
+            if !std.os.macos() && r.open_count() == 0u64 && r.has_open_error(DeskWin.Main) { return }
+            let t = r.now_ns()
+            let cache = StudyCache {}
+            r.invalidate(DeskWin.Main)
+            assert balance_test_frame(mut r, mut s, mut cache, t, .None)
+            let main = cache.main.rgba.clone()
+            let start = cache.compare.rgba.clone()
+            let .Some(first) = cache.compare.last else { assert false; return }
+            assert cache.shown_fill == .Some(39.0)
+            assert !balance_test_frame(mut r, mut s, mut cache, t, .Some(.StudioRatio { tenths: 10 }))
+            assert cache.compare.rgba == start
+            assert balance_test_frame(mut r, mut s, mut cache, t + 80_000_000, .None)
+            let .Some(mid) = cache.compare.last else { assert false; return }
+            let goal = studio_mix(s, true)
+            assert first.c[3] < mid.c[3] && mid.c[3] < goal.c[3]
+            assert start != cache.compare.rgba
+            let half = cache.compare.rgba.clone()
+            // Reverse from the displayed level, even before reaching 1:1.
+            assert !balance_test_frame(mut r, mut s, mut cache, t + 80_000_000, .Some(.StudioRatio { tenths: 40 }))
+            assert cache.compare.rgba == half
+            assert balance_test_frame(mut r, mut s, mut cache, t + 1_000_000_000, .None)
+            assert cache.shown_fill == .Some(20.0)
+            assert !balance_test_frame(mut r, mut s, mut cache, t + 1_000_000_000, .Some(.StudioPropose { on: false }))
+            assert balance_test_frame(mut r, mut s, mut cache, t + 1_100_000_000, .None)
+            let .Some(level) = cache.shown_fill else { assert false; return }
+            assert level > 20.0 && level < 55.0
+            assert balance_test_frame(mut r, mut s, mut cache, t + 2_000_000_000, .None)
+            assert cache.shown_fill == .Some(55.0)
+            assert !balance_test_frame(mut r, mut s, mut cache, t + 2_100_000_000, .None)
+            s.reduce_motion = true
+            assert balance_test_frame(mut r, mut s, mut cache, t + 2_200_000_000, .Some(.StudioPropose { on: true }))
+            assert cache.shown_fill == .Some(20.0)
+            // Dismissing mid-transition must not leak a partial level into the next preview.
+            s.reduce_motion = false
+            assert !balance_test_frame(mut r, mut s, mut cache, t + 2_300_000_000, .Some(.StudioRatio { tenths: 15 }))
+            assert balance_test_frame(mut r, mut s, mut cache, t + 2_360_000_000, .None)
+            assert !balance_test_frame(mut r, mut s, mut cache, t + 2_360_000_000, .Some(.ClosePanel))
+            assert cache.shown_fill.is_none()
+            assert balance_test_frame(mut r, mut s, mut cache, t + 2_400_000_000, .Some(.StudioPanel { panel: .Balance }))
+            assert cache.shown_fill == .Some(39.0) && cache.compare.rgba == start
+            assert s.desk == desk && s.pending_cmds.is_empty()
+            assert cache.main.rgba == main
+        }
+    }
+}

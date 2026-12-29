@@ -1,0 +1,93 @@
+namespace gaffer.tui
+
+// The stock run loop owns the terminal and has no post-flush callback.
+// Use its public runtime primitives so cell diffs and image placements have
+// one writer. Hover/focus settling may draw repeatedly, without any I/O.
+fn run_desk(
+    mut rt: tui.Runtime<Msg>, mut state: AppState, config: tui.RunConfig,
+    wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>,
+    on: |mut AppState, move Msg| -> tui.Action,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = tui.open_host(config)
+    if !host.is_tty() { return terminal.Host.close(move host) }
+    let ws = host.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+    let pictures = Pictures { id: ((host.now() % 1000000000u64) + 1).to_u32() }
+    let bytes = std.bytes.Bytes.new()
+    if state.cell_preview && rt.caps.mux is .None && !rt.caps.in_screen {
+        pictures.probe(mut bytes, host.now())
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let failed = false
+    while !state.quit && host.is_tty() {
+        let count = 0u64
+        while count < 64 {
+            let .Ok(msg) = inbox.try_recv() else { break }
+            match on(mut state, move msg) {
+                .Redraw => rt.mark_dirty(),
+                .Quit => break,
+                .None => ()
+            }
+            count += 1
+        }
+        if state.quit { break }
+        if rt.modes.want != 0 && !host.apply(mut rt.modes) { failed = true; break }
+        if rt.is_dirty() {
+            let _ = rt.render(host.now()) { mut v => draw(state, mut v) }
+            if !rt.flush(mut host) { failed = true; break }
+            pictures.frame(mut bytes, rt, state)
+        }
+        if bytes.len() > 0 {
+            if !host.write(bytes.view_of()) { failed = true; break }
+            bytes.clear()
+        }
+        rt.compact_rx()
+        let retry = if rt.is_dirty() { host.now() + 16_000_000u64 } else { 0u64 }
+        let deadline = if count == 64 { 1u64 } else { rt.keys.wait_deadline(retry) }
+        let ready = rt.poll_host(mut host, wake, deadline, mut scratch)
+        if ready < 0 { failed = true; break }
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            pictures.clear(mut bytes)
+            rt.mark_dirty()
+        }
+        events.clear()
+        let now = host.now()
+        rt.step_bytes(b"", now, mut events)
+        host.sync_input_deadline(rt.keys.deadline)
+        for ev in events {
+            if pictures.hear(ev, rt.rx.view_of(), now, mut state) {
+                rt.mark_dirty()
+                continue
+            }
+            // In-band resizes can arrive without SIGWINCH (including a
+            // change in pixel dimensions with an unchanged character grid).
+            if ev is .Resize { .. } { rt.mark_dirty() }
+            // Rebuild hit targets after a view switch in the same input batch.
+            // Do not advance the diff encoder until the final frame.
+            if rt.layout_dirty && ev is .Mouse { .. } | .Key { .. } {
+                rt.paint_with_canvas(now, { mut v => draw(state, mut v) }, { _, _, mut _grid => () })
+                rt.dirty = true
+            }
+            let msg = match rt.route_event(ev) {
+                .Some(ix) => rt.msg_at(ix),
+                .None => event_to_msg(ev)
+            }
+            let .Some(m) = msg else { continue }
+            match on(mut state, move m) {
+                .Redraw => rt.mark_dirty(),
+                .Quit => break,
+                .None => ()
+            }
+        }
+    }
+    if !failed && host.is_tty() {
+        pictures.clear(mut bytes)
+        if bytes.len() > 0 { let _ = host.write(bytes.view_of()) }
+    }
+    let status = terminal.Host.close(move host)
+    if status != 0 { status } else if failed { 1 } else { 0 }
+}

@@ -8,6 +8,40 @@ directly from the section matching the tag via `.github/release-notes.sh`.
 Versions follow [semantic versioning](https://semver.org). While gaffer is
 below 1.0 the minor slot carries features and the patch slot carries fixes.
 
+## [0.3.0]
+
+### Breaking change: upgrade the daemon and clients together
+
+Gaffer now uses **IPC v2**. Install 0.3.0 for `gafferd` and every client you use, then restart the daemon. Run `gaffer daemon status` to confirm `protocol 2`. Studio can display a 0.2.0 snapshot, but Master, Solo, shared Blackout and Studio scene operations require the new daemon.
+
+Master, Solo, Blackout and undo history live in the running daemon. Quitting the app leaves them active. A fresh daemon starts with the levels left on the lights. If shared output is active, save a scene before restarting and recall it afterward to recover the underlying mix. You can also run `gaffer output reset` **before** restarting, which **may turn lights on**.
+
+For scripts, `gaffer list` still reports the underlying faders. When shared output is active, the group entry in `gaffer list --json` and `gaffer watch --json` also includes `masterScale`, `soloId` and `blackout`. The CLI command `gaffer blackout` still switches off the underlying mix; `gaffer back` undoes that change.
+
+### Added
+
+- **Studio** is the default desktop layout. Mix lights with vertical faders, compare key and fill in the simulated preview, and review changes before updating a scene. The Light and Dark previews follow the mix. Balance previews changes until you choose **Apply**.
+- **Quick Find** searches scenes, lights and actions, and accepts commands such as `1 60% 3200K`. **Devices** brings discovery, connection status and accessory settings together.
+- **Shared output and undo/redo** in `gafferd`. Master, Solo and Blackout preserve fader levels and gang offsets. Use `gaffer output` to inspect the mix and `gaffer output reset` to clear all three controls in one move. Reset can turn lights back on.
+- Classic and Mini Desk show shared output. The live TUI uses **B** for Blackout/Restore and **X** for reset. Waybar and SketchyBar report effective output. MCP adds `reset_output`.
+- **Terminal scene comparison** is read-only. Press **v** on the desk or **Tab** in Scenes to compare levels, colors, links, projected output and hardware reports. Press **w** for a movable wipe.
+- **High-resolution terminal previews** use Studio’s lighting renderer and turn on automatically in direct Ghostty and Kitty sessions. Compare falls back to character cells or numbers. `--no-images` skips graphics detection.
+
+### Changed
+
+- Settings remembers the choice between Studio and Classic. `--classic` and `--studio` override the layout for one launch. Demo and snapshot runs leave that preference untouched.
+- Studio recalls online lights, protects partially offline gangs and preserves offline levels when updating a scene. A failed configuration write leaves the scene library unchanged. Deleting a scene requires confirmation in the GUI.
+- On macOS the menu bar extra keeps Gaffer available after the last window closes. Reopen from the Dock, Mini Desk or **Show Gaffer**. **⌘Q** quits the app.
+- **Intel Macs:** Nixpkgs 26.11 dropped `x86_64-darwin`. The flake now lists only targets supported by its Nixpkgs input. Intel builds remain available through Homebrew and GitHub Releases.
+
+### Fixed
+
+- Linux draws control icons directly, including power, search, navigation and battery indicators. Chinese, Japanese and Korean labels use Noto Sans CJK when installed.
+- Homebrew on Linux can install the CLI and daemon without a macOS version check.
+- The Linux Nix package no longer installs a launcher for a missing `gaffer-gui`. The separate desktop archive includes the launcher and icons.
+- Rapid fader moves no longer queue a long series of outdated writes ahead of Blackout on slow lights. Each light finishes its current write before taking the latest change.
+- Devices distinguishes connectivity from output during Solo, Blackout and Master adjustments. Long labels leave room for controls in the inspector, Mini Desk and Classic gangs.
+
 ## [0.2.0] — 2026-12-27
 
 ### Added

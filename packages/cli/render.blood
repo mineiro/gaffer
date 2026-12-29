@@ -392,6 +392,9 @@ pub fn table_styled(desk: gaffer.ipc.DeskSnapshot, color: bool) -> str {
     header.push("  INFO")
 
     let out: str = ""
+    if desk.output_active() {
+        out.push("Output: ${desk.output_summary()} (faders below; gaffer output reset to clear)\n")
+    }
     out.push(paint(header, ANSI_HEADER, color))
     out.push("\n")
 
@@ -861,6 +864,7 @@ pub fn daemon_text(info: gaffer.ipc.VersionInfo, socket: str) -> str {
 
 pub fn line(desk: gaffer.ipc.DeskSnapshot) -> str {
     let parts: Vec<str> = []
+    if desk.output_active() { parts.push("Output: ${desk.output_summary()}") }
     for light in desk.lights {
         if light.is_group {
             continue
@@ -899,13 +903,24 @@ priv fn panel_state(desk: gaffer.ipc.DeskSnapshot) -> PanelState {
     let group = desk.group.clone()
     if group.online_count == 0 {
         PanelState { text: "offline", class: "offline", percentage: 0, alt: "offline" }
+    } else if desk.blackout || desk.master_scale == 0u8 {
+        PanelState { text: if desk.blackout { "Blackout" } else { "Master 0%" }, class: "off", percentage: 0, alt: "off" }
+    } else if !desk.solo_id.is_empty() {
+        for light in desk.lights {
+            if light.id == desk.solo_id && light.online && light.state.on {
+                let level = gaffer.core.state.scale_brightness(light.state.brightness, desk.master_scale)
+                return PanelState { text: "Solo ${level}%", class: "on", percentage: level.to_u32(), alt: "solo" }
+            }
+        }
+        PanelState { text: "Solo off", class: "off", percentage: 0, alt: "solo" }
     } else if !group.state.on {
         PanelState { text: "off", class: "off", percentage: 0, alt: "off" }
     } else {
+        let level = gaffer.core.state.scale_brightness(group.state.brightness, desk.master_scale)
         PanelState {
-            text: "${group.state.brightness}%",
+            text: "${level}%",
             class: "on",
-            percentage: group.state.brightness.to_u32(),
+            percentage: level.to_u32(),
             alt: "on"
         }
     }
@@ -916,6 +931,7 @@ priv fn tooltip(desk: gaffer.ipc.DeskSnapshot) -> str {
         return "no lights discovered"
     }
     let lines: Vec<str> = []
+    if desk.output_active() { lines.push("Output: ${desk.output_summary()}") }
     for light in desk.lights {
         if light.is_group {
             continue
@@ -1141,7 +1157,7 @@ priv fn write_gang(mut w: JOut, light: gaffer.ipc.LightView, gang: gaffer.ipc.Ga
     j_end_obj(mut w)
 }
 
-priv fn write_light(mut w: JOut, light: gaffer.ipc.LightView) {
+priv fn write_light(mut w: JOut, light: gaffer.ipc.LightView, close: bool = true) {
     j_begin_obj(mut w)
     j_field_str(mut w, "id", light.id)
     j_field_str(mut w, "name", light.name)
@@ -1247,7 +1263,7 @@ priv fn write_light(mut w: JOut, light: gaffer.ipc.LightView) {
         .Some(settings) => j_raw(mut w, std.json.encode(settings)),
         .None => j_null(mut w)
     }
-    j_end_obj(mut w)
+    if close { j_end_obj(mut w) }
 }
 
 pub fn lights_json_items_compact(lights: [gaffer.ipc.LightView]) -> str {
@@ -1269,7 +1285,13 @@ pub fn lights_json_compact(desk: gaffer.ipc.DeskSnapshot) -> str {
     for light in desk.lights {
         write_light(mut w, light)
     }
-    write_light(mut w, desk.group)
+    write_light(mut w, desk.group, false)
+    if desk.output_active() {
+        j_field_u64(mut w, "masterScale", desk.master_scale.to_u64())
+        j_field_str(mut w, "soloId", desk.solo_id)
+        j_field_bool(mut w, "blackout", desk.blackout)
+    }
+    j_end_obj(mut w)
     j_end_arr(mut w)
     j_finish(move w)
 }

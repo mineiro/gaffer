@@ -61,13 +61,13 @@ priv const RENAME_DEVICE_SCHEMA: str = r#"{"type":"object","properties":{"select
 
 priv const SET_HIDDEN_SCHEMA: str = r#"{"type":"object","properties":{"selector":{"type":"string","description":"Light selector."},"hidden":{"type":"boolean"}},"required":["selector","hidden"],"additionalProperties":false}"#
 
-/// Validate and build the gaffer MCP catalog: 22 tools, 3 resources, and 1 prompt.
+/// Validate and build the gaffer MCP catalog: 23 tools, 3 resources, and 1 prompt.
 pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = []
     tools.push(make_tool(ToolSpec {
         name: "list_lights",
         title: "List lights",
-        description: "List every light on the desk with its state, online status, gang and capabilities. Hidden lights are included with their hidden flag.",
+        description: "List all lights, including hidden ones, with unscaled state, online status, gang and capabilities. Check master_scale, solo_id and blackout for shared output changes.",
         schema: EMPTY_SCHEMA,
         read_only: true,
         destructive: false,
@@ -189,6 +189,16 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         title: "Delete scene",
         description: "Delete a saved scene by name.",
         schema: SCENE_NAME_SCHEMA,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+    })?)
+    tools.push(make_tool(ToolSpec {
+        name: "reset_output",
+        title: "Reset Studio output",
+        description: "Set Master to 100%, clear Solo and lift Blackout in one undoable move. This may turn lights on. Read master_scale, solo_id and blackout with list_lights first. Requires gafferd protocol v2.",
+        schema: EMPTY_SCHEMA,
         read_only: false,
         destructive: true,
         idempotent: true,

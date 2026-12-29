@@ -1,0 +1,236 @@
+namespace gaffer.gui
+
+@derive(Copy)
+struct StudioLayout {
+    rail: f32
+    inset: f32
+    gap: f32
+    body: f32
+    height: f32
+    preview: f32
+    split: bool
+}
+
+// The renderer and the view must agree on the aspect ratio of the light study.
+fn studio_layout(s: AppState, width: f32, height: f32) -> StudioLayout {
+    let drawer: f32 = if s.is_inspector_open() { 277.0 } else { 0.0 }
+    let room = width - drawer
+    let rail: f32 = if room >= 818.0 { 196.0 } else { 0.0 }
+    let split = s.studio.page is .Changes && room >= 1130.0
+    let inset: f32 = if room >= 760.0 { 20.0 } else { 12.0 }
+    let edge: f32 = if rail > 0.0 { 8.0 } else { 16.0 }
+    let body: f32 = room - rail - edge - 2.0 * inset - (if split { 302.0 } else { 0.0 })
+    // Window margins, toolbar, footer, two dividers and the mixer's vertical padding.
+    let gap: f32 = if height >= 600.0 { 14.0 } else { 6.0 }
+    let h: f32 = height - 110.0 - 2.0 * gap
+    let preview: f32 = if (s.studio.page is .Mixer || split) && s.studio.preview && studio_editable(s) && body >= 450.0 {
+        std.num.clamp<f32>(height * 0.26, 92.0, std.num.min<f32>(h - 262.0, std.num.min<f32>(232.0, body * 0.30)))
+    } else { 0.0 }
+    StudioLayout { rail, inset, gap, body, height: h, preview, split }
+}
+
+priv fn studio_keys(s: AppState, mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    // Blood's Linux host translates Ctrl to the logical Cmd modifier.
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { shift: true, ..cmd }
+    v.key(.Hotkey { id: HOTKEY_MINI_DESK }, plain, .ToggleMiniDesk)
+    v.key(.Hotkey { id: HOTKEY_BLACKOUT }, plain, .ToggleBlackout)
+    if !(s.open_panel is .None) { return }
+    v.key(.Escape, plain, .Escape)
+    if !s.edit_readout_key.is_empty() || !s.renaming_id.is_empty() { return }
+    v.key(.Char { ch: 107 }, cmd, .StudioPanel { panel: .QuickFind })
+    v.key(.Char { ch: 44 }, cmd, .StudioPageTo { page: .Settings })
+    v.key(.Char { ch: 47 }, plain, .StudioPanel { panel: .Shortcuts })
+    v.key(.Char { ch: 47 }, cmd, .ToggleProMode)
+    v.key(.Char { ch: 109 }, both, .ToggleMiniDesk)
+    v.key(.Char { ch: 77 }, both, .ToggleMiniDesk)
+    if !studio_editable(s) { return }
+    v.key(.Char { ch: 115 }, cmd, .ToggleSaveScene)
+    v.key(.Char { ch: 122 }, cmd, .Back)
+    v.key(.Char { ch: 122 }, both, .StudioRedo)
+    v.key(.Char { ch: 90 }, both, .StudioRedo)
+    v.key(.Char { ch: 98 }, plain, .ToggleBlackout)
+    for i in 0..std.num.min(9u64, s.desk.scenes.len()) {
+        v.key(.Char { ch: 49u32 + i.to_u32() }, cmd, .ApplyScene { name: s.desk.scenes[i].clone() })
+    }
+    if !(s.studio.page is .Mixer) && !(s.studio.page is .Changes) { return }
+    v.key(.Char { ch: 48 }, plain, .StudioSelect { id: "" })
+    for i in 0..std.num.min(9u64, s.desk.lights.len()) {
+        v.key(.Char { ch: 49u32 + i.to_u32() }, plain, .StudioSelect { id: s.desk.lights[i].id.clone() })
+    }
+    v.key(.Left, plain, .NudgeSelected { delta: -5 })
+    v.key(.Right, plain, .NudgeSelected { delta: 5 })
+    v.key(.Left, ui.Mods { shift: true }, .NudgeSelected { delta: -1 })
+    v.key(.Right, ui.Mods { shift: true }, .NudgeSelected { delta: 1 })
+    v.key(.Space, plain, .ToggleSelectedPower)
+    v.key(.Char { ch: 105 }, plain, .ToggleInspector)
+}
+
+priv fn history_icon(s: AppState, mut v: ui.View<Msg>, p: Look, redo: bool) {
+    let enabled = if s.mode is .Demo {
+        if redo { !s.studio.future.is_empty() } else { !s.studio.past.is_empty() }
+    } else if redo { s.desk.can_redo } else { s.desk.can_back || s.desk.protocol_version < 2u32 }
+    let key = if redo { "redo" } else { "undo" }
+    let symbol: DeskIcon = if redo { .Redo } else { .Undo }
+    if enabled {
+        studio_icon(mut v, p, key, symbol, if redo { "Redo" } else { "Undo" }, false, if redo { Msg.StudioRedo } else { Msg.Back })
+    } else {
+        studio_symbol(mut v, key, symbol, p.muted.with_alpha(0.4))
+    }
+}
+
+priv fn studio_header(s: AppState, mut v: ui.View<Msg>, p: Look, layout: StudioLayout) {
+    let mixer = s.studio.page is .Mixer || layout.split
+    let title = if mixer { "Mixer" } else if s.studio.page is .Devices { "Devices" }
+        else if s.studio.page is .Changes { "Changes" } else { "Settings" }
+    let pad: f32 = if layout.rail == 0.0 && std.os.macos() { 82.0 } else { 0.0 }
+    let available = layout.body - pad
+    v.row("bar", ui.Box { h: .Fixed { pt: 52.0 }, gap: 5.0, align: .Center,
+        pad: ui.Insets { left: pad, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+        if layout.rail == 0.0 {
+            studio_icon(mut v, p, "nav", .Navigation, "Navigation", false, .StudioPanel { panel: .Navigation })
+        }
+        studio_text(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, p.ink)
+        if mixer && available >= 475.0 && !s.desk.scenes.is_empty() && studio_editable(s) {
+            let cue = studio_cue(s)
+            studio_text(mut v, "slash", " / ", 14.0, ui.FACE_REGULAR, p.tick)
+            v.row("cue", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0 }, |mut v| {
+                studio_text(mut v, "name", if cue.is_empty() { "Scenes" } else { cue }, 13.0, ui.FACE_MEDIUM, p.muted, available - 370.0)
+                desk_icon(mut v, "open", .Down, 12.0, 10.0, 2u8, p.muted)
+            })
+            studio_click(mut v, "cue", .ToggleMoreCues)
+            v.describe_click_label("Choose scene")
+        }
+        v.space()
+        if studio_editable(s) {
+            if available >= 295.0 {
+                history_icon(s, mut v, p, false)
+                history_icon(s, mut v, p, true)
+            }
+            if mixer {
+                if available >= 390.0 {
+                    v.rect("divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 17.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                    studio_icon(mut v, p, "preview", .Preview, "Simulated preview", s.studio.preview, .StudioPreview)
+                    studio_icon(mut v, p, "mini", .Mini, "Mini Desk", s.show_mini, .ToggleMiniDesk)
+                }
+                studio_button(mut v, p, "blackout", if s.blackout_active { "Restore" } else { "Blackout" }, s.blackout_active, .ToggleBlackout)
+            }
+        }
+    })
+}
+
+priv fn studio_preview(s: AppState, mut v: ui.View<Msg>, p: Look, w: f32, h: f32) {
+    let bright = studio_mix(s, false).bright
+    let ink = ui.Color.from_rgb(if bright { 0x29292fu32 } else { 0xeeeeeeu32 }, 1.0)
+    let surface = p
+    surface.muted = ink
+    v.stack("preview", ui.Box { w: .Fill, h: .Fixed { pt: h } }, |mut v| {
+        studio_study(s, mut v, p, w, h, false)
+        v.col("labels", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 9.0) }, |mut v| {
+            v.row("upper", ui.Box { h: .Fixed { pt: 28.0 }, gap: 7.0, align: .Center }, |mut v| {
+                desk_icon(mut v, "badge", .Contrast, 16.0, 13.5, 2u8, ink)
+                studio_text(mut v, "label", "Simulated preview", 12.0, ui.FACE_MEDIUM, ink)
+                v.space()
+                studio_icon(mut v, surface, "info", .Info, "About the light preview", false, .StudioPanel { panel: .PreviewInfo })
+            })
+            v.space()
+            if studio_pair(s) is .Some(pair) {
+                let key = studio_output(s, s.desk.lights[pair.0])
+                let fill = studio_output(s, s.desk.lights[pair.1])
+                v.row("lower", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 7.0 }, |mut v| {
+                    studio_text(mut v, "pair", "Key / fill", 12.0, ui.FACE_MEDIUM, ink)
+                    studio_text(mut v, "ratio", studio_ratio(key, fill), 12.0, ui.FACE_TABULAR_MONO, ink)
+                    v.space()
+                    studio_button(mut v, p, "balance", "Balance", false, .StudioPanel { panel: .Balance })
+                })
+            }
+        })
+    })
+}
+
+priv fn studio_status(s: AppState, mut v: ui.View<Msg>, p: Look, layout: StudioLayout) {
+    let solo = !s.studio.solo.is_empty()
+    let warn = s.blackout_active || s.mode is .Offline
+    let color = if warn { p.warn } else { p.online }
+    let compact = layout.body < 430.0
+    let status = if s.mode is .Offline { if compact { "Offline" } else { "Offline · Read-only" } }
+        else if s.blackout_active { if compact { "Blackout" } else { "Blackout · Levels held" } }
+        else if solo { "Solo · ${studio_short(light_name(s.desk, s.studio.solo))}" }
+        else if s.mode is .Demo && compact { "Demo" }
+        else if s.mode is .Demo { "Simulated studio" } else { "Connected" }
+    v.row("status", ui.Box { h: .Fixed { pt: 40.0 }, gap: 7.0, align: .Center }, |mut v| {
+        v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(color), corners: .Circle }) })
+        studio_text(mut v, "status", status, 12.0, ui.FACE_MEDIUM, if warn { p.warn } else { p.muted }, if compact { 105.0 } else { 178.0 })
+        if solo && studio_editable(s) {
+            studio_button(mut v, p, "end", "End solo", false, .StudioSolo { id: "" })
+        }
+        v.space()
+        if studio_editable(s) {
+            let changes = studio_changes(s)
+            if changes > 0u64 && !(s.studio.page is .Changes) && layout.body >= 530.0 {
+                studio_button(mut v, p, "review", "${changes} changed", true, .StudioPageTo { page: .Changes })
+            }
+            studio_button(mut v, p, "save", if compact && solo { "Save…" } else { "+  Save scene" }, false, .ToggleSaveScene)
+        } else if s.mode is .Offline {
+            studio_button(mut v, p, "reconnect", "Reconnect", false, .Rescan)
+        }
+        if layout.rail == 0.0 {
+            studio_icon(mut v, p, "find", .Search, "Quick find", false, .StudioPanel { panel: .QuickFind })
+        }
+    })
+}
+
+fn draw_studio(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    let layout = studio_layout(s, v.width(), v.height())
+    studio_keys(s, mut v)
+    let frame = ui.Insets { top: 8.0, right: 8.0, bottom: 8.0, left: if layout.rail == 0.0 { 8.0 } else { 0.0 } }
+    let page = v.style(ui.Style {
+        bg: .Some(p.deck), border: .Some(p.hairline), border_w: 1.0
+        radius: 12.0, corners: .Squircle, clip_children: true
+        pad: ui.Insets.xy(layout.inset, 0.0)
+    })
+    v.row("studio", ui.Box { h: .Fill, pad: frame }, |mut v| {
+        if layout.rail > 0.0 { studio_rail(s, mut v, p, layout.rail) }
+        v.col("desk", ui.Box { style: page, h: .Fill }, |mut v| {
+            studio_header(s, mut v, p, layout)
+            studio_rule(mut v, p, "header_rule")
+            if s.studio.page is .Mixer || layout.split {
+                if s.desk.lights.is_empty() {
+                    studio_empty(s, mut v, p)
+                } else {
+                    v.spacer("page_top", .Fill, .Fixed { pt: layout.gap })
+                    if layout.preview > 0.0 {
+                        studio_preview(s, mut v, p, layout.body, layout.preview)
+                    }
+                    studio_bank(s, mut v, p, layout.body, layout.height - layout.preview)
+                    v.spacer("page_bottom", .Fill, .Fixed { pt: layout.gap })
+                }
+            } else if s.studio.page is .Devices {
+                studio_devices(s, mut v, p, layout.body)
+            } else if s.studio.page is .Settings {
+                studio_settings(s, mut v, p, layout.body)
+            } else {
+                studio_review(s, mut v, p, layout.body)
+            }
+            studio_rule(mut v, p, "status_rule")
+            studio_status(s, mut v, p, layout)
+        })
+        let line = v.style(ui.Style { bg: .Some(p.hairline) })
+        if layout.split {
+            v.rect("review_line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+            v.col("changes", ui.Box { w: .Fixed { pt: 301.0 }, h: .Fill, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+                v.row("heading", ui.Box { h: .Fixed { pt: 54.0 }, align: .Center }, |mut v| {
+                    studio_text(mut v, "title", "Changes", 15.0, ui.FACE_SEMIBOLD, p.ink)
+                    v.space()
+                    studio_icon(mut v, p, "close", .Close, "Close changes", false, .StudioPageTo { page: .Mixer })
+                })
+                studio_review(s, mut v, p, 281.0)
+            })
+        }
+        if s.is_inspector_open() {
+            v.rect("inspector_line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+            draw_inspector(s, mut v, p)
+        }
+    })
+}

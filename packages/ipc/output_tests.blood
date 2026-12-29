@@ -1,0 +1,56 @@
+namespace gaffer.ipc
+
+test "set output and redo requests survive a json round trip" {
+    let set_output: Request = .SetOutput {
+        scale: 65u8,
+        solo: "AA:BB:CC:DD:EE:FF"
+    }
+    let set_text: str = std.json.encode(set_output)
+    let set_back: Request = std.json.decode<Request>(set_text)?
+    assert set_back == set_output
+
+    let wide: Request = .SetOutput { scale: 100u8, solo: "" }
+    assert std.json.decode<Request>(std.json.encode(wide))? == wide
+
+    let redo: Request = .Redo
+    assert std.json.decode<Request>(std.json.encode(redo))? == redo
+    let reset: Request = .ResetOutput
+    assert std.json.decode<Request>(std.json.encode(reset))? == reset
+}
+
+test "desk snapshot output and history fields round trip" {
+    let desk = DeskSnapshot {
+        master_scale: 75u8,
+        solo_id: "AA:BB:CC:DD:EE:FF",
+        can_back: true,
+        can_redo: true,
+        ..DeskSnapshot.empty()
+    }
+    let back: DeskSnapshot = std.json.decode<DeskSnapshot>(std.json.encode(desk))?
+    assert back == desk
+    assert back.master_scale == 75u8
+    assert back.solo_id == "AA:BB:CC:DD:EE:FF"
+    assert back.can_back && back.can_redo
+}
+
+test "old desk snapshots default omitted output and history fields" {
+    let desk = DeskSnapshot.empty()
+    desk.protocol_version = 1
+    assert desk.master_scale == 100u8
+    assert desk.solo_id == ""
+    assert !desk.can_back && !desk.can_redo
+    let encoded: str = std.json.encode(desk)
+    let a: str = encoded.replace(",\"master_scale\":100", "")
+    let b: str = a.replace(",\"solo_id\":\"\"", "")
+    let c: str = b.replace(",\"can_back\":false", "")
+    let old: str = c.replace(",\"can_redo\":false", "").replace(",\"blackout\":false", "")
+    assert !old.contains("master_scale")
+    assert !old.contains("solo_id")
+    assert !old.contains("blackout")
+    let decoded: DeskSnapshot = std.json.decode<DeskSnapshot>(old)?
+    assert decoded == desk
+    assert decoded.master_scale == 100u8
+    assert decoded.solo_id == ""
+    assert !decoded.output_active()
+    assert !decoded.can_back && !decoded.can_redo
+}

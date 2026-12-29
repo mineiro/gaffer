@@ -13,6 +13,8 @@ case "$target $(uname -sm)" in
         build=() ;;
     "macos-x86_64 Darwin arm64")
         build=(--target x86_64-apple-darwin)
+        # Match the universal app's Intel slice, including the shared renderer.
+        cpu=generic
         run=(arch -x86_64) ;;
     # Static musl + generic CPU so the Linux binaries run on every distribution.
     "linux-x86_64 Linux x86_64")

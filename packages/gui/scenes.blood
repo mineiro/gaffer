@@ -1,0 +1,376 @@
+namespace gaffer.gui
+
+// Active cue lookup and saved-scene drift comparison for the Studio pages.
+
+priv fn studio_active_index(s: AppState) -> Option<u64> {
+    if s.mode is .Offline {
+        return .None
+    }
+    if s.mode is .Demo && !s.active_scene.is_empty() {
+        for i in 0..s.desk.scene_previews.len() {
+            let sp = s.desk.scene_previews[i]
+            if sp.active && sp.name == s.active_scene {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    for i in 0..s.desk.scene_previews.len() {
+        if s.desk.scene_previews[i].active {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Name of the active saved cue, or an empty string when none is active.
+fn studio_cue(s: AppState) -> str {
+    if s.mode is .Demo && !s.active_scene.is_empty() {
+        return s.active_scene.clone()
+    }
+    match studio_active_index(s) {
+        .Some(i) => s.desk.scene_previews[i].name.clone(),
+        .None => "",
+    }
+}
+
+priv fn studio_snap_swatch(
+    snap: gaffer.ipc.DeskSnapshot,
+    id: str,
+) -> Option<gaffer.ipc.SceneSwatch> {
+    let .Some(li) = find_light_index(snap, id) else {
+        return .None
+    }
+    let l = snap.lights[li]
+    let group: i32 = -1i32
+    for gi in 0..snap.links.len() {
+        for m in snap.links[gi].members {
+            if m.id == l.id {
+                group = gi.to_i32()
+            }
+        }
+    }
+    .Some(gaffer.ipc.SceneSwatch {
+        id: l.id.clone(),
+        on: l.state.on,
+        brightness: l.state.brightness,
+        kelvin: l.state.kelvin,
+        color_mode: l.state.color_mode,
+        hue: l.state.hue,
+        saturation: l.state.saturation,
+        gang_group: group,
+    })
+}
+
+/// Saved swatch for one fixture in the active cue, matching the exact ID.
+fn studio_saved(s: AppState, id: str) -> Option<gaffer.ipc.SceneSwatch> {
+    match studio_active_index(s) {
+        .Some(i) => {
+            for sw in s.desk.scene_previews[i].swatches {
+                if sw.id == id {
+                    return .Some(sw.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    if s.mode is .Demo && !s.active_scene.is_empty() {
+        for sn in s.scene_snaps {
+            if sn.name == s.active_scene {
+                return studio_snap_swatch(sn.desk, id)
+            }
+        }
+    }
+    .None
+}
+
+/// True when a fixture's live state differs from its saved cue setting.
+fn studio_changed(st: gaffer.core.state.LightState, saved: gaffer.ipc.SceneSwatch) -> bool {
+    if st.on != saved.on || st.brightness != saved.brightness {
+        return true
+    }
+    if st.color_mode != saved.color_mode {
+        return true
+    }
+    match st.color_mode {
+        .Cct => !gaffer.core.color.same_mired(st.kelvin, saved.kelvin),
+        .Hsv => st.hue != saved.hue || st.saturation != saved.saturation,
+    }
+}
+
+/// Number of visible online fixtures whose state differs from the active cue.
+fn studio_changes(s: AppState) -> u64 {
+    if studio_active_index(s) is .None && studio_cue(s).is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    for i in 0..s.desk.lights.len() {
+        let l = s.desk.lights[i]
+        if !l.online || l.hidden {
+            continue
+        }
+        match studio_saved(s, l.id) {
+            .Some(saved) => {
+                if studio_changed(l.state, saved) {
+                    count += 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    count
+}
+
+test "studio_changed compares power level mode and rounded colour" {
+    let saved = gaffer.ipc.SceneSwatch {
+        id: "AA:BB:CC:DD:00:01",
+        on: true,
+        brightness: 60u8,
+        kelvin: 4200u16,
+        color_mode: .Cct,
+        hue: 0u16,
+        saturation: 0u8,
+        gang_group: -1i32,
+    }
+    assert !studio_changed(gaffer.core.state.LightState.cct(true, 60u8, 4202u16), saved)
+    assert studio_changed(gaffer.core.state.LightState.cct(false, 60u8, 4200u16), saved)
+    assert studio_changed(gaffer.core.state.LightState.cct(true, 61u8, 4200u16), saved)
+    assert studio_changed(gaffer.core.state.LightState.cct(true, 60u8, 4400u16), saved)
+    assert studio_changed(gaffer.core.state.LightState.hsv(true, 60u8, 20u16, 80u8), saved)
+    let hsv_saved = gaffer.ipc.SceneSwatch {
+        id: "AA:BB:CC:DD:00:04",
+        on: true,
+        brightness: 70u8,
+        kelvin: 4000u16,
+        color_mode: .Hsv,
+        hue: 24u16,
+        saturation: 100u8,
+        gang_group: -1i32,
+    }
+    assert !studio_changed(gaffer.core.state.LightState.hsv(true, 70u8, 24u16, 100u8), hsv_saved)
+    assert studio_changed(gaffer.core.state.LightState.hsv(true, 70u8, 25u16, 100u8), hsv_saved)
+    assert studio_changed(gaffer.core.state.LightState.hsv(true, 70u8, 24u16, 99u8), hsv_saved)
+    assert studio_changed(gaffer.core.state.LightState.cct(true, 70u8, 4000u16), hsv_saved)
+}
+
+test "studio difference follows the active preview in live and ignores inactive ones" {
+    let s = AppState.for_demo(false)
+    s.mode = .Live
+    s.active_scene = "Interview"
+    for i in 0..s.desk.scene_previews.len() {
+        s.desk.scene_previews[i].active = s.desk.scene_previews[i].name == "Product Shot"
+    }
+    assert studio_cue(s) == "Product Shot"
+    let .Some(saved) = studio_saved(s, "AA:BB:CC:DD:00:01") else {
+        assert false
+        return
+    }
+    assert saved.brightness == 92u8
+    assert studio_saved(s, "missing") is .None
+    for i in 0..s.desk.scene_previews.len() {
+        s.desk.scene_previews[i].active = false
+    }
+    assert studio_cue(s).is_empty()
+    assert studio_saved(s, "AA:BB:CC:DD:00:01") is .None
+    assert studio_changes(s) == 0u64
+}
+
+test "studio difference counts changed visible online fixtures in demo" {
+    let s = AppState.for_demo(false)
+    assert studio_cue(s) == "Interview"
+    assert studio_changes(s) == 0u64
+    s.desk.lights[0u64].state.brightness = 71u8
+    assert studio_changes(s) == 1u64
+    s.desk.lights[1u64].state.kelvin = 5600u16
+    assert studio_changes(s) == 2u64
+    s.desk.lights[0u64].online = false
+    assert studio_changes(s) == 1u64
+    s.desk.lights[1u64].hidden = true
+    assert studio_changes(s) == 0u64
+    s.desk.lights[0u64].online = true
+    s.desk.lights[1u64].hidden = false
+    assert studio_changes(s) == 2u64
+}
+
+/// First two non-strip lights in desk order: (key index, fill index).
+fn studio_pair(s: AppState) -> Option<(u64, u64)> {
+    let key: Option<u64> = .None
+    for i in 0..s.desk.lights.len() {
+        if s.desk.lights[i].capabilities.supports_color {
+            continue
+        }
+        match key {
+            .None => key = .Some(i),
+            .Some(k) => return .Some((k, i)),
+        }
+    }
+    .None
+}
+
+/// Compact key:fill ratio from scaled outputs, rounding to two decimals then trimming zeros.
+fn studio_ratio(a: u8, b: u8) -> str {
+    if b == 0u8 {
+        return "—"
+    }
+    let den: u64 = b.to_u64()
+    let h: u64 = (a.to_u64() * 200u64 + den) / (den * 2u64)
+    let whole: u64 = h / 100u64
+    let frac: u64 = h % 100u64
+    if frac == 0u64 {
+        return "${whole}:1"
+    }
+    if frac % 10u64 == 0u64 {
+        return "${whole}.${frac / 10u64}:1"
+    }
+    if frac < 10u64 {
+        return "${whole}.0${frac}:1"
+    }
+    "${whole}.${frac}:1"
+}
+
+priv fn balance_mirrored(s: AppState, fi: u64) -> bool {
+    let id: str = s.desk.lights[fi].id.clone()
+    for i in 0..s.desk.links.len() {
+        if s.desk.links[i].mode != "mirror" {
+            continue
+        }
+        for m in s.desk.links[i].members {
+            if m.id == id {
+                return true
+            }
+        }
+    }
+    match s.desk.lights[fi].gang.clone() {
+        .Some(g) => g.mode == "mirror",
+        .None => false,
+    }
+}
+
+/// Proposed raw fill brightness, only when the balance is safe to preview and apply.
+fn studio_fill(s: AppState) -> Option<u8> {
+    let tenths: u8 = s.studio.balance
+    if tenths != 10u8 && tenths != 15u8 && tenths != 20u8 && tenths != 40u8 {
+        return .None
+    }
+    let pair = match studio_pair(s) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if s.mode is .Offline || s.blackout_active || !s.studio.solo.is_empty() {
+        return .None
+    }
+    let key = s.desk.lights[pair.0].clone()
+    let fill = s.desk.lights[pair.1].clone()
+    if !key.online || !fill.online || !key.state.on || !fill.state.on {
+        return .None
+    }
+    // A mirror gang cannot hold a new key/fill offset without unlinking.
+    if balance_mirrored(s, pair.1) {
+        return .None
+    }
+    if studio_output(s, key) == 0u8 {
+        return .None
+    }
+    let raw: u8 = ((key.state.brightness.to_u64() * 20u64 + tenths.to_u64()) / (tenths.to_u64() * 2u64)).to_u8()
+    if raw == 0u8 {
+        return .None
+    }
+    let proposed = fill
+    proposed.state.brightness = raw
+    if studio_output(s, proposed) == 0u8 {
+        return .None
+    }
+    .Some(raw)
+}
+
+test "Studio ratio formats compact two-decimal ratios" {
+    assert studio_ratio(78u8, 55u8) == "1.42:1"
+    assert studio_ratio(10u8, 5u8) == "2:1"
+    assert studio_ratio(15u8, 10u8) == "1.5:1"
+    assert studio_ratio(1u8, 3u8) == "0.33:1"
+    assert studio_ratio(2u8, 3u8) == "0.67:1"
+    assert studio_ratio(1u8, 8u8) == "0.13:1"
+    assert studio_ratio(1u8, 20u8) == "0.05:1"
+    assert studio_ratio(0u8, 5u8) == "0:1"
+    assert studio_ratio(5u8, 0u8) == "—"
+}
+
+test "Studio pair picks first two non-strip lights in desk order" {
+    let s = AppState.for_demo(false)
+    match studio_pair(s) {
+        .Some(p) => {
+            assert p.0 == 0u64
+            assert p.1 == 1u64
+        }
+        .None => assert false,
+    }
+    let strip_first = AppState.for_demo(false)
+    strip_first.desk.lights[0u64].capabilities.supports_color = true
+    match studio_pair(strip_first) {
+        .Some(p) => {
+            assert p.0 == 1u64
+            assert p.1 == 2u64
+        }
+        .None => assert false,
+    }
+    let empty = AppState.offline(false)
+    assert studio_pair(empty) is .None
+}
+
+test "Studio fill proposes raw fill from key brightness and valid tenths" {
+    let s = AppState.for_demo(false)
+    assert studio_fill(s) == .Some(39u8)
+    s.studio.balance = 10u8
+    assert studio_fill(s) == .Some(78u8)
+    s.studio.balance = 15u8
+    assert studio_fill(s) == .Some(52u8)
+    s.studio.balance = 40u8
+    assert studio_fill(s) == .Some(20u8)
+    s.studio.balance = 20u8
+    let scaled = AppState.for_demo(false)
+    scaled.studio.scale = 50u8
+    assert studio_fill(scaled) == .Some(39u8)
+    assert scaled.desk.lights[1u64].state.brightness == 55u8
+}
+
+test "Studio fill rejects unsafe, invalid and mirrored balance" {
+    let bad_tenths = AppState.for_demo(false)
+    bad_tenths.studio.balance = 0u8
+    assert studio_fill(bad_tenths) is .None
+    bad_tenths.studio.balance = 25u8
+    assert studio_fill(bad_tenths) is .None
+
+    let offline = AppState.offline(false)
+    assert studio_fill(offline) is .None
+    let lamp_offline = AppState.for_demo(false)
+    lamp_offline.desk.lights[0u64].online = false
+    assert studio_fill(lamp_offline) is .None
+
+    let blackout = AppState.for_demo(false)
+    blackout.blackout_active = true
+    assert studio_fill(blackout) is .None
+
+    let solo = AppState.for_demo(false)
+    solo.studio.solo = "AA:BB:CC:DD:00:01"
+    assert studio_fill(solo) is .None
+
+    let key_off = AppState.for_demo(false)
+    key_off.desk.lights[0u64].state.on = false
+    assert studio_fill(key_off) is .None
+    let fill_off = AppState.for_demo(false)
+    fill_off.desk.lights[1u64].state.on = false
+    assert studio_fill(fill_off) is .None
+
+    let dark_key = AppState.for_demo(false)
+    dark_key.desk.lights[0u64].state.brightness = 0u8
+    assert studio_fill(dark_key) is .None
+    let dark_scale = AppState.for_demo(false)
+    dark_scale.studio.scale = 0u8
+    assert studio_fill(dark_scale) is .None
+
+    let mirror = AppState.for_demo(false)
+    mirror.desk.links[0u64].mode = "mirror"
+    assert studio_fill(mirror) is .None
+    assert mirror.desk.links[0u64].mode == "mirror"
+    assert mirror.desk.lights[1u64].state.brightness == 55u8
+}

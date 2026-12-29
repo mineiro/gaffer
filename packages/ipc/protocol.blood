@@ -129,7 +129,13 @@ pub struct DeskSnapshot {
     pub options: gaffer.core.hand.Options,
     pub light_count: u32,
     pub online_count: u32,
-    pub revision: u64
+    pub revision: u64,
+    // Caps remain in LightView.state; the output controls are applied afterwards.
+    pub master_scale: u8 = 100u8,
+    pub solo_id: str = "",
+    pub blackout: bool = false,
+    pub can_back: bool = false,
+    pub can_redo: bool = false
 }
 
 /// An empty desk, suitable for placing an all-offline placeholder.
@@ -152,6 +158,27 @@ pub fn DeskSnapshot.empty() -> DeskSnapshot {
     }
 }
 
+/// True when the hardware can differ from the fader values by design.
+pub fn DeskSnapshot.output_active(desk: DeskSnapshot) -> bool {
+    desk.blackout || desk.master_scale != 100u8 || !desk.solo_id.is_empty()
+}
+
+pub fn DeskSnapshot.output_summary(desk: DeskSnapshot) -> str {
+    let status = "Master ${desk.master_scale}%"
+    if !desk.solo_id.is_empty() {
+        let name = desk.solo_id.clone()
+        for light in desk.lights {
+            if light.id == desk.solo_id {
+                name = light.name.clone()
+                break
+            }
+        }
+        status.push(" · Solo: ${name}")
+    }
+    if desk.blackout { status.push(" · Blackout") }
+    status
+}
+
 /// Every request a client can send.
 @derive(Eq, Show, std.Json)
 pub enum Request {
@@ -172,8 +199,14 @@ pub enum Request {
     GetLinkLevel { pub selector: str },
     SaveScene { pub name: str },
     ApplyScene { pub name: str },
+    SaveSceneOnline { pub name: str, pub update: bool },
+    ApplySceneOnline { pub name: str },
     DeleteScene { pub name: str },
     Back,
+    Redo,
+    SetOutput { pub scale: u8, pub solo: str },
+    SetBlackout { pub on: bool },
+    ResetOutput,
     SetOption { pub name: str, pub on: bool },
     GetSettings { pub selector: str },
     UpdateSettings { pub selector: str, pub patch: gaffer.core.settings.SettingsPatch },

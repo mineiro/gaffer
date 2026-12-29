@@ -1,0 +1,330 @@
+namespace gaffer.gui
+
+// D7 vertical dot-grid fader meter: 32pt instrument well, flanked major/minor ticks,
+// beveled rim, emitted-colour LED dots above the scaled output, and a machined metal cap.
+
+priv fn meter_round_rect(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    ink: ui.Color,
+) {
+    if !(w > 0.0) || !(h > 0.0) {
+        return
+    }
+    let smaller: f32 = if w < h { w } else { h }
+    let limit: f32 = smaller * 0.5
+    let rr: f32 = std.num.clamp(r, 0.0, limit)
+    if rr <= 0.01 {
+        c.line(
+            ui.canvas.Pt.new(x + w * 0.5, y),
+            ui.canvas.Pt.new(x + w * 0.5, y + h),
+            ui.canvas.StrokeStyle { width: w, ink, caps: 0u32 },
+        )
+        return
+    }
+    let cx: f32 = x + w * 0.5
+    if h > rr * 2.0 {
+        c.line(
+            ui.canvas.Pt.new(cx, y + rr),
+            ui.canvas.Pt.new(cx, y + h - rr),
+            ui.canvas.StrokeStyle { width: w, ink, caps: 0u32 },
+        )
+    }
+    round_hbar(mut c, x, y, w, rr * 2.0, ink)
+    round_hbar(mut c, x, y + h - rr * 2.0, w, rr * 2.0, ink)
+}
+
+fn paint_meter_well(
+    mut c: ui.canvas.Ctx,
+    p: Look,
+    w: f32,
+    h: f32,
+) {
+    if !(w >= 46.0) || !(h >= 40.0) {
+        return
+    }
+    let cx: f32 = w * 0.5
+    let y_top: f32 = 10.0
+    let y_bot: f32 = h - 10.0
+    let well_h: f32 = y_bot - y_top
+    let well_x: f32 = cx - 16.0
+    let black: ui.Color = ui.Color.from_rgb(0x000000u32, 1.0)
+    let white: ui.Color = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let well_bg: ui.Color = ui.Color.from_rgb(0x101010u32, 1.0)
+
+    // Faint lower halo, dark outer rim, then the recessed 32pt well body.
+    meter_round_rect(
+        mut c,
+        well_x - 1.0,
+        y_top - 1.0 + 1.5,
+        34.0,
+        well_h + 2.0,
+        5.0,
+        white.with_alpha(0.047),
+    )
+    meter_round_rect(
+        mut c,
+        well_x - 1.0,
+        y_top - 1.0,
+        34.0,
+        well_h + 2.0,
+        5.0,
+        ui.Color.from_rgb(0x060606u32, 1.0),
+    )
+    meter_round_rect(mut c, well_x, y_top, 32.0, well_h, 4.0, well_bg)
+
+    // Inset shadow gradient across the top lip, with quiet side depth.
+    ink_line(mut c, well_x + 3.0, y_top + 1.6, well_x + 29.0, y_top + 1.6, 1.0, black.with_alpha(0.38))
+    ink_line(mut c, well_x + 2.0, y_top + 2.8, well_x + 30.0, y_top + 2.8, 1.0, black.with_alpha(0.22))
+    ink_line(mut c, well_x + 1.8, y_top + 4.0, well_x + 30.2, y_top + 4.0, 1.0, black.with_alpha(0.12))
+    ink_line(mut c, well_x + 1.8, y_top + 5.4, well_x + 30.2, y_top + 5.4, 1.0, black.with_alpha(0.06))
+    ink_line(
+        mut c,
+        well_x + 1.9,
+        y_top + 7.0,
+        well_x + 1.9,
+        y_bot - 4.0,
+        1.2,
+        black.with_alpha(0.20),
+    )
+    ink_line(
+        mut c,
+        well_x + 30.1,
+        y_top + 7.0,
+        well_x + 30.1,
+        y_bot - 4.0,
+        1.2,
+        black.with_alpha(0.20),
+    )
+
+    // Flanking scene-level ticks: five major rules and sixteen inner minor rules per side.
+    let major_ink: ui.Color = p.muted.with_alpha(0.78)
+    let minor_ink: ui.Color = p.tick.with_alpha(0.78)
+    let mi: u64 = 0u64
+    while mi <= 4u64 {
+        let ty: f32 = y_top + well_h * (mi.to_f32() / 4.0)
+        ink_line(mut c, cx - 28.5, ty, cx - 22.5, ty, 1.0, major_ink)
+        ink_line(mut c, cx + 22.5, ty, cx + 28.5, ty, 1.0, major_ink)
+        mi += 1u64
+    }
+    let ni: u64 = 1u64
+    while ni < 20u64 {
+        if ni % 5u64 != 0u64 {
+            let ny: f32 = y_top + well_h * (ni.to_f32() / 20.0)
+            ink_line(mut c, cx - 25.5, ny, cx - 22.5, ny, 1.0, minor_ink)
+            ink_line(mut c, cx + 22.5, ny, cx + 25.5, ny, 1.0, minor_ink)
+        }
+        ni += 1u64
+    }
+
+}
+
+// A canvas holds 256 strokes. Paint at most 32 rows of seven dots per layer.
+fn paint_meter_dots(mut c: ui.canvas.Ctx, w: f32, h: f32, output: u8, tint: ui.Color, layer: u64) {
+    let cx: f32 = w * 0.5
+    let y_top: f32 = 10.0
+    let y_bot: f32 = h - 10.0
+    let dim_dot = ui.Color.from_rgb(0x373737u32, 1.0)
+    let dark_bg = ui.Color.from_rgb(0x080808u32, 1.0)
+    let led_top: f32 = y_top + 2.0
+    let led_bot: f32 = y_bot - 1.0
+    let area_h: f32 = led_bot - led_top
+    let bottom_center: f32 = led_bot - 2.0
+    let avail_h: f32 = bottom_center - (led_top + 2.0)
+    let pitch: f32 = if avail_h > 0.0 {
+        std.num.max<f32>(4.0, avail_h / 127.0)
+    } else {
+        4.0
+    }
+    let out_f: f32 = ui.clamp01(output.to_f32() / 100.0)
+    let dim_tint: ui.Color = ui.Color.mix_srgb(dark_bg, tint, 0.72)
+    let row = layer * 32u64
+    while row < (layer + 1u64) * 32u64 {
+        let dot_y: f32 = bottom_center - row.to_f32() * pitch
+        if dot_y >= led_top + 1.2 {
+            let box_f: f32 = if area_h > 0.0 {
+                ui.clamp01((led_bot - dot_y) / area_h)
+            } else {
+                0.0
+            }
+            let dot_ink: ui.Color = if out_f > 0.0 && box_f <= out_f {
+                let ramp: f32 = ui.clamp01(box_f / out_f)
+                ui.Color.mix_srgb(dim_tint, tint, ramp)
+            } else {
+                dim_dot
+            }
+            let col_i: u64 = 0u64
+            while col_i < 7u64 {
+                let dot_x: f32 = cx + (col_i.to_f32() - 3.0) * 4.0
+                round_dot(mut c, dot_x, dot_y, 1.24, dot_ink)
+                col_i += 1u64
+            }
+        }
+        row += 1u64
+    }
+
+}
+
+fn paint_meter_cap(
+    mut c: ui.canvas.Ctx, p: Look, w: f32, h: f32, cap: u8, output: u8, tint: ui.Color,
+    saved: Option<u8>, confirmed: Option<u8>
+) {
+    let cx: f32 = w * 0.5
+    let y_bot: f32 = h - 10.0
+    let well_h: f32 = h - 20.0
+    let white = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    // Saved-scene pointer, right of the tick ladder, pointing back toward the well.
+    if saved is .Some(raw_saved) {
+        let sv: u8 = raw_saved
+        if sv != cap {
+            let sy: f32 = y_bot - well_h * ui.clamp01(sv.to_f32() / 100.0)
+            fill_tri(mut c, cx + 27.0, sy, cx + 32.0, sy - 4.0, cx + 32.0, sy + 4.0, p.accent_ink)
+        }
+    }
+    // Hardware-confirmed fade cursor: white rule over a crisp dark keyline.
+    if confirmed is .Some(raw_confirmed) {
+        let cv: u8 = raw_confirmed
+        if cv != cap {
+            let fy: f32 = y_bot - well_h * ui.clamp01(cv.to_f32() / 100.0)
+            round_hbar(
+                mut c,
+                cx - 19.0,
+                fy - 2.0,
+                38.0,
+                4.0,
+                ui.Color.from_rgb(0x111111u32, 1.0),
+            )
+            round_hbar(mut c, cx - 18.0, fy - 1.0, 36.0, 2.0, white)
+        }
+    }
+
+    // Machined 46x17 metal cap riding the desired level.
+    let cap_f: f32 = ui.clamp01(cap.to_f32() / 100.0)
+    let knob_cy: f32 = y_bot - well_h * cap_f
+    let knob_x: f32 = cx - 23.0
+    let knob_y: f32 = knob_cy - 8.5
+    let shadow_a: f32 = if p.dark { 0.30 } else { 0.16 }
+    meter_round_rect(
+        mut c,
+        knob_x,
+        knob_y + 1.6,
+        46.0,
+        17.0,
+        5.0,
+        p.shadow.with_alpha(shadow_a * 0.52),
+    )
+    meter_round_rect(
+        mut c,
+        knob_x,
+        knob_y + 0.8,
+        46.0,
+        17.0,
+        5.0,
+        p.shadow.with_alpha(shadow_a),
+    )
+    let border_ink: ui.Color = if p.dark {
+        ui.Color.from_rgb(0x111111u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x5D5D5Fu32, 1.0)
+    }
+    meter_round_rect(mut c, knob_x, knob_y, 46.0, 17.0, 5.0, border_ink)
+
+    let body_x: f32 = knob_x + 1.0
+    let body_y: f32 = knob_y + 1.0
+    let body_w: f32 = 44.0
+    let body_h: f32 = 15.0
+    let body_base: ui.Color = if p.dark {
+        ui.Color.from_rgb(0x474747u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xEEEEF0u32, 1.0)
+    }
+    meter_round_rect(mut c, body_x, body_y, body_w, body_h, 4.0, body_base)
+
+    // One scanline per point: exact rounded silhouette with the CSS metal gradient.
+    let top_col: ui.Color = if p.dark {
+        ui.Color.from_rgb(0x575757u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    }
+    let mid_col: ui.Color = if p.dark {
+        ui.Color.from_rgb(0x474747u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xF4F4F6u32, 1.0)
+    }
+    let bot_col: ui.Color = if p.dark {
+        ui.Color.from_rgb(0x424242u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xEEEEF0u32, 1.0)
+    }
+    let shade_dark: ui.Color = ui.Color.from_rgb(0x252525u32, 1.0)
+    let shade_light: ui.Color = ui.Color.from_rgb(0xBBBBBBu32, 1.0)
+    let scan: u64 = 0u64
+    while scan < 15u64 {
+        let row_y: f32 = body_y + scan.to_f32() + 0.5
+        let dy: f32 = scan.to_f32() + 0.5
+        let from_top: f32 = if dy < 4.0 {
+            let rem: f32 = 4.0 - dy
+            let rad: f32 = 16.0 - rem * rem
+            if rad > 0.0 { 4.0 - std.f32.sqrt(rad) } else { 4.0 }
+        } else {
+            0.0
+        }
+        let from_bot: f32 = if body_h - dy < 4.0 {
+            let rem: f32 = 4.0 - (body_h - dy)
+            let rad: f32 = 16.0 - rem * rem
+            if rad > 0.0 { 4.0 - std.f32.sqrt(rad) } else { 4.0 }
+        } else {
+            0.0
+        }
+        let inset: f32 = if from_top > from_bot { from_top } else { from_bot }
+        let x0: f32 = body_x + inset
+        let x1: f32 = body_x + body_w - inset
+        let t_metal: f32 = (1.0 + scan.to_f32() + 0.5) / 17.0
+        let scan_ink: ui.Color = if scan >= 13u64 {
+            if p.dark { shade_dark } else { shade_light }
+        } else if p.dark {
+            if t_metal < 0.61 {
+                ui.Color.mix_srgb(top_col, mid_col, ui.clamp01(t_metal / 0.61))
+            } else {
+                ui.Color.mix_srgb(mid_col, bot_col, ui.clamp01((t_metal - 0.61) / 0.39))
+            }
+        } else {
+            ui.Color.mix_srgb(top_col, bot_col, ui.clamp01(t_metal))
+        }
+        if x1 - x0 > 1.0 {
+            ink_line(mut c, x0 + 0.5, row_y, x1 - 0.5, row_y, 1.05, scan_ink)
+        }
+        scan += 1u64
+    }
+    if p.dark {
+        ink_line(
+            mut c,
+            body_x + 5.0,
+            body_y + 0.7,
+            body_x + body_w - 5.0,
+            body_y + 0.7,
+            0.85,
+            white.with_alpha(0.34),
+        )
+    }
+
+    let indicator: ui.Color = if p.dark {
+        if output > 0u8 {
+            tint
+        } else {
+            ui.Color.from_rgb(0xAAAAAAu32, 1.0)
+        }
+    } else {
+        ui.Color.from_rgb(0x353535u32, 1.0)
+    }
+    let ind_y: f32 = knob_y + 7.0
+    if p.dark && output > 0u8 {
+        ink_line(mut c, cx - 12.0, ind_y, cx + 12.0, ind_y, 5.2, tint.with_alpha(0.12))
+        ink_line(mut c, cx - 13.0, ind_y, cx + 13.0, ind_y, 3.4, tint.with_alpha(0.20))
+    }
+    round_hbar(mut c, cx - 14.0, knob_y + 6.0, 28.0, 2.0, indicator)
+}

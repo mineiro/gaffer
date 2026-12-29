@@ -23,7 +23,7 @@ All Lights              on          62%  4550K  5 of 5 online
 
 Because light state should outlive a window. A GUI that owns discovery loses everything when you close it, and every new client — a hotkey, a status bar, an AI agent over MCP, a TUI, or a desktop app — has to re-implement mDNS and the Elgato protocol from scratch.
 
-`gafferd` owns discovery, hardware I/O, gangs, scenes, and dimmer physics once over a fast Unix-domain socket (plus a pure-Blood Linux D-Bus session bridge). Every UI is a thin client.
+`gafferd` owns discovery, hardware I/O, gangs, scenes, and dimmer physics. Every UI connects over a Unix-domain socket. On Linux the daemon also claims a session bus name for D-Bus activation.
 
 ## Supported Platforms & Accessories
 
@@ -39,10 +39,10 @@ Because light state should outlive a window. A GUI that owns discovery loses eve
 | Binary | Package | Role |
 |--------|---------|------|
 | `gafferd` | `packages/daemon` | Single-owner `Poll` daemon: RFC 6762 mDNS, HTTP/1.1 Elgato client, 3-strike liveness, push retry/backoff, atomic non-clobbering TOML config, Unix IPC + Linux D-Bus |
-| `gaffer` | `packages/cli` | Scriptable CLI (`list`, `set`, `on`/`off`/`toggle`, `info`, `settings`, `link`, `unlink`, `scene`, `back`, `option`, `device`, `watch`, `daemon`, `completions`) |
-| `gaffer-tui` | `packages/tui` | Full-screen interactive terminal studio desk (`pkg/tui`) with color-tinted bars, inspector, scenes/gangs/Hand modals |
+| `gaffer` | `packages/cli` | Scriptable CLI (`list`, `set`, `on`/`off`/`toggle`, `info`, `settings`, `link`, `unlink`, `scene`, `back`, `output`, `option`, `device`, `watch`, `daemon`, `completions`) |
+| `gaffer-tui` | `packages/tui` | Full-screen terminal desk (`pkg/tui`) with a live mixer, pixel previews and read-only scene comparison |
 | `gaffer-gui` | `packages/gui` | Native GPU app (`pkg/ui` + `pkg/ui/app` + `pkg/ui/kit`) — Metal on macOS, Vulkan/wgpu on Linux |
-| `gaffer-mcp` | `packages/mcp` | Stdio MCP server (`pkg/mcp` + `pkg/mcp/stdio`) with 22 strict-schema tools, 3 resources (`gaffer://desk`, `gaffer://scenes`, `gaffer://options`), and prompts |
+| `gaffer-mcp` | `packages/mcp` | Stdio MCP server (`pkg/mcp` + `pkg/mcp/stdio`) with 23 strict-schema tools, 3 resources (`gaffer://desk`, `gaffer://scenes`, `gaffer://options`), and prompts |
 | `gaffer-sim` | `packages/sim` | Cross-platform 5-accessory Elgato HTTP + mDNS simulator with fault/offline/battery injection for hardware-free testing |
 
 Pure libraries: `gaffer.core` (`packages/core`, `caps: []`, zero external deps) and `gaffer.ipc` (`packages/ipc`, shared NDJSON Unix-socket protocol & client).
@@ -58,30 +58,36 @@ brew install --cask mineiro/tap/gaffer-app # Signed, notarized universal Gaffer.
 
 ### Nix
 
+The pinned Nixpkgs supports Linux and Apple silicon Macs. On an Intel Mac, use Homebrew or download the universal app and `gaffer-macos-x86_64.tar.gz` from [Releases](https://github.com/mineiro/gaffer/releases).
+
 ```sh
 nix profile install github:mineiro/gaffer              # CLI, daemon, TUI, MCP, simulator
 nix profile install github:mineiro/gaffer#gaffer-app   # Gaffer.app (macOS)
 ```
 
-NixOS users can also import `nixosModules.gaffer` for on-demand D-Bus + systemd user service activation.
+On NixOS, import `nixosModules.gaffer` and set `services.gaffer.enable = true` to register the systemd user unit and D-Bus activation. Set `services.gaffer.autoStart = true` to start it at login, or run `systemctl --user start gaffer.service` before opening a client. If the socket is unavailable, clients can launch a standalone daemon. Lighting commands use the socket; D-Bus handles service activation only.
 
 ### Linux Desktop App (Prebuilt)
 
-Download `gaffer-app-linux-x86_64.tar.gz` or `gaffer-app-linux-arm64.tar.gz` from [Releases](https://github.com/mineiro/gaffer/releases) (statically linked with `wgpu-native`, with `.desktop` entry and hicolor icons) and unpack into `~/.local` or `/usr/local`:
+The Linux desktop archive contains the GUI, a `.desktop` entry, hicolor icons and license notices. It links `wgpu-native` statically. Install the matching `gafferd` with Homebrew, Nix or the `gaffer-linux-<arch>.tar.gz` archive. For example, download both x86_64 archives from the same [release](https://github.com/mineiro/gaffer/releases) and unpack them into `~/.local`:
 
 ```sh
+mkdir -p ~/.local
+tar -xzf gaffer-linux-x86_64.tar.gz -C ~/.local ./bin
 tar -xzf gaffer-app-linux-x86_64.tar.gz -C ~/.local
 ```
+
+On ARM64, replace `x86_64` with `arm64` in both filenames. The app draws its own control icons on Linux. For Chinese, Japanese or Korean light and scene names, install Noto Sans CJK. Check that `fc-match "Noto Sans CJK JP"` finds that family.
 
 ### Build & Test From Source
 
 Requires **Blood `0.0.25`** and **Clang 16+** (on macOS, Xcode Command Line Tools).
 
 ```sh
-scripts/check                              # fetch, typecheck, lint & 420 unit/integration tests
+scripts/check                              # fetch, typecheck, lint, run tests & verify the lockfile
 scripts/audit.sh                           # gitleaks, shellcheck, actionlint & zizmor
 make build                                 # builds all 6 binaries into build/release/
-make e2e                                   # runs 15 live simulator E2E checks
+make e2e                                   # builds all clients and runs 17 live simulator checks
 ```
 
 ### macOS
@@ -100,13 +106,87 @@ make install-user                          # installs to ~/.local, systemd user 
 make DESTDIR=/tmp/root PREFIX=/usr install
 ```
 
+## Studio desktop
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/studio/light.png" />
+  <img src="assets/studio/dark.png" alt="Studio mixer with five vertical lighting channels, a Master fader and a simulated key and fill preview" />
+</picture>
+
+`gaffer-gui` opens the Studio mixer by default. To try it without connecting to the daemon or touching any lights:
+
+```sh
+./build/release/gaffer-gui --demo
+./build/release/gaffer-gui --demo --light
+./build/release/gaffer-gui --demo --classic
+```
+
+Studio follows the system theme by default. In **Settings** you can switch themes, hide the preview, change the accent, or choose **Use Classic** for horizontal faders. Classic has **Switch to Studio** in its settings.
+
+Gaffer remembers the layout you choose in Settings in `$XDG_CONFIG_HOME/gaffer/gui-layout` (default `~/.config/gaffer/gui-layout`), separately from the daemon’s `config.toml`. Use `--classic` or `--studio` to override it for one launch. Demo and screenshots leave the saved preference alone.
+
+On macOS, `make macos-app` builds a locally signed bundle. Run `open -n build/Gaffer.app --args --demo` to try it. With **Menu Bar extra** enabled, closing the last window leaves Gaffer running. Click the Dock icon or choose **Show Gaffer** in the menu bar to reopen the desk. **⌘Q** quits the app.
+
+### Mix a scene
+
+- Drag a fader, scroll over it, or click the percentage to type a level. Hold **Shift** for fine motion. Hold **Option** (Linux: **Alt**) while dragging to trim one linked light and teach the group its new offset.
+- The fader cap shows the chosen level. The dots and **out** readout show the scaled output. **Master** scales the whole mix, **S** solos one light, and **Blackout** holds all lights off until **Restore**. The underlying levels and links stay intact. On narrower desks, page through the lights with the arrows; Master stays visible.
+- Click the temperature or color to edit it. Open **…** for the inspector, or **Devices** for connectivity, telemetry and accessory settings. A green dot means the fixture is online. The label beside its name shows the output: **Off** for its own switch, **Muted** when another light is soloed, **Blackout**, or the scaled percentage when Master is below 100%.
+- **Balance** compares the first two white lights. Pick a ratio or switch between **Current** and **Proposed** to see the lighting change smoothly. With Reduce Motion enabled, the preview updates instantly. Only **Apply** changes the lights. In the demo, applying **2:1** holds Key Left at 78% and trims Key Right to 39%.
+
+  The matte sphere shows shading, the chrome sphere shows reflections, and color strips light the backdrop. Light mode adds a pale bounce that fades with output. This illustration uses mixer values only. It has no camera or sensor input and cannot measure room exposure.
+- **Changes** compares online lights with the active scene. Revert, update that scene, or save a new one. Studio recalls online lights and preserves offline lights’ saved levels during updates. If a linked group is partly offline, reconnect its members before a recall that would split the group or an update that would overwrite it.
+
+Use **⌘** on macOS or **Ctrl** on Linux: **K** opens Quick Find (try `1 60% 3200K`), **S** saves a scene, **1–9** recalls a scene, **Z** undoes, **Shift Z** redoes, and **Shift M** toggles Mini Desk. Without a modifier, **1–9** selects a channel, **0** selects Master, **←/→** changes the level, **B** toggles Blackout, and **/** lists shortcuts.
+
+### Shared output and upgrades
+
+**Upgrading from 0.2.0:** install 0.3.0 for all clients and `gafferd`, then restart the daemon. Studio can read older snapshots, but needs IPC v2 for Master, Solo, shared Blackout and Studio scene operations. Classic retains its older scene commands.
+
+| How you run `gafferd` | How to restart it after upgrading |
+|---|---|
+| Homebrew service | `brew services restart gaffer` |
+| systemd user service | `systemctl --user restart gaffer.service` |
+| Standalone daemon | Quit the clients, then run `gaffer daemon stop` followed by `gaffer daemon start`. |
+| Mac app only | Quit Gaffer with **⌘Q**, quit `gafferd` in Activity Monitor, then reopen the updated app. |
+
+With the CLI installed, `gaffer daemon status` should show `protocol 2`.
+
+Master, Solo, Blackout and undo history live in the running daemon. Switching layouts or quitting the GUI leaves them in effect. Scenes store the underlying mix. Before stopping the daemon, reset output or save a scene to recall afterward. A fresh daemon reads the power and brightness left on the hardware.
+
+| Action | Effect |
+|---|---|
+| `gaffer output` | Show Master, Solo and Blackout. `gaffer list` shows the underlying faders. |
+| **Restore** in Studio or **B** in the live TUI during Blackout | Lift Blackout while keeping Master and Solo. |
+| `gaffer output reset`, **Reset output** in Quick Find, **Reset Output** in Classic, **X** in the live TUI, or MCP `reset_output` | Set Master to 100%, end Solo and lift Blackout in one undoable move. **Lights may turn on.** |
+| `gaffer blackout` | Switch the lights off in the underlying mix. Use `gaffer back` to undo that move. |
+
+While shared output is active, the final group entry in `gaffer list --json` and `gaffer watch --json` includes `masterScale`, `soloId` and `blackout`. IPC snapshots and MCP `list_lights` use `master_scale`, `solo_id` and `blackout`. The Waybar and SketchyBar indicators reflect the scaled output.
+
+To render the demo screens in both themes without connecting to a daemon:
+
+```sh
+mkdir -p build/screens
+./build/release/gaffer-gui --snapshot-dir build/screens
+```
+
+## Terminal desk
+
+Try `gaffer-tui --demo` in a terminal at least 72 columns by 20 rows. The demo runs offline. Omit `--demo` to control your lights.
+
+Press **v** on the desk or **Tab** in Scenes to compare the mix with a saved scene. **Compare is read-only.** Use **←/→** to browse scenes and **↑/↓** to inspect lights. Press **w** to switch from side-by-side previews to a wipe, then **`,`** and **`.`** to move the divider. **Esc** returns to where you started. On the live desk, **F1–F9 recall scenes immediately**.
+
+**Mix** and **Saved** show the underlying settings. **Targets** projects both through the current Master, Solo and Blackout. **Reported** shows the last hardware response. The pictures simulate the online lights, retaining the current setting for any light absent from the scene. Compare also shows changes to link membership; saved offsets and modes are unavailable in the preview.
+
+Ghostty and Kitty show high-resolution pixels automatically after confirming graphics support. The inspector shows the simulated mix. On other color terminals and inside multiplexers, Compare can draw with colored cells. Use `--no-images` to skip graphics detection and keep just the numbers. A nonempty `NO_COLOR` also disables the pictures.
+
 ## Quick Reference
 
 ```sh
 # Control lights (CCT, brightness, power, or HSV/hex color on Light Strips)
 gaffer on left 65% 4400k
 gaffer set all -10%
-gaffer on strip #ff6600 80%
+gaffer on strip '#ff6600' 80%
 gaffer set strip hue:+30 sat:90%
 gaffer set strip 4200k                     # switches back to CCT automatically
 

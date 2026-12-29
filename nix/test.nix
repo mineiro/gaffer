@@ -60,20 +60,31 @@ pkgs.testers.runNixOSTest {
     with subtest("the daemon is not running yet"):
         machine.fail(as_alice("systemctl --user is-active gaffer.service"))
 
-    with subtest("a client activates it on demand"):
-        # No lights exist in a VM, so this must still succeed and simply report
-        # none — the activation is what is under test, not discovery.
-        machine.succeed(as_alice("gaffer list"))
+    with subtest("the session bus activates the user service"):
+        # A CLI command alone can spawn a standalone daemon and bypass the unit.
+        machine.succeed(as_alice(
+            "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus "
+            "org.freedesktop.DBus StartServiceByName su io.mineiro.gaffer 0"
+        ))
         machine.wait_until_succeeds(as_alice("systemctl --user is-active gaffer.service"))
 
-    with subtest("systemd owns the activated process, not dbus"):
-        # The activation file defers to systemd; if that regressed, the daemon
-        # would run as a child of dbus-daemon with no unit to show for it.
-        machine.succeed(as_alice("systemctl --user show gaffer.service -p MainPID | grep -v MainPID=0"))
+    with subtest("the bus name and client socket belong to the systemd process"):
+        pid = machine.succeed(as_alice("systemctl --user show gaffer.service -p MainPID --value")).strip()
+        assert int(pid) > 0
+        owner = machine.succeed(as_alice(
+            "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus "
+            "org.freedesktop.DBus GetConnectionUnixProcessID s io.mineiro.gaffer"
+        ))
+        assert owner.split() == ["u", pid], owner
+        status = machine.succeed(as_alice("gaffer daemon status"))
+        assert ["pid", pid] in [line.split() for line in status.splitlines()], status
+        machine.succeed(as_alice("GAFFERD_BIN=/bin/false gaffer list"))
 
-    with subtest("the API the clients bind to is present"):
-        machine.succeed(
-            as_alice("busctl --user introspect io.mineiro.gaffer /io/mineiro/gaffer/lights/all")
-        )
+    with subtest("clients can also launch a standalone daemon"):
+        machine.succeed(as_alice("systemctl --user stop gaffer.service"))
+        machine.fail(as_alice("gaffer daemon status"))
+        machine.succeed(as_alice("gaffer list"))
+        machine.succeed(as_alice("gaffer daemon status"))
+        machine.succeed(as_alice("gaffer daemon stop"))
   '';
 }

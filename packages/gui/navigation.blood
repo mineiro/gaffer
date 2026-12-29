@@ -1,0 +1,349 @@
+namespace gaffer.gui
+
+priv fn rail_offline(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.desk.lights.len() {
+        let l = s.desk.lights[i]
+        if !l.online && !l.hidden {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn rail_find(mut v: ui.View<Msg>, p: Look) {
+    let hover: ui.Color = tint_over(p.deck, p.ink, if p.dark { 0.07 } else { 0.04 })
+    let press: ui.Color = tint_over(p.deck, p.ink, if p.dark { 0.12 } else { 0.08 })
+    let st = v.style(ui.Style {
+        bg: .Some(p.deck)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(press)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        corners: .Squircle
+        radius: 7.0
+        pad: ui.Insets.xy(9.0, 0.0)
+        focus_for: v.scope_id().child("quick_find")
+    })
+    v.row("quick_find", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 30.0 }, gap: 7.0, align: .Center }, |mut v| {
+        desk_icon(mut v, "ico", .Search, 16.0, 12.0, 2u8, p.tick)
+        studio_text(mut v, "label", "Quick find", 12.4, ui.FACE_REGULAR, p.muted)
+        v.space()
+        studio_text(mut v, "keys", if std.os.macos() { "⌘K" } else { "Ctrl K" }, 11.2, ui.FACE_TABULAR_MONO, p.tick)
+    })
+    studio_click(mut v, "quick_find", .StudioPanel { panel: .QuickFind })
+    v.describe_click_label("Find a light, scene or action")
+}
+
+priv fn rail_link(
+    mut v: ui.View<Msg>,
+    p: Look,
+    key: str,
+    symbol: DeskIcon,
+    label: str,
+    active: bool,
+    trail: str,
+    trail_warn: bool,
+    trail_mono: bool,
+    move msg: Msg,
+) {
+    let hover: ui.Color = tint_over(p.canvas, p.ink, if p.dark { 0.07 } else { 0.05 })
+    let press: ui.Color = tint_over(p.canvas, p.ink, if p.dark { 0.13 } else { 0.09 })
+    let bg: ui.Color = if active { p.selected_card } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if active { p.selected_card } else { hover })
+        pressed_bg: .Some(if active { p.selected_card } else { press })
+        corners: .Squircle
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        focus_for: v.scope_id().child(key)
+    })
+    let ico_ink: ui.Color = if active { p.accent_ink } else { p.muted }
+    let label_ink: ui.Color = if active { p.ink } else { p.muted }
+    let trail_ink: ui.Color = if trail_warn { p.warn } else if active { p.accent_ink } else { p.tick }
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 32.0 }, gap: 9.0, align: .Center }, |mut v| {
+        desk_icon(mut v, "ico", symbol, 17.0, 13.5, 2u8, ico_ink)
+        studio_text(mut v, "label", label, 13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, label_ink)
+        if !trail.is_empty() {
+            v.space()
+            studio_text(mut v, "trail", trail, 11.2, if trail_mono { ui.FACE_TABULAR_MONO } else { ui.FACE_MEDIUM }, trail_ink)
+        }
+    })
+    studio_click(mut v, key, move msg)
+    v.describe_click_label(label)
+}
+
+priv fn rail_add(mut v: ui.View<Msg>, p: Look, enabled: bool) {
+    if enabled {
+        studio_icon(mut v, p, "scene_add", .Plus, "Save new scene", false, .ToggleSaveScene)
+    } else {
+        let st = v.style(ui.Style { opacity: 0.45 })
+        v.row("scene_add", ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }, |mut v| {
+            desk_icon(mut v, "ico", .Plus, 16.0, 12.0, 2u8, p.muted)
+        })
+    }
+}
+
+priv fn rail_scene(s: AppState, mut v: ui.View<Msg>, p: Look, i: u64, can_edit: bool, current: str) {
+    let preview: gaffer.ipc.ScenePreview = s.desk.scene_previews[i].clone()
+    let name: str = preview.name.clone()
+    let active: bool = name == current
+    let sw = preview.swatches.clone()
+    let hover: ui.Color = tint_over(p.canvas, p.ink, if p.dark { 0.06 } else { 0.04 })
+    let press: ui.Color = tint_over(p.canvas, p.ink, if p.dark { 0.12 } else { 0.08 })
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.deck } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.deck } else { hover })
+        pressed_bg: .Some(if active { p.deck } else { press })
+        corners: .Squircle
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        opacity: if can_edit { 1.0 } else { 0.45 }
+    })
+    let label_ink: ui.Color = if active { p.ink } else { p.muted }
+    v.row("scene_${i}", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center }, |mut v| {
+        v.canvas_static("swatch", ui.Size { w: 32.0, h: 18.0 }, |mut c| {
+            paint_swatch_bar(mut c, 32.0, 18.0, sw.clone(), p)
+        })
+        let font = label_font(name, 12.4, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        v.text_box("name", name, .Fill, .Fixed { pt: 18.0 }, v.style(ui.Style { font, color: .Some(label_ink) }))
+        if active {
+            desk_icon(mut v, "check", .Check, 14.0, 11.0, 3u8, p.ink)
+        } else if i < 9u64 {
+            studio_text(mut v, "key", if std.os.macos() { "⌘${i + 1u64}" } else { "Ctrl ${i + 1u64}" }, 11.0, ui.FACE_TABULAR_MONO, p.tick)
+        }
+    })
+    if can_edit {
+        v.on_click(.ApplyScene { name: name.clone() })
+        v.describe_click_label("Recall ${name}")
+    }
+}
+
+priv fn rail_pages(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    let page: StudioPage = s.studio.page
+    let offline: u64 = rail_offline(s)
+    let changed: u64 = studio_changes(s)
+    v.col("pages", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        rail_link(mut v, p, "nav_mixer", .Mixer, "Mixer", page is .Mixer, "", false, false, .StudioPageTo { page: .Mixer })
+        rail_link(mut v, p, "nav_devices", .Devices, "Devices", page is .Devices, if offline > 0u64 { "${offline}" } else { "" }, true, false, .StudioPageTo { page: .Devices })
+        rail_link(mut v, p, "nav_changes", .Changes, "Changes", page is .Changes, if changed > 0u64 { "${changed}" } else { "" }, false, false, .StudioPageTo { page: .Changes })
+    })
+}
+
+fn studio_rail(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32) {
+    let w: f32 = std.num.clamp<f32>(width, 180.0, 196.0)
+    let top_h: f32 = if std.os.macos() { 38.0 } else { 0.0 }
+    let page: StudioPage = s.studio.page
+    let current: str = studio_cue(s)
+    let can_edit: bool = studio_editable(s)
+    let root_st = v.style(ui.Style {
+        bg: .Some(p.canvas)
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+    })
+    v.col("rail", ui.Box { style: root_st, w: .Fixed { pt: w }, h: .Fill, gap: 0.0 }, |mut v| {
+        v.spacer("traffic", .Fill, .Fixed { pt: top_h })
+        rail_find(mut v, p)
+        v.spacer("find_gap", .Fill, .Fixed { pt: 10.0 })
+        rail_pages(s, mut v, p)
+        v.spacer("scenes_gap", .Fill, .Fixed { pt: 18.0 })
+        let head_st = v.style(ui.Style {
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        })
+        v.row("scenes_head", ui.Box { style: head_st, w: .Fill, h: .Fixed { pt: 28.0 }, gap: 0.0, align: .Center }, |mut v| {
+            studio_text(mut v, "title", "Scenes", 12.0, ui.FACE_MEDIUM, p.tick)
+            v.space()
+            rail_add(mut v, p, can_edit)
+        })
+        v.scroll("rail_scenes", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.col("scene_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 2.0 } }, |mut v| {
+                for i in 0..s.desk.scene_previews.len() {
+                    rail_scene(s, mut v, p, i, can_edit, current.clone())
+                }
+            })
+        })
+        v.col("lower", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+            v.spacer("lower_gap", .Fill, .Fixed { pt: 8.0 })
+            v.col("lower_links", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                rail_link(mut v, p, "nav_shortcuts", .Shortcuts, "Shortcuts", false, "/", false, true, .StudioPanel { panel: .Shortcuts })
+                rail_link(mut v, p, "nav_settings", .Settings, "Settings", page is .Settings, if std.os.macos() { "⌘," } else { "Ctrl ," }, false, true, .StudioPageTo { page: .Settings })
+            })
+            v.spacer("brand_gap", .Fill, .Fixed { pt: 8.0 })
+            studio_rule(mut v, p, "brand_rule")
+            let brand_st = v.style(ui.Style {
+                pad: ui.Insets { left: 6.0, top: 12.0, right: 6.0, bottom: 10.0 }
+            })
+            v.col("brand", ui.Box { style: brand_st, w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                studio_text(mut v, "name", "Gaffer", 13.0, ui.FACE_SEMIBOLD, p.ink)
+                studio_text(mut v, "version", "Version ${gaffer.core.VERSION}", 11.0, ui.FACE_REGULAR, p.tick)
+            })
+        })
+    })
+}
+
+fn studio_navigation(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    let page: StudioPage = s.studio.page
+    let scenes: u64 = s.desk.scene_previews.len()
+    studio_sheet(mut v, p, "navigation_sheet", "Studio", 300.0, |mut v| {
+        v.col("nav_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            rail_find(mut v, p)
+            v.spacer("nav_gap_a", .Fill, .Fixed { pt: 8.0 })
+            rail_pages(s, mut v, p)
+            v.spacer("nav_gap_b", .Fill, .Fixed { pt: 4.0 })
+            studio_rule(mut v, p, "nav_rule_a")
+            v.spacer("nav_gap_c", .Fill, .Fixed { pt: 4.0 })
+            rail_link(mut v, p, "nav_scenes", .Scenes, "Scenes", false, if scenes > 0u64 { "${scenes}" } else { "" }, false, false, .ToggleMoreCues)
+            v.spacer("nav_gap_d", .Fill, .Fixed { pt: 4.0 })
+            studio_rule(mut v, p, "nav_rule_b")
+            v.spacer("nav_gap_e", .Fill, .Fixed { pt: 4.0 })
+            rail_link(mut v, p, "nav_shortcuts", .Shortcuts, "Shortcuts", false, "/", false, true, .StudioPanel { panel: .Shortcuts })
+            rail_link(mut v, p, "nav_settings", .Settings, "Settings", page is .Settings, if std.os.macos() { "⌘," } else { "Ctrl ," }, false, true, .StudioPageTo { page: .Settings })
+        })
+    })
+}
+
+// Quick find view. Focus is requested by wiring `cmds.focus` for the `query` field when the sheet opens.
+
+priv fn quick_hint_key(mut v: ui.View<Msg>, p: Look, key: str, label: str) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.well)
+        border_w: 0.75
+        border: .Some(p.hairline)
+        corners: .Squircle
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 0.0)
+    })
+    let ts = v.style(ui.Style {
+        font: ui.Font.aligned(9.4, ui.FACE_TABULAR_MONO, .Center)
+        color: .Some(p.muted)
+    })
+    v.row(key, ui.Box { style: box_st, w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }, |mut v| {
+        v.text("k", label, ts)
+    })
+}
+
+priv fn quick_result_row(mut v: ui.View<Msg>, p: Look, title: str, detail: str, index: u64, active: bool) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(if active { p.selected_card } else { ui.Color.clear() })
+        hover_bg: .Some(if active {
+            tint_over(p.selected_card, p.ink, 0.06)
+        } else {
+            tint_over(p.deck, p.ink, 0.06)
+        })
+        pressed_bg: .Some(if active {
+            tint_over(p.selected_card, p.ink, 0.12)
+        } else {
+            tint_over(p.deck, p.ink, 0.12)
+        })
+        corners: .Squircle
+        radius: 6.0
+        focus_for: v.scope_id().child("result_${index}")
+    })
+    v.row(
+        "result_${index}",
+        ui.Box {
+            style: row_st
+            w: .Fill
+            h: .Fixed { pt: 27.0 }
+            gap: 8.0
+            align: .Center
+            pad: ui.Insets.xy(10.0, 0.0)
+        },
+        |mut v| {
+            let ts = v.style(ui.Style {
+                font: label_font(title, 12.6, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                color: .Some(p.ink)
+            })
+            v.text_box("title", title, .Fill, .Fixed { pt: 19.0 }, ts)
+            let ds = v.style(ui.Style {
+                font: ui.Font.aligned(10.6, ui.FACE_MEDIUM, .Right)
+                color: .Some(if active { p.accent_ink } else { p.muted })
+            })
+            v.text("detail", detail.clone(), ds)
+        },
+    )
+    v.on_click(.StudioChoose { index: index })
+    v.describe_click_label("${title} · ${detail}")
+}
+
+fn quick_range(choice: u64, total: u64) -> (u64, u64) {
+    let shown: u64 = std.num.min(7u64, total)
+    let current = if choice < total { choice } else { 0u64 }
+    let centered: u64 = if current > 3u64 { current - 3u64 } else { 0u64 }
+    let start: u64 = if shown > 0u64 && centered + shown > total { total - shown } else { centered }
+    (start, start + shown)
+}
+
+fn studio_find(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    let results: Vec<StudioResult> = studio_results(s)
+    let total: u64 = results.len()
+    let current = if s.studio.choice < total { s.studio.choice } else { 0u64 }
+    let (start, end) = quick_range(current, total)
+    studio_sheet(mut v, p, "quick_find_sheet", "Quick find", 470.0, |mut v| {
+        v.key(ui.KeyIn.Up, ui.Mods {}, .StudioMove { delta: -1i32 })
+        v.key(ui.KeyIn.Down, ui.Mods {}, .StudioMove { delta: 1i32 })
+        v.col("quick_body", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            let wrap_st = v.style(ui.Style {
+                bg: .Some(p.well)
+                border_w: 0.75
+                border: .Some(p.hairline)
+                corners: .Squircle
+                radius: 8.0
+                pad: ui.Insets.xy(9.0, 0.0)
+            })
+            v.row(
+                "query_row",
+                ui.Box { style: wrap_st, w: .Fill, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center },
+                |mut v| {
+                    desk_icon(mut v, "search", .Search, 14.0, 11.0, 2u8, p.muted)
+                    let fid = v.scope_id().child("query")
+                    let fs = v.style(ui.Style {
+                        font: label_font(s.studio.query.value, 12.8, ui.FACE_REGULAR)
+                        bg: .Some(ui.Color.clear())
+                        color: .Some(p.ink)
+                        border_w: 0.0
+                        border: .Some(ui.Color.clear())
+                        pad: ui.Insets.zero()
+                        focus_for: fid
+                    })
+                    v.text_field(
+                        "query",
+                        "Find a light, scene or action",
+                        s.studio.query,
+                        .{ style: fs, h: .Fixed { pt: 32.0 } },
+                        |move c| .StudioQuery { change: move c },
+                    )
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .StudioSubmit)
+                    v.on_key(ui.KeyIn.Up, ui.Mods {}, .StudioMove { delta: -1i32 })
+                    v.on_key(ui.KeyIn.Down, ui.Mods {}, .StudioMove { delta: 1i32 })
+                },
+            )
+            if total == 0u64 {
+                v.row("empty", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, justify: .Center }, |mut v| {
+                    let es = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                        color: .Some(p.muted)
+                    })
+                    v.text("text", "No matches. Try 1 60% 3200K.", es)
+                })
+            } else {
+                v.col("results", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    for ix in start..end {
+                        quick_result_row(mut v, p, results[ix].title, results[ix].detail, ix, ix == current)
+                    }
+                })
+            }
+            studio_rule(mut v, p, "hint_rule")
+            v.row("hint", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, gap: 5.0, align: .Center }, |mut v| {
+                quick_hint_key(mut v, p, "arrows", "↑ ↓")
+                studio_text(mut v, "navigate", "Navigate", 10.3, ui.FACE_MEDIUM, p.muted)
+                quick_hint_key(mut v, p, "enter", "↵")
+                studio_text(mut v, "select", "Select", 10.3, ui.FACE_MEDIUM, p.muted)
+                quick_hint_key(mut v, p, "escape", "Esc")
+                studio_text(mut v, "close", "Close", 10.3, ui.FACE_MEDIUM, p.muted)
+                v.space()
+                studio_text(mut v, "example", "Try 1 60% 3200K", 10.3, ui.FACE_REGULAR, p.muted)
+            })
+        })
+    })
+}

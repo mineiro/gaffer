@@ -1,0 +1,158 @@
+namespace gaffer.gui
+
+priv fn fader_target(id: str, trim: bool) -> SliderTarget {
+    if id.is_empty() {
+        .StudioMaster
+    } else if trim {
+        .GangFlag { id: id.clone() }
+    } else {
+        .LightBrightness { id: id.clone() }
+    }
+}
+
+/// D7 vertical fader: routes pointer y through the horizontal slider reducer's
+/// padded track so grab offset, tap-jump, Shift fine and Option trim stay shared.
+fn studio_fader(s: AppState, mut v: ui.View<Msg>, p: Look, id: str, width: f32, height: f32) {
+    let master: bool = id.is_empty()
+    let cap: u8 = s.studio.scale
+    let output: u8 = if s.blackout_active { 0u8 } else { s.studio.scale }
+    let tint: ui.Color = if p.dark {
+        ui.Color.from_rgb(0xFAFAFAu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xEFF4FFu32, 1.0)
+    }
+    let saved: Option<u8> = .None
+    let confirmed: Option<u8> = .None
+    let label: str = "Master brightness"
+    let enabled: bool = studio_editable(s)
+    if !master {
+        let .Some(ix) = find_light_index(s.desk, id) else { return }
+        let light = s.desk.lights[ix]
+        cap = light.state.brightness
+        output = studio_output(s, light)
+        tint = light_emitted_color(light)
+        label = "${light.name} brightness"
+        enabled = studio_editable(s) && light.online
+        if light.online {
+            match studio_saved(s, id) {
+                .Some(sw) => {
+                    if sw.brightness != cap {
+                        saved = .Some(sw.brightness)
+                    }
+                }
+                .None => {}
+            }
+            match light.reported {
+                .Some(rep) => {
+                    let want_on: bool = light.state.on && !s.blackout_active && s.studio.scale > 0u8 &&
+                        (s.studio.solo.is_empty() || s.studio.solo == id)
+                    let got: u8 = if rep.on { rep.brightness } else { 0u8 }
+                    if s.mode is .Live && (rep.on != want_on || got != output) {
+                        let raw: u32 = if rep.on && s.studio.scale > 0u8 {
+                            rep.brightness.to_u32() * 100u32 / s.studio.scale.to_u32()
+                        } else {
+                            0u32
+                        }
+                        let rb: u8 = std.num.clamp(raw, 0u32, 100u32).to_u8()
+                        if rb != cap {
+                            confirmed = .Some(rb)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let ratio: f32 = ui.clamp01(cap.to_f32() / 100.0)
+    let pct_val: f32 = ratio * 100.0
+    let pad: f32 = SLIDER_THUMB_R + 3.0
+    let input_w: f32 = height - 20.0 + 2.0 * pad
+    let input_top: f32 = pad + height - 10.0
+    let drag_active: bool = s.drag.active
+    let trim_active: bool = s.studio.trim
+    let fid: str = id.clone()
+    let key: str = if master { "master_fader" } else { "fader_${id}" }
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }, |mut v| {
+        let size = ui.Size { w: width, h: height }
+        v.canvas_static("well", size, |mut c| {
+            paint_meter_well(mut c, p, width, height)
+        })
+        for layer in 0..4u64 {
+            if layer.to_f32() * 128.0 < height - 20.0 {
+                v.canvas_static("dots_${layer}", size, |mut c| {
+                    paint_meter_dots(mut c, width, height, output, tint, layer)
+                })
+            }
+        }
+        v.canvas_static("cap", size, |mut c| {
+            paint_meter_cap(mut c, p, width, height, cap, output, tint, saved, confirmed)
+        })
+        let hit_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+            color: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+            focus_for: v.scope_id().child("hit")
+        })
+        v.button_box("hit", label, .Fill, .Fill, hit_st, .StudioSelect { id: id.clone() })
+        v.describe(if enabled { 0u8 } else { ui.DISABLED }, "${cap}%")
+        v.describe_click_label(label)
+        v.describe_range(pct_val, 0.0, 100.0, true, true)
+        if enabled {
+            v.on_key(.Up, ui.Mods {}, .SliderWheel { target: fader_target(id, false), delta_steps: 1 })
+            v.on_key(.Down, ui.Mods {}, .SliderWheel { target: fader_target(id, false), delta_steps: -1 })
+            v.on_key(.PageUp, ui.Mods {}, .SliderWheel { target: fader_target(id, false), delta_steps: 10 })
+            v.on_key(.PageDown, ui.Mods {}, .SliderWheel { target: fader_target(id, false), delta_steps: -10 })
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                match ev.kind {
+                    .Down { button: .Left, .. } => {
+                        .Send(.SliderDown {
+                            target: fader_target(fid, ev.mods.opt),
+                            x: input_top - ev.y,
+                            width: input_w,
+                            current_ratio: ratio,
+                            shift: ev.mods.shift,
+                            row: .None,
+                        })
+                    }
+                    .Move => {
+                        if drag_active {
+                            .Send(.SliderMove {
+                                target: fader_target(fid, trim_active),
+                                x: input_top - ev.y,
+                                width: input_w,
+                                shift: ev.mods.shift,
+                            })
+                        } else {
+                            .Pass
+                        }
+                    }
+                    .Up { button: .Left } => {
+                        if drag_active {
+                            .Send(.SliderUp)
+                        } else {
+                            .Pass
+                        }
+                    }
+                    .Cancel => {
+                        if drag_active {
+                            .Send(.SliderCancel)
+                        } else {
+                            .Pass
+                        }
+                    }
+                    .Wheel { dy, .. } => {
+                        if dy.abs() > 0.01 {
+                            let step: i32 = if dy < 0.0 { 1i32 } else { -1i32 }
+                            .Send(.SliderWheel {
+                                target: fader_target(fid, ev.mods.opt),
+                                delta_steps: step,
+                            })
+                        } else {
+                            .Pass
+                        }
+                    }
+                    _ => .Pass,
+                }
+            })
+        }
+    })
+}

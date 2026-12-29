@@ -90,7 +90,7 @@ pub fn Plan.of(cols: u16, rows: u16) -> Plan {
 // ---------------------------------------------------------------------------
 // Small presentation helpers
 
-priv fn status_label(status: ConnStatus) -> str {
+fn status_label(status: ConnStatus) -> str {
     match status {
         .Connected => "CONNECTED",
         .Demo => "DEMO",
@@ -326,7 +326,7 @@ priv fn fit_h(vh: u16, want: u16) -> u16 {
     if want > max_h { max_h } else { want }
 }
 
-priv fn first_visible_row(total: u64, selected: u64, view_rows: u64) -> u64 {
+fn first_visible_row(total: u64, selected: u64, view_rows: u64) -> u64 {
     if total <= view_rows {
         return 0
     }
@@ -338,7 +338,7 @@ priv fn first_visible_row(total: u64, selected: u64, view_rows: u64) -> u64 {
 // ---------------------------------------------------------------------------
 // Clickable pieces
 
-priv fn draw_btn(
+fn draw_btn(
     mut v: tui.View<Msg>,
     key: str,
     label: str,
@@ -450,6 +450,11 @@ priv fn draw_header(mut v: tui.View<Msg>, state: AppState, th: tui.Theme) {
             }
             v.badge("BLACKOUT", st)
         }
+        if state.desk.output_active() {
+            v.badge("Master ${state.desk.master_scale}%", badge_style)
+            if !state.desk.solo_id.is_empty() { v.badge("SOLO", badge_style) }
+            v.text("X reset output", foreground: th.quiet.foreground)
+        }
         if state.toast.is_empty() {
             v.spacer(.Fill, .fixed(1))
         } else {
@@ -466,12 +471,8 @@ priv fn draw_header(mut v: tui.View<Msg>, state: AppState, th: tui.Theme) {
 }
 
 priv fn scene_preview_for(desk: gaffer.ipc.DeskSnapshot, name: str) -> Option<gaffer.ipc.ScenePreview> {
-    for i in 0..desk.scene_previews.len() {
-        if desk.scene_previews[i].name == name {
-            return .Some(desk.scene_previews[i].clone())
-        }
-    }
-    .None
+    let .Some(i) = preview_index(desk, name) else { return .None }
+    .Some(desk.scene_previews[i].clone())
 }
 
 priv fn swatch_glyph(on: bool, brightness: u8) -> str {
@@ -527,6 +528,8 @@ priv fn draw_cue_strip(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, pla
             }
             let warn_st: tui.Style = .{ foreground: th.warn.foreground, bold: true }
             let mut_stop: bool = false
+            let compare = "[v] Compare"
+            let reserved = cells(compare) + 2
             for i in 0..count {
                 if mut_stop {
                     break
@@ -549,7 +552,7 @@ priv fn draw_cue_strip(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, pla
                 let cue_w: u64 = cells(key) + 1 + sw_n + 1 + cells(name)
                     + (if active { 2 } else { 0 }) + (if drifted { 2 } else { 0 })
                 let sep_w: u64 = if used > 0 { 2 } else { 0 }
-                if used + sep_w + cue_w > inner {
+                if used + sep_w + cue_w + reserved > inner {
                     mut_stop = true
                     break
                 }
@@ -583,13 +586,17 @@ priv fn draw_cue_strip(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, pla
             let manage: str = "[s] Manage"
             let mw: u64 = cells(manage)
             let sep: u64 = if used > 0 { 2 } else { 0 }
-            if used + sep + mw <= inner {
+            if used + sep + mw + reserved <= inner {
                 if used > 0 {
                     v.span("  ", quiet_st)
                 }
                 v.span("[s]", key_st)
                 v.span(" Manage", quiet_st)
+                used += sep + mw
             }
+            if used > 0 { v.span("  ", quiet_st) }
+            v.span("[v]", key_st)
+            v.span(" Compare", quiet_st)
         }
     }
 }
@@ -1270,6 +1277,11 @@ priv fn draw_inspector(
         background: th.sunken,
         padding: .x(1),
     ) { v =>
+        if state.pixels && state.modal is .None && state.desk.lights.len() > 0 {
+            let height = std.num.min<u16>(12, std.num.min<u16>(v.height() / 4, v.width() / 14))
+            v.box_keyed("mix_image", width: .Fill, height: .fixed(height)) { _ => }
+            v.text("Simulated mix", width: .Fill, align: .Center, foreground: th.quiet.foreground)
+        }
         v.scroll("inspector_scroll", width: .Fill, height: .Fill, scrollbar: false) { v =>
             v.col_keyed("inspector_body", width: .Fill, height: .Hug, gap: 0) { v =>
                 draw_inspector_body(mut v, state, th)
@@ -1362,6 +1374,7 @@ priv fn draw_scenes_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, 
             )
             v.row_keyed("scene_buttons", width: .Fill, height: .fixed(1), gap: 1) { v =>
                 draw_btn(mut v, "btn_scene_apply", "Apply", Msg.SceneApply, true, th)
+                draw_btn(mut v, "btn_scene_compare", "Tab Compare", Msg.OpenCompare, false, th)
                 draw_btn(mut v, "btn_scene_save", "Save", Msg.SceneSave, false, th)
                 draw_danger_btn(mut v, "btn_scene_delete", "Delete", Msg.SceneDelete, th)
                 draw_btn(mut v, "btn_scene_close", "Close", Msg.CloseModal, false, th)
@@ -1881,10 +1894,11 @@ priv fn draw_help_modal(mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
             v.text("BRIGHTNESS & COLOR", foreground: th.accent.foreground, bold: true)
             v.text("  ←/→, h/l ±5% · H/L or Shift+←/→ ±1% · Alt+←/→ solo trim", foreground: th.text.foreground, width: .Fill, cut: .Right)
             v.text("  a solo-trim mode · [ ] kelvin ±100K (HSV hue ±15°) · { } sat ±10%", foreground: th.text.foreground, width: .Fill, cut: .Right)
-            v.text("  c CCT/HSV · i identify · B blackout · u undo · r rescan", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  c CCT/HSV · i identify · B blackout · X reset output · u undo · r rescan", foreground: th.text.foreground, width: .Fill, cut: .Right)
             v.text("CUES & PANELS", foreground: th.accent.foreground, bold: true)
-            v.text("  F1–F9 instant cue recall · s scenes · o Hand · g gangs", foreground: th.text.foreground, width: .Fill, cut: .Right)
-            v.text("  Tab inspector · A add device · / filter · ? help", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  F1–F9 instant cue recall · v compare (read-only) · s scenes", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  Compare: ←/→ scene · ↑/↓ light · w wipe · , / . move split", foreground: th.text.foreground, width: .Fill, cut: .Right)
+            v.text("  Tab inspector · o Hand · g gangs · A add device · / filter · ? help", foreground: th.text.foreground, width: .Fill, cut: .Right)
             v.text("  Esc closes a modal or clears the filter · q / Ctrl-C quits", foreground: th.text.foreground, width: .Fill, cut: .Right)
             v.text("MOUSE", foreground: th.accent.foreground, bold: true)
             v.text("  Click any light row to select it; click on-screen buttons to act.", foreground: th.text.foreground, width: .Fill, cut: .Right)
@@ -1902,7 +1916,7 @@ priv fn draw_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme) {
         .Gang => draw_gang_modal(mut v, state, th, vw, vh),
         .AddDevice => draw_add_modal(mut v, state, th, vw, vh),
         .Help => draw_help_modal(mut v, th, vw, vh),
-        .None => ()
+        .Compare | .None => ()
     }
 }
 
@@ -1916,6 +1930,10 @@ pub fn draw(state: AppState, mut v: tui.View<Msg>) {
     let vw: u16 = v.width()
     let vh: u16 = v.height()
     let plan: Plan = Plan.of(vw, vh)
+    if state.modal is .Compare {
+        draw_compare(mut v, state, th, plan)
+        return
+    }
     if plan.too_small {
         v.col_keyed(
             "too_small",

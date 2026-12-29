@@ -1,0 +1,344 @@
+namespace gaffer.gui
+
+test "Studio sheet focuses Apply, cycles past the backdrop, restores its trigger and supports Return" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096u64, 1100.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let opener = ui.key("root").child("studio").child("desk").child("preview").child("labels").child("lower").child("balance")
+    w.input_with(mut s, .Focus { id: opener }, draw, step_msg)
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("balance_sheet").child("center").child("center_row").child("panel")
+    let apply = panel.child("body_scroll").child("body").child("actions").child("apply")
+    assert s.open_panel is .Balance && w.focused() == apply
+    let .Some(rect) = w.rect_of(panel) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + 20.0
+    w.input_with(mut s, .Down { x, y }, draw, step_msg)
+    w.input_with(mut s, .Up { x, y }, draw, step_msg)
+    assert s.open_panel is .Balance
+    w.input_with(mut s, .Focus { id: apply }, draw, step_msg)
+    w.input_with(mut s, .Key { key: .Tab }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.focused() == panel.child("head").child("close")
+    w.input_with(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } }, draw, step_msg)
+    assert w.focused() == apply
+    w.input_with(mut s, .Key { key: .Char { ch: 98 } }, draw, step_msg)
+    assert !s.blackout_active
+    w.input_with(mut s, .Key { key: .Escape }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.open_panel is .None && w.focused() == opener
+    assert s.desk.lights[1].state.brightness == 55
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    assert s.open_panel is .None && s.desk.lights[1].state.brightness == 39
+    ui.dispatch_with(mut w, mut s, .StudioColor { id: s.desk.lights[3].id.clone() }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !w.focused().is_none() && s.open_panel is .Color
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    assert s.open_panel is .None
+}
+
+test "Studio Add IP cancels consistently and accepts Return from each field" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096u64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let body = ui.key("root").child("add_sheet").child("center").child("center_row").child("panel").child("body_scroll").child("body")
+    for i in 0..4u64 {
+        ui.dispatch_with(mut w, mut s, .OpenAddDevice, draw, step_msg)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused() == body.child("addr").child("ip_wrap").child("add_ip")
+        w.input_with(mut s, .Commit { text: "192.0.2.${i}" }, draw, step_msg)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        if i == 0 {
+            w.input_with(mut s, .Key { key: .Escape }, draw, step_msg)
+        } else {
+            for j in 1..i {
+                w.input_with(mut s, .Key { key: .Tab }, draw, step_msg)
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+                if j == 1 { assert w.focused() == body.child("addr").child("port_wrap").child("add_port") }
+                if j == 2 { assert w.focused() == body.child("add_name") }
+            }
+            w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.open_panel is .None && s.add_ip.value.is_empty()
+        assert s.desk.lights.len() == 5 + i
+    }
+}
+
+test "Studio deleting a scene requires an explicit second action and defaults to cancel" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.mode = .Live
+    let w = ui.Scene.open<Msg>(4096u64, 960.0, 670.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .ToggleMoreCues, draw, step_msg)
+    let del = ui.key("root").child("scenes_sheet").child("center").child("center_row").child("panel")
+        .child("body_scroll").child("body").child("scene_0").child("delete")
+    for confirm in [false, true] {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let .Some(rect) = w.rect_of(del) else { assert false; return }
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        w.input_with(mut s, .Down { x, y }, draw, step_msg)
+        w.input_with(mut s, .Up { x, y }, draw, step_msg)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.open_panel is .ConfirmDelete && s.delete_name == "Interview" && s.pending_cmds.is_empty()
+        let actions = ui.key("root").child("delete_sheet").child("center").child("center_row").child("panel")
+            .child("body_scroll").child("body").child("actions")
+        assert w.focused() == actions.child("cancel")
+        if confirm { w.input_with(mut s, .Key { key: .Tab }, draw, step_msg) }
+        w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+        assert s.open_panel is .MoreCues && s.delete_name.is_empty()
+        if !confirm { assert s.pending_cmds.is_empty() }
+    }
+    assert s.pending_cmds.len() == 1 && s.pending_cmds[0] == UiCommand.DeleteScene { name: "Interview" }
+}
+
+test "Studio blocks legacy scene writes and recall while Classic retains the v1 commands" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.mode = .Live
+    s.desk.protocol_version = 1
+    s.desk.lights[1].online = false
+    s.scene_name.set("booth")
+    reduce(mut s, .SaveScene)
+    reduce(mut s, .UpdateActiveCue)
+    reduce(mut s, .ApplyScene { name: "Interview" })
+    assert apply_menu_action(mut s, 1000)
+    assert s.pending_cmds.is_empty() && s.toast.contains("gafferd")
+    reduce(mut s, .StudioClassic)
+    assert !s.studio.enabled && s.pending_layout == .Some(false)
+    reduce(mut s, .ApplyScene { name: "Interview" })
+    assert s.pending_cmds[0] == UiCommand.ApplyScene { name: "Interview" }
+    s.desk.protocol_version = 2
+    s.desk.master_scale = 50
+    s.desk.blackout = true
+    s.blackout_active = true
+    reduce(mut s, .ResetOutput)
+    assert s.pending_cmds[1] is .ResetOutput
+    reduce(mut s, .StudioClassic)
+    assert s.studio.enabled && s.pending_layout == .Some(true)
+    reduce(mut s, .ApplyScene { name: "Interview" })
+    assert s.pending_cmds[2] == UiCommand.ApplySceneOnline { name: "Interview" }
+    reduce(mut s, .StudioClassic)
+    assert !s.studio.enabled && s.blackout_active && s.pending_cmds.len() == 3
+    assert s.pending_cmds[2] == UiCommand.ApplySceneOnline { name: "Interview" }
+}
+
+test "Studio native menu requests focus the new sheet before the first typed character" {
+    provide { ui.WindowHost } {
+        let s = AppState.for_demo(false)
+        s.studio.enabled = true
+        let cache = StudyCache {}
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>()
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+        assert next_gui(mut r, mut s, mut cache)
+        if !std.os.macos() && r.has_open_error(DeskWin.Main) { return }
+        for i in 0..3u64 {
+            if i > 0 {
+                if !std.os.macos() { break }
+                if i == 2 {
+                    assert r.send(mut s, DeskWin.Main, .ToggleMiniDesk, update)
+                    assert next_gui(mut r, mut s, mut cache)
+                }
+                assert r.send(mut s, DeskWin.Main, .CloseMain, update)
+                assert next_gui(mut r, mut s, mut cache)
+                assert !s.show_main && r.is_open(DeskWin.Main) == (i == 1)
+            }
+            let act = if i == 1 { 3i32 } else { 6i32 }
+            assert apply_menu_action(mut s, act)
+            if !r.is_open(DeskWin.Main) {
+                r.invalidate_all()
+                assert next_gui(mut r, mut s, mut cache)
+            }
+            let h = r.window_handle(DeskWin.Main)
+            assert r.send(mut s, DeskWin.Main, .FocusPanel, update)
+            r.invalidate_all()
+            let _ = ui.WindowHost.post_event(h, ui.engine.EV_TEXT.to_u64(), 0u64, 0i64, 49i64)
+            assert next_gui(mut r, mut s, mut cache)
+            if act == 6 { assert s.scene_name.value == "1" }
+            else { assert s.add_ip.value == "1" }
+            assert r.send(mut s, DeskWin.Main, .ClosePanel, update)
+            assert next_gui(mut r, mut s, mut cache)
+        }
+    }
+}
+
+test "switching from Classic retains the Main window, output state and Studio keyboard controls" {
+    provide { ui.WindowHost } {
+        let s = AppState.for_demo(false)
+        s.mode = .Live
+        let mix = s.desk.clone()
+        mix.master_scale = 45
+        mix.solo_id = mix.lights[0].id.clone()
+        mix.blackout = true
+        studio_accept(mut s, move mix)
+        assert mini_hint(s) == "Blackout · Master 45% · Solo: Key Left"
+        let cache = StudyCache {}
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>()
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+        assert next_gui(mut r, mut s, mut cache)
+        if !std.os.macos() && r.has_open_error(DeskWin.Main) { return }
+        let h = r.window_handle(DeskWin.Main)
+        let capacity = window_spec(s).capacity
+        assert r.send(mut s, DeskWin.Main, .StudioClassic, update)
+        assert next_gui(mut r, mut s, mut cache)
+        assert s.studio.enabled && r.window_handle(DeskWin.Main) == h
+        assert window_spec(s).capacity == capacity
+        assert window_spec(s).kind is .Standard { min: .Some(size), .. } && size == ui.app.Size.new(640.0, 480.0)
+        assert s.blackout_active && s.studio.scale == 45 && s.studio.solo == s.desk.lights[0].id
+        let _ = ui.WindowHost.post_event(h, ui.engine.EV_KEY.to_u64(), 1u64, 107i64, 0i64)
+        assert next_gui(mut r, mut s, mut cache)
+        assert s.open_panel is .QuickFind
+        s.studio.query.set("reset output")
+        assert studio_results(s).len() == 1
+        studio_choose(mut s, 0u64)
+        assert s.pending_cmds.len() == 1 && s.pending_cmds[0] is .ResetOutput
+        assert r.send(mut s, DeskWin.Main, .StudioClassic, update)
+        assert next_gui(mut r, mut s, mut cache)
+        assert !s.studio.enabled && r.window_handle(DeskWin.Main) == h
+        assert window_spec(s).kind is .Standard { min: .Some(minimum), .. } && minimum == ui.app.Size.new(820.0, 520.0)
+    }
+}
+
+test "Classic counts light after shared output while its power switches retain the mix" {
+    let s = AppState.for_demo(false)
+    s.mode = .Live
+    let mix = s.desk.clone()
+    mix.master_scale = 50
+    mix.solo_id = mix.lights[0].id.clone()
+    studio_accept(mut s, mix.clone())
+    assert rig_lit_text(s) == "1 of 5 lit" && lit_count(s.desk) == 4
+    mix.blackout = true
+    studio_accept(mut s, mix.clone())
+    assert rig_lit_text(s) == "Blackout" && output_count(s) == 0
+    mix.blackout = false
+    mix.master_scale = 0
+    studio_accept(mut s, move mix)
+    assert rig_lit_text(s) == "0% out" && lit_count(s.desk) == 4
+    reduce(mut s, .ToggleMasterPower)
+    assert lit_count(s.desk) == 0 && rig_lit_text(s) == "All off"
+}
+
+test "Devices distinguishes connectivity, saved power and masked output" {
+    let s = AppState.for_demo(false)
+    let key = s.desk.lights[0].clone()
+    let fill = s.desk.lights[1].clone()
+    let mini = s.desk.lights[2].clone()
+    assert device_status(s, key) == "On" && device_status(s, mini) == "Off"
+    s.studio.solo = key.id.clone()
+    s.studio.scale = 50
+    assert device_status(s, key) == "39% out" && device_status(s, fill) == "Muted"
+    s.studio.scale = 0
+    assert device_status(s, key) == "0% out"
+    s.blackout_active = true
+    assert device_status(s, key) == "Blackout" && device_status(s, fill) == "Blackout"
+    assert device_status(s, mini) == "Off"
+    assert lit_count(s.desk) == 4 && output_count(s) == 0
+    s.desk.lights[0].online = false
+    assert device_status(s, s.desk.lights[0]) == "Offline"
+    s.mode = .Offline
+    assert device_status(s, fill) == "Cached"
+}
+
+test "the compact inspector keeps its selected channel on screen" {
+    let s = AppState.for_demo(true)
+    s.studio.enabled = true
+    let id = s.desk.lights[3].id.clone()
+    reduce(mut s, .ToggleInspectorFor { id: id.clone() })
+    let w = ui.Scene.open<Msg>(4096u64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let body = ui.key("root").child("studio").child("desk").child("bank").child("bank_body")
+    assert w.rect_of(body.child("lights_page").child("strip_3").child("strip_${id}")).is_some()
+    reduce(mut s, .StudioSolo { id })
+    reduce(mut s, .ToggleBlackout)
+    studio_layout_clean(s, 640.0, 480.0)
+}
+
+test "Studio sheets dismiss on backdrop clicks and clear input even with validation messages" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096u64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .OpenAddDevice, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    assert s.open_panel is .AddDevice && !s.toast.is_empty()
+    w.input_with(mut s, .Commit { text: "192.0.2.8" }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.add_ip.value == "192.0.2.8"
+    w.input_with(mut s, .Down { x: 10.0, y: 160.0 }, draw, step_msg)
+    w.input_with(mut s, .Up { x: 10.0, y: 160.0 }, draw, step_msg)
+    assert s.open_panel is .None && s.desk.lights.len() == 5 && s.add_ip.value.is_empty()
+}
+
+test "Studio window close dismisses a sheet then leaves the macOS menu host available for reopen and Quit" {
+    if !std.os.macos() { return }
+    provide { ui.WindowHost } {
+        let s = AppState.for_demo(false)
+        s.studio.enabled = true
+        let cache = StudyCache {}
+        let r = ui.app.Runner.open_headless<DeskWin, Msg>()
+        defer r.close()
+        r.set_idle_wait_ms(0u64)
+        assert next_gui(mut r, mut s, mut cache)
+        let h = r.window_handle(DeskWin.Main)
+        assert r.send(mut s, DeskWin.Main, .StudioPanel { panel: .Balance }, update)
+        for hide in [false, true] {
+            let _ = ui.WindowHost.post_event(h, ui.engine.EV_QUIT.to_u64(), 0u64, 0i64, 0i64)
+            assert next_gui(mut r, mut s, mut cache)
+            assert next_gui(mut r, mut s, mut cache)
+            assert s.show_main != hide && s.open_panel is .None && r.window_handle(DeskWin.Main) == h
+            assert window_spec(s).kind is .Standard { visible, .. } && visible != hide
+        }
+        assert apply_menu_action(mut s, 13)
+        assert next_gui(mut r, mut s, mut cache) && s.show_main
+        assert r.send(mut s, DeskWin.Main, .ToggleMiniDesk, update)
+        assert next_gui(mut r, mut s, mut cache)
+        assert r.send(mut s, DeskWin.Main, .CloseMain, update)
+        assert next_gui(mut r, mut s, mut cache) && !s.show_main && s.show_mini
+        assert apply_menu_action(mut s, 13)
+        assert next_gui(mut r, mut s, mut cache) && s.show_main && s.show_mini
+        assert apply_menu_action(mut s, 15) && s.want_quit
+        r.request_quit()
+        assert !next_gui(mut r, mut s, mut cache)
+    }
+}
+
+test "Studio layout preference survives restart without writing daemon settings" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/studio")
+        assert layout_directory() == "/home/studio/.config/gaffer"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/custom")
+        assert layout_directory() == "/custom/gaffer"
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gaffer-gui-layout")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let prefs = dir.join("gaffer")?
+        assert load_layout(prefs)
+        assert store_layout(prefs, false) && !load_layout(prefs)
+        assert parse_args(["--studio"]).layout == .Some(true)
+        assert parse_args(["--classic"]).layout == .Some(false)
+        assert parse_args([]).layout.is_none()
+        assert store_layout(prefs, true) && load_layout(prefs)
+        assert std.sys.Fs.list(prefs)?.len() == 1
+    }
+}

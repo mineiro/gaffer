@@ -283,6 +283,11 @@ pub fn Client.get_desk(mut c: Client, include_hidden: bool) -> DeskSnapshot need
     expect_desk(move payload)?
 }
 
+pub fn Client.reset_output(mut c: Client) -> DeskSnapshot needs { std.sys.Net } fails { IpcError } {
+    let payload = Client.call(mut c, .ResetOutput)?
+    expect_desk(move payload)?
+}
+
 pub fn Client.get_light(mut c: Client, selector: str) -> LightView needs { std.sys.Net } fails { IpcError } {
     let payload: ResponsePayload = Client.call(mut c, .GetLight { selector: selector.clone() })?
     expect_light(move payload)?

@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "gaffer.core" }
         Dep { name: "gaffer.ipc", caps: [.Env, .Fs, .Net, .Clock, .Process] }
+        Dep { name: "motion", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]

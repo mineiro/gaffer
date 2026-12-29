@@ -304,15 +304,64 @@ priv fn make_config_snapshot(
     c
 }
 
-fn save_config(mut s: RuntimeState) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn persist_config(mut s: RuntimeState) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if s.cfg_path.is_empty() {
-        return
+        return true
     }
     let c = make_config_snapshot(s.world, s.loaded, s.cfg_path, s.cfg_healthy, s.cfg_existed)
     let ok = Config.save_if_healthy(c)
     if ok {
         s.tops_dirty = false
     }
+    ok
+}
+
+fn save_config(mut s: RuntimeState) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = persist_config(mut s)
+}
+
+@derive(Copy)
+priv enum SceneEdit {
+    Save
+    SaveOnline { update: bool }
+    Delete
+}
+
+// A scene edit is only visible to subscribers after its atomic write succeeds.
+priv fn edit_scene(
+    mut s: RuntimeState,
+    id: u64,
+    name: str,
+    edit: SceneEdit
+) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio } {
+    let valid = if edit is .Delete { name.clone() } else {
+        match gaffer.core.text.validate_scene_name(name) {
+            .Ok(v) => v,
+            .Err(msg) => return err_result(id, msg)
+        }
+    }
+    let scenes = s.world.scenes.clone()
+    let active = s.world.last_scene.clone()
+    let active_rev = s.world.last_scene_revision
+    let rev = s.world.revision
+    match edit {
+        .Save => s.world.save_scene(valid),
+        .SaveOnline { update } => match s.world.online_scene(valid, update) {
+            .Ok(scene) => s.world.store_scene(valid, scene),
+            .Err(msg) => return err_result(id, msg)
+        },
+        .Delete => {
+            if !s.world.forget_scene(valid) { return err_result(id, "no scene named ${name}") }
+        }
+    }
+    if !persist_config(mut s) {
+        s.world.scenes = move scenes
+        s.world.last_scene = move active
+        s.world.last_scene_revision = active_rev
+        s.world.revision = rev
+        return err_result(id, "Scene unchanged. Check config.toml and its write permissions.")
+    }
+    ok_result(id, gaffer.ipc.ResponsePayload.Unit)
 }
 
 fn remember_asked(mut s: RuntimeState, asked: [str], now_ns: u64) -> Vec<str> {
@@ -347,6 +396,7 @@ fn flush_dirty(mut s: RuntimeState, now_ns: u64, jobs: std.sync.Channel<WorkerJo
         let addr = s.world.lights[i].endpoint.ip.clone()
         let port = s.world.lights[i].endpoint.port
         let caps = s.world.lights[i].caps.clone()
+        s.world.lights[i].push_pending = true
         enqueue_job(jobs, WorkerJob.PutState {
             id: p.id.clone(),
             addr: addr,
@@ -389,7 +439,11 @@ fn refresh_one(mut s: RuntimeState, id: str, jobs: std.sync.Channel<WorkerJob>) 
     let seq = s.world.lights[i].pushes
     let need_info = !s.world.lights[i].info_fetched
     let need_settings = s.world.lights[i].settings.is_none()
-    enqueue_job(jobs, WorkerJob.GetState { id: id.clone(), addr: addr.clone(), port: port, seq: seq })
+    // PUT returns the fixture state. A concurrent GET with the same sequence
+    // could arrive later with the old level and undo a successful write.
+    if !s.world.lights[i].push_pending {
+        enqueue_job(jobs, WorkerJob.GetState { id: id.clone(), addr: addr.clone(), port: port, seq: seq })
+    }
     if need_info {
         enqueue_job(jobs, WorkerJob.GetInfo { id: id.clone(), addr: addr.clone(), port: port })
     }
@@ -477,10 +531,11 @@ fn handle_reply(mut s: RuntimeState, move reply: WorkerReply, now_ns: u64, jobs:
             let idx_opt = s.world.find(id)
             let .Some(idx) = idx_opt else { return }
             let stale = seq != s.world.lights[idx].pushes
+            if pushed && !stale { s.world.lights[idx].push_pending = false }
             let old_kelvin = s.world.lights[idx].desired.kelvin
             if ok {
                 let recovered = s.world.hear_partial(id, partial, stale, now_ns)
-                if pushed {
+                if pushed && !stale {
                     s.world.on_push_ok(id)
                 }
                 let new_kelvin = s.world.lights[idx].desired.kelvin
@@ -497,7 +552,7 @@ fn handle_reply(mut s: RuntimeState, move reply: WorkerReply, now_ns: u64, jobs:
                         enqueue_job(jobs, WorkerJob.GetBattery { id: id.clone(), addr: addr, port: port })
                     }
                 }
-            } else {
+            } else if !stale {
                 if pushed {
                     s.world.on_push_error(id, error, now_ns)
                 } else {
@@ -875,6 +930,23 @@ fn first_selected(s: RuntimeState, selector: str) -> Option<str> {
     }
 }
 
+fn history_result(
+    mut s: RuntimeState,
+    id: u64,
+    redo: bool,
+    now_ns: u64,
+    jobs: std.sync.Channel<WorkerJob>
+) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio } {
+    let links = s.world.links.clone()
+    let entry = if redo { s.world.redo(now_ns) } else { s.world.back(now_ns) }
+    let moved = entry.is_some()
+    if move entry is .Some(changes) {
+        plan_moves(mut s, ids_of(changes), now_ns, true, jobs)
+        if links != s.world.links { save_config(mut s) }
+    }
+    ok_result(id, gaffer.ipc.ResponsePayload.BackResult { moved, desk: snapshot(s, true) })
+}
+
 fn handle_request(
     mut s: RuntimeState,
     id: u64,
@@ -882,6 +954,7 @@ fn handle_request(
     now_ns: u64,
     jobs: std.sync.Channel<WorkerJob>
 ) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio } {
+    let online_only = req is .ApplySceneOnline { .. }
     match move req {
         .Ping => ok_result(id, gaffer.ipc.ResponsePayload.Pong),
         .GetVersion => ok_result(id, version_payload(s)),
@@ -982,10 +1055,13 @@ fn handle_request(
             if members.len() < 2u64 {
                 return err_result(id, "link needs at least two matching lights")
             }
+            let before = s.world.capture_scene()
             let ganged = s.world.link(members)
             if ganged.len() < 2u64 {
                 return err_result(id, "link needs at least two present lights")
             }
+            s.world.last_move_ns = .None
+            remember(mut s.world, before, now_ns, true)
             if mirror {
                 let changes = s.world.set_link_mode(ganged[0u64].clone(), .Mirror, now_ns)
                 let asked = ids_of(changes)
@@ -997,6 +1073,7 @@ fn handle_request(
         },
         .Unlink { selector } => {
             let ids = s.world.selected_ids(selector)
+            let before = s.world.capture_scene()
             let touched = false
             for lid in ids {
                 let affected = s.world.unlink(lid)
@@ -1005,6 +1082,8 @@ fn handle_request(
                 }
             }
             if touched {
+                s.world.last_move_ns = .None
+                remember(mut s.world, before, now_ns, true)
                 save_config(mut s)
             }
             let desk = snapshot(s, true)
@@ -1053,48 +1132,44 @@ fn handle_request(
                 .None => err_result(id, "no light matches ${selector}")
             }
         },
-        .SaveScene { name } => {
-            let valid = match gaffer.core.text.validate_scene_name(name) {
-                .Ok(v) => v,
-                .Err(msg) => return err_result(id, msg)
-            }
-            s.world.save_scene(valid)
-            save_config(mut s)
-            ok_result(id, gaffer.ipc.ResponsePayload.Unit)
-        },
-        .ApplyScene { name } => {
-            match s.world.apply_saved_scene(name, now_ns) {
-                .Some(changes) => {
-                    let asked = ids_of(changes)
-                    plan_moves(mut s, asked, now_ns, true, jobs)
-                    let desk = snapshot(s, true)
-                    ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
-                },
-                .None => err_result(id, "no scene named ${name}")
-            }
-        },
-        .DeleteScene { name } => {
-            if s.world.forget_scene(name) {
-                save_config(mut s)
-                ok_result(id, gaffer.ipc.ResponsePayload.Unit)
-            } else {
-                err_result(id, "no scene named ${name}")
-            }
-        },
-        .Back => {
-            match s.world.back(now_ns) {
-                .Some(changes) => {
-                    let asked = ids_of(changes)
-                    plan_moves(mut s, asked, now_ns, true, jobs)
-                    let desk = snapshot(s, true)
-                    ok_result(id, gaffer.ipc.ResponsePayload.BackResult { moved: true, desk: desk })
-                },
-                .None => {
-                    let desk = snapshot(s, true)
-                    ok_result(id, gaffer.ipc.ResponsePayload.BackResult { moved: false, desk: desk })
+        .SaveScene { name } => edit_scene(mut s, id, name, .Save),
+        .SaveSceneOnline { name, update } => edit_scene(mut s, id, name, .SaveOnline { update }),
+        .ApplyScene { name } | .ApplySceneOnline { name } => {
+            let links = s.world.links.clone()
+            let changes = if online_only {
+                match s.world.recall_online(name, now_ns) {
+                    .Ok(changes) => changes,
+                    .Err(msg) => return err_result(id, msg)
                 }
+            } else {
+                let .Some(changes) = s.world.apply_saved_scene(name, now_ns) else {
+                    return err_result(id, "no scene named ${name}")
+                }
+                changes
             }
+            let asked = ids_of(changes)
+            plan_moves(mut s, asked, now_ns, true, jobs)
+            if links != s.world.links { save_config(mut s) }
+            let desk = snapshot(s, true)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
         },
+        .DeleteScene { name } => edit_scene(mut s, id, name, .Delete),
+        .ResetOutput => {
+            s.world.reset_output(now_ns)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: snapshot(s, true) })
+        },
+        .SetBlackout { on } => {
+            s.world.set_blackout(on, now_ns)
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: snapshot(s, true) })
+        },
+        .SetOutput { scale, solo } => {
+            if !s.world.set_output(scale, solo, now_ns) {
+                return err_result(id, "invalid master level or solo light")
+            }
+            ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: snapshot(s, true) })
+        },
+        .Back => history_result(mut s, id, false, now_ns, jobs),
+        .Redo => history_result(mut s, id, true, now_ns, jobs),
         .SetOption { name, on } => {
             match s.world.set_option(name, on) {
                 .None => err_result(id, "unknown option: ${name}"),

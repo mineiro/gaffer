@@ -70,9 +70,9 @@ class Gaffer < Formula
   homepage "https://github.com/$repo"
   license "GPL-3.0-or-later"
 
-  depends_on macos: :sequoia
-
   on_macos do
+    depends_on macos: :sequoia
+
     on_arm do
       url "$url/gaffer-macos-arm64.tar.gz"
       sha256 "$macos_arm64"

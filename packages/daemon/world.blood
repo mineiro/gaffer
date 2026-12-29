@@ -50,6 +50,7 @@ pub struct Changed {
     pub on: bool,
     pub brightness: bool,
     pub kelvin: bool,
+    pub color: bool = false,
     pub error: bool
 }
 
@@ -58,7 +59,11 @@ pub fn Changed.none() -> Changed {
 }
 
 pub fn Changed.any(c: Changed) -> bool {
-    c.meta || c.online || c.on || c.brightness || c.kelvin || c.error
+    c.meta || c.online || c.on || c.brightness || c.kelvin || c.color || c.error
+}
+
+priv fn color_changed(a: gaffer.core.state.LightState, b: gaffer.core.state.LightState) -> bool {
+    a.color_mode != b.color_mode || a.hue != b.hue || a.saturation != b.saturation
 }
 
 pub fn Changed.between(before: LightRecord, after: LightRecord) -> Changed {
@@ -74,6 +79,7 @@ pub fn Changed.between(before: LightRecord, after: LightRecord) -> Changed {
         on: before.desired.on != after.desired.on,
         brightness: before.desired.brightness != after.desired.brightness,
         kelvin: before.desired.kelvin != after.desired.kelvin,
+        color: color_changed(before.desired, after.desired),
         error: before.last_error != after.last_error
     }
 }
@@ -102,7 +108,10 @@ pub struct LightRecord {
     pub desired: gaffer.core.state.LightState,
     pub reported: Option<gaffer.core.state.LightState>,
     pub sent: Option<gaffer.core.state.LightState>,
+    pub sent_transformed: bool = false,
     pub pushes: u64,
+    // Set by the supervisor from dispatch until the matching PUT completes.
+    pub push_pending: bool = false,
     pub dirty_since_ns: Option<u64>,
     pub flight: Vec<Due>,
     pub nodded_ns: Option<u64>,
@@ -175,7 +184,7 @@ pub fn LightRecord.online(l: LightRecord) -> bool {
 }
 
 pub fn LightRecord.busy(l: LightRecord) -> bool {
-    l.dirty_since_ns.is_some() || l.flight.len() > 0u64
+    l.push_pending || l.dirty_since_ns.is_some() || l.flight.len() > 0u64
 }
 
 pub fn LightRecord.stands(l: LightRecord) -> Option<gaffer.core.state.LightState> {
@@ -195,6 +204,15 @@ pub fn LightRecord.set_desired(
     warm: bool
 ) -> Option<Changed> {
     let expected = gaffer.core.hand.shown(next, warm)
+    l.set_desired_expected(next, expected, now_ns)
+}
+
+priv fn LightRecord.set_desired_expected(
+    mut l: LightRecord,
+    next: gaffer.core.state.LightState,
+    expected: gaffer.core.state.LightState,
+    now_ns: u64
+) -> Option<Changed> {
     let owed = l.desired != next || l.reported != .Some(expected)
     if !owed {
         return .None
@@ -210,6 +228,7 @@ pub fn LightRecord.set_desired(
         on: before.on != next.on,
         brightness: before.brightness != next.brightness,
         kelvin: before.kelvin != next.kelvin,
+        color: color_changed(before, next),
         error: false
     })
 }
@@ -222,11 +241,14 @@ pub fn LightRecord.set_desired(
 priv fn LightRecord.hear(
     mut l: LightRecord,
     said: gaffer.core.state.LightState,
+    aim: gaffer.core.state.LightState,
     stale: bool,
     warm: bool,
-    top: Option<u16>
+    top: Option<u16>,
+    adopt: bool,
+    now_ns: u64
 ) {
-    let aim = gaffer.core.hand.shown(l.desired, warm)
+    if stale && l.online() { return }
     let heard = if gaffer.core.hand.same_setting(said, aim) { aim } else { said }
     l.reported = .Some(heard)
     l.last_error = ""
@@ -237,6 +259,12 @@ priv fn LightRecord.hear(
     }
     l.sent = .Some(heard)
     if heard == aim {
+        return
+    }
+    if !adopt {
+        if l.dirty_since_ns.is_none() {
+            l.dirty_since_ns = .Some(now_ns)
+        }
         return
     }
     let adopted = match top {
@@ -288,6 +316,12 @@ pub struct StaticDevice {
     pub name: Option<str>
 }
 
+/// Output-only edits never capture or restore the underlying fixture settings.
+pub enum DeskMove {
+    Scene { pub scene: gaffer.core.scene.Scene }
+    Output { pub scale: u8, pub solo: str, pub blackout: bool }
+}
+
 /// Every light gaffer currently knows about, plus user intent.
 pub struct World {
     pub lights: Vec<LightRecord>,
@@ -295,13 +329,18 @@ pub struct World {
     pub scenes: Vec<SavedScene>,
     pub options: gaffer.core.hand.Options,
     pub tops: Vec<(str, u16)>,
-    pub history: Vec<gaffer.core.scene.Scene>,
+    pub history: Vec<DeskMove>,
     pub last_move_ns: Option<u64>,
     pub still: bool,
     pub revision: u64,
     pub static_devices: Vec<StaticDevice>,
     pub last_scene: Option<str>,
-    pub last_scene_revision: u64
+    pub last_scene_revision: u64,
+    pub master_scale: u8 = 100u8,
+    pub solo_id: str = "",
+    pub blackout: bool = false,
+    pub last_scale_ns: Option<u64> = .None,
+    pub redo_history: Vec<DeskMove>
 }
 
 pub fn World.new() -> World {
@@ -311,14 +350,143 @@ pub fn World.new() -> World {
         scenes: Vec.new<SavedScene>(),
         options: gaffer.core.hand.Options.default(),
         tops: Vec.new<(str, u16)>(),
-        history: Vec.new<gaffer.core.scene.Scene>(),
+        history: [],
         last_move_ns: .None,
         still: false,
         revision: 0u64,
         static_devices: Vec.new<StaticDevice>(),
         last_scene: .None,
-        last_scene_revision: 0u64
+        last_scene_revision: 0u64,
+        master_scale: 100u8,
+        solo_id: "",
+        redo_history: []
     }
+}
+
+priv fn output_state(
+    w: World,
+    id: str,
+    state: gaffer.core.state.LightState
+) -> gaffer.core.state.LightState {
+    gaffer.core.state.output_state(state, id, effective_scale(w), w.solo_id)
+}
+
+priv fn effective_scale(w: World) -> u8 {
+    if w.blackout { 0u8 } else { w.master_scale }
+}
+
+priv fn overlay_masks(w: World, id: str) -> bool {
+    effective_scale(w) == 0u8 || (!w.solo_id.is_empty() && w.solo_id != id)
+}
+
+priv fn overlay_affects(w: World, id: str) -> bool {
+    effective_scale(w) != 100u8 || (!w.solo_id.is_empty() && w.solo_id != id)
+}
+
+priv fn apply_output_change(
+    mut w: World,
+    old_scale: u8,
+    old_solo: str,
+    now_ns: u64
+) {
+    let new_scale = effective_scale(w)
+    let new_solo = w.solo_id.clone()
+    for i in 0..w.lights.len() {
+        let id = w.lights[i].id.clone()
+        let desired = w.lights[i].desired
+        let before = gaffer.core.state.output_state(desired, id, old_scale, old_solo)
+        let after = gaffer.core.state.output_state(desired, id, new_scale, new_solo)
+        let old_masked = old_scale == 0u8 || (!old_solo.is_empty() && old_solo != id)
+        let new_masked = new_scale == 0u8 || (!new_solo.is_empty() && new_solo != id)
+        let transform_changed = old_scale != new_scale || old_masked != new_masked
+        let stale_flight = w.lights[i].flight.len() > 0u64 && transform_changed
+        if stale_flight || (before != after && w.lights[i].online()) {
+            w.lights[i].flight.clear()
+            if w.lights[i].dirty_since_ns.is_none() {
+                w.lights[i].dirty_since_ns = .Some(now_ns)
+            }
+        }
+    }
+}
+
+priv fn output_move(w: World) -> DeskMove {
+    .Output { scale: w.master_scale, solo: w.solo_id.clone(), blackout: w.blackout }
+}
+
+priv fn restore_output(mut w: World, scale: u8, solo: str, blackout: bool, now_ns: u64) {
+    let old_scale = effective_scale(w)
+    let old_solo = w.solo_id.clone()
+    w.master_scale = scale
+    w.solo_id = if w.find(solo).is_some() { solo.clone() } else { "" }
+    w.blackout = blackout
+    apply_output_change(mut w, old_scale, old_solo, now_ns)
+    w.bump_status()
+}
+
+/// Publish output changes and hardware confirmations without dirtying a saved mix.
+priv fn World.bump_status(mut w: World) {
+    let clean = w.last_scene_revision == w.revision
+    w.bump()
+    if clean { w.last_scene_revision = w.revision }
+}
+
+pub fn World.set_output(mut w: World, scale: u8, solo: str, now_ns: u64) -> bool {
+    if scale > 100u8 || (!solo.is_empty() && w.find(solo).is_none()) { return false }
+    if scale == w.master_scale && solo == w.solo_id { return true }
+    let level_only = solo == w.solo_id
+    let continuing = level_only && w.last_scale_ns is .Some(last) && now_ns >= last && now_ns - last <= BURST_NS
+    if !continuing {
+        let entry = output_move(w)
+        push_move(mut w.history, move entry)
+    }
+    w.redo_history.clear()
+    w.last_move_ns = .None
+    w.last_scale_ns = if level_only { .Some(now_ns) } else { .None }
+    let blackout = w.blackout
+    restore_output(mut w, scale, solo, blackout, now_ns)
+    true
+}
+
+pub fn World.set_blackout(mut w: World, on: bool, now_ns: u64) {
+    if w.blackout == on { return }
+    let scale = w.master_scale
+    let solo = w.solo_id.clone()
+    commit_output(mut w, scale, solo, on, now_ns)
+}
+
+/// Reset all output controls in a single undoable move, without momentarily
+/// sending intermediate levels to the hardware.
+pub fn World.reset_output(mut w: World, now_ns: u64) {
+    if w.master_scale == 100u8 && w.solo_id.is_empty() && !w.blackout { return }
+    commit_output(mut w, 100u8, "", false, now_ns)
+}
+
+priv fn commit_output(mut w: World, scale: u8, solo: str, blackout: bool, now_ns: u64) {
+    let entry = output_move(w)
+    push_move(mut w.history, move entry)
+    w.redo_history.clear()
+    w.last_move_ns = .None
+    w.last_scale_ns = .None
+    restore_output(mut w, scale, solo, blackout, now_ns)
+}
+
+priv fn set_light_desired(
+    mut w: World,
+    idx: u64,
+    next: gaffer.core.state.LightState,
+    now_ns: u64,
+    warm: bool
+) -> Option<Changed> {
+    let id = w.lights[idx].id.clone()
+    let expected = gaffer.core.hand.shown(output_state(w, id, next), warm)
+    w.lights[idx].set_desired_expected(next, expected, now_ns)
+}
+
+priv fn push_move(mut stack: Vec<DeskMove>, move entry: DeskMove) {
+    if stack.len() >= HISTORY_LIMIT {
+        let _ = stack.try_remove(0u64)
+    }
+    stack.push(move entry)
 }
 
 pub fn World.find(w: World, id: str) -> Option<u64> {
@@ -484,11 +652,10 @@ fn remember(mut w: World, before: gaffer.core.scene.Scene, now_ns: u64, moved: b
         .Some(last) => now_ns >= last && now_ns - last > BURST_NS
     }
     if fresh {
-        if w.history.len() >= HISTORY_LIMIT {
-            let _ = w.history.try_remove(0u64)
-        }
-        w.history.push(before.clone())
+        w.redo_history.clear()
+        push_move(mut w.history, .Scene { scene: before.clone() })
     }
+    w.last_scale_ns = .None
     w.last_move_ns = .Some(now_ns)
 }
 
@@ -505,7 +672,7 @@ fn apply_intended(
         let next = pair.1
         match w.find(id) {
             .Some(i) => {
-                match w.lights[i].set_desired(next, now_ns, warm) {
+                match set_light_desired(mut w, i, next, now_ns, warm) {
                     .Some(ch) => out.push((id, ch)),
                     .None => ()
                 }
@@ -655,17 +822,18 @@ pub fn World.set_alone(
                 hue: w.lights[i].desired.hue,
                 saturation: w.lights[i].desired.saturation
             }
-            match w.lights[i].set_desired(next, now_ns, warm) {
+            match set_light_desired(mut w, i, next, now_ns, warm) {
                 .Some(ch) => changes.push((id.clone(), ch)),
                 .None => ()
             }
         },
         .None => ()
     }
-    let _ = World.relearn(mut w, id, clamped)
+    // Repeating a trim must not convert a mirror, teach a clipped offset,
+    // or consume history. A mismatched readback can still owe a push.
     let moved = any_changed(changes)
     remember(mut w, before, now_ns, moved)
-    if moved {
+    if moved && !World.relearn(mut w, id, clamped) {
         w.bump()
     }
     changes
@@ -686,7 +854,7 @@ pub fn World.link(mut w: World, members: [str]) -> Vec<str> {
         return Vec.new()
     }
     for i in 0..present.len() {
-        let _ = World.unlink(mut w, present[i])
+        let _ = World.unlink_member(mut w, present[i])
     }
     let pairs: Vec<(str, gaffer.core.state.LightState)> = Vec.new()
     for i in 0..present.len() {
@@ -697,11 +865,12 @@ pub fn World.link(mut w: World, members: [str]) -> Vec<str> {
     }
     let learned = gaffer.core.link.Link.learn(pairs)
     w.links.push(learned)
+    w.redo_history.clear()
     w.bump()
     present
 }
 
-pub fn World.unlink(mut w: World, id: str) -> Vec<str> {
+priv fn World.unlink_member(mut w: World, id: str) -> Vec<str> {
     let index: Option<u64> = .None
     for i in 0..w.links.len() {
         if w.links[i].contains(id) {
@@ -727,6 +896,14 @@ pub fn World.unlink(mut w: World, id: str) -> Vec<str> {
         return kept
     }
     w.bump()
+    affected
+}
+
+pub fn World.unlink(mut w: World, id: str) -> Vec<str> {
+    let affected = World.unlink_member(mut w, id)
+    if affected.len() > 0u64 {
+        w.redo_history.clear()
+    }
     affected
 }
 
@@ -760,7 +937,7 @@ pub fn World.set_link_level(
         let next = pair.1
         match w.find(mid) {
             .Some(i) => {
-                match w.lights[i].set_desired(next, now_ns, warm) {
+                match set_light_desired(mut w, i, next, now_ns, warm) {
                     .Some(ch) => changes.push((mid.clone(), ch)),
                     .None => ()
                 }
@@ -800,9 +977,13 @@ pub fn World.set_link_mode(
         }
     }
     let .Some(li) = li_opt else { return Vec.new() }
+    let changed_mode = w.links[li].mode != mode
     let moved_opt = w.links[li].set_mode(mode, states)
     let .Some(moved) = moved_opt else {
-        w.bump()
+        if changed_mode {
+            remember(mut w, before, now_ns, true)
+            w.bump()
+        }
         return Vec.new()
     }
     let warm = w.options.tungsten
@@ -813,7 +994,7 @@ pub fn World.set_link_mode(
         let next = pair.1
         match w.find(mid) {
             .Some(i) => {
-                match w.lights[i].set_desired(next, now_ns, warm) {
+                match set_light_desired(mut w, i, next, now_ns, warm) {
                     .Some(ch) => changes.push((mid.clone(), ch)),
                     .None => ()
                 }
@@ -821,9 +1002,9 @@ pub fn World.set_link_mode(
             .None => ()
         }
     }
-    let changed_visible = any_changed(changes)
+    let changed_visible = changed_mode || any_changed(changes)
     remember(mut w, before, now_ns, changed_visible)
-    w.bump()
+    if changed_visible { w.bump() }
     changes
 }
 
@@ -838,7 +1019,8 @@ pub fn World.relearn(mut w: World, id: str, brightness: u8) -> bool {
     let changed = false
     for i in 0..w.links.len() {
         if w.links[i].contains(id) {
-            changed = w.links[i].relearn(id, brightness, others)
+            let before = w.links[i].clone()
+            changed = w.links[i].relearn(id, brightness, others) && w.links[i] != before
             break
         }
     }
@@ -850,6 +1032,64 @@ pub fn World.relearn(mut w: World, id: str, brightness: u8) -> bool {
 
 pub fn World.save_scene(mut w: World, name: str) {
     let scene = w.capture_scene()
+    w.store_scene(name, scene)
+}
+
+// The Studio Changes view skips offline fixtures. Keep their saved values
+// during an update, including ones not yet rediscovered since startup.
+fn World.online_scene(w: World, name: str, update: bool) -> Result<gaffer.core.scene.Scene, str> {
+    if update {
+        if w.last_scene != .Some(name.clone()) {
+            return .Err("The active scene changed. Review Changes again.")
+        }
+    } else {
+        for saved in w.scenes {
+            if std.text.eq_ignore_ascii_case(saved.name, name) {
+                return .Err("A scene with this name already exists.")
+            }
+        }
+    }
+    let states: Map<str, gaffer.core.state.LightState> = Map.new()
+    for l in w.lights {
+        if l.online() { states.insert(l.id.clone(), l.desired) }
+    }
+    if states.len() == 0u64 { return .Err("Reconnect a light before saving a scene.") }
+    // A gang shares power and color. Silently capturing half would split
+    // the gang or replace the offline member's saved setting.
+    let links: Vec<gaffer.core.link.Link> = []
+    for link in w.links {
+        let count = 0u64
+        for id in link.members() {
+            if states.contains_str(id) { count += 1u64 }
+        }
+        if count == link.len() {
+            links.push(link.clone())
+        } else if count > 0u64 && update {
+            return .Err("Reconnect the linked lights before updating this scene.")
+        }
+    }
+    let scene = gaffer.core.scene.Scene.capture(states, links)
+    if update {
+        let .Some(old) = w.scene_named(name) else { return .Err("This scene was deleted.") }
+        for lamp in old.lamps {
+            if !states.contains_str(lamp.id) { scene.lamps.push(lamp.clone()) }
+        }
+        for gang in old.gangs {
+            let count = 0u64
+            for id in gang.members {
+                if states.contains_str(id) { count += 1u64 }
+            }
+            if count == 0u64 {
+                scene.gangs.push(gang.clone())
+            } else if count != gang.members.len() {
+                return .Err("Reconnect the linked lights before updating this scene.")
+            }
+        }
+    }
+    .Ok(scene)
+}
+
+fn World.store_scene(mut w: World, name: str, scene: gaffer.core.scene.Scene) {
     let replaced = for i in 0..w.scenes.len() {
         if w.scenes[i].name == name {
             w.scenes[i].scene = scene.clone()
@@ -909,22 +1149,21 @@ pub fn World.scene_names(w: World) -> Vec<str> {
     out
 }
 
-fn restore_scene(
-    mut w: World,
-    scene: gaffer.core.scene.Scene,
-    now_ns: u64
-) -> Vec<(str, Changed)> {
+priv fn scene_plan(w: World, scene: gaffer.core.scene.Scene, online_only: bool) -> gaffer.core.scene.ScenePlan {
     let present: Set<str> = Set.new()
-    for i in 0..w.lights.len() {
-        present.insert(w.lights[i].id.clone())
+    for light in w.lights {
+        if !online_only || light.online() { present.insert(light.id.clone()) }
     }
-    let plan = scene.plan(present)
+    scene.plan(present)
+}
+
+priv fn restore_plan(mut w: World, move plan: gaffer.core.scene.ScenePlan, now_ns: u64) -> Vec<(str, Changed)> {
     let detach = plan.detach
     let form = plan.form
     let lamps = plan.lamps
 
     for id in detach {
-        let _ = World.unlink(mut w, id)
+        let _ = World.unlink_member(mut w, id)
     }
     for gi in 0..form.len() {
         let gang = form[gi].clone()
@@ -952,7 +1191,7 @@ fn restore_scene(
         let next = pair.1
         match w.find(vid) {
             .Some(i) => {
-                match w.lights[i].set_desired(next, now_ns, warm) {
+                match set_light_desired(mut w, i, next, now_ns, warm) {
                     .Some(ch) => changes.push((vid, ch)),
                     .None => ()
                 }
@@ -968,9 +1207,18 @@ pub fn World.apply_scene(
     scene: gaffer.core.scene.Scene,
     now_ns: u64
 ) -> Vec<(str, Changed)> {
+    let plan = scene_plan(w, scene, false)
+    w.apply_plan(move plan, now_ns)
+}
+
+priv fn World.apply_plan(
+    mut w: World,
+    move plan: gaffer.core.scene.ScenePlan,
+    now_ns: u64
+) -> Vec<(str, Changed)> {
     let before = w.capture_scene()
     let links_before = w.links.clone()
-    let changes = restore_scene(mut w, scene, now_ns)
+    let changes = restore_plan(mut w, move plan, now_ns)
     let moved = any_changed(changes) || links_before != w.links
     remember(mut w, before, now_ns, moved)
     if moved {
@@ -984,27 +1232,78 @@ pub fn World.apply_saved_scene(
     name: str,
     now_ns: u64
 ) -> Option<Vec<(str, Changed)>> {
-    let scene_opt = World.scene_named(w, name)
-    let .Some(scene) = scene_opt else { return .None }
-    let changes = World.apply_scene(mut w, scene, now_ns)
-    w.last_scene = .Some(name.clone())
-    w.last_scene_revision = w.revision
+    let .Some(scene) = w.scene_named(name) else { return .None }
+    let rev = w.revision
+    let changes = w.apply_scene(scene, now_ns)
+    w.mark_recalled(name, rev)
     .Some(changes)
 }
 
-pub fn World.back(mut w: World, now_ns: u64) -> Option<Vec<(str, Changed)>> {
-    let scene_opt = w.history.try_pop()
-    let .Some(scene) = scene_opt else { return .None }
-    w.last_move_ns = .None
-    w.last_scene = .None
-    w.last_scene_revision = 0u64
-    let links_before = w.links.clone()
-    let changes = restore_scene(mut w, scene, now_ns)
-    let moved = any_changed(changes) || links_before != w.links
-    if moved {
+fn World.recall_online(mut w: World, name: str, now_ns: u64) -> Result<Vec<(str, Changed)>, str> {
+    let .Some(scene) = w.scene_named(name) else { return .Err("no scene named ${name}") }
+    // Restrict the entire plan, including link changes, to connected lights.
+    // Detaching even one online member could dissolve an offline member's gang.
+    let plan = scene_plan(w, scene, true)
+    if plan.detach.is_empty() { return .Err("Reconnect a light in this scene before applying it.") }
+    for link in w.links {
+        let touched = false
+        let offline = false
+        for id in link.members() {
+            if plan.detach.contains(id) { touched = true }
+            if w.find(id) is .Some(i) && w.lights[i].online() { continue }
+            offline = true
+        }
+        if touched && offline { return .Err("Reconnect the linked lights before applying this scene.") }
+    }
+    let rev = w.revision
+    let changes = w.apply_plan(move plan, now_ns)
+    w.mark_recalled(name, rev)
+    .Ok(changes)
+}
+
+priv fn World.mark_recalled(mut w: World, name: str, rev: u64) {
+    if w.revision == rev && (w.last_scene != .Some(name.clone()) || w.last_scene_revision != rev) {
         w.bump()
     }
-    .Some(changes)
+    w.last_scene = .Some(name.clone())
+    w.last_scene_revision = w.revision
+}
+
+pub fn World.back(mut w: World, now_ns: u64) -> Option<Vec<(str, Changed)>> {
+    travel(mut w, false, now_ns)
+}
+
+pub fn World.redo(mut w: World, now_ns: u64) -> Option<Vec<(str, Changed)>> {
+    travel(mut w, true, now_ns)
+}
+
+priv fn travel(mut w: World, redo: bool, now_ns: u64) -> Option<Vec<(str, Changed)>> {
+    let next = if redo { w.redo_history.try_pop() } else { w.history.try_pop() }
+    let .Some(entry) = move next else { return .None }
+    let current: DeskMove = if entry is .Output { .. } {
+        output_move(w)
+    } else { .Scene { scene: w.capture_scene() } }
+    if redo {
+        push_move(mut w.history, move current)
+    } else {
+        push_move(mut w.redo_history, move current)
+    }
+    w.last_move_ns = .None
+    w.last_scale_ns = .None
+    match move entry {
+        .Output { scale, solo, blackout } => {
+            restore_output(mut w, scale, solo, blackout, now_ns)
+            .Some([])
+        }
+        .Scene { scene } => {
+            w.last_scene = .None
+            w.last_scene_revision = 0u64
+            let plan = scene_plan(w, scene, false)
+            let changes = restore_plan(mut w, move plan, now_ns)
+            w.bump()
+            .Some(changes)
+        }
+    }
 }
 
 fn follows(followed: [str], id: str) -> bool {
@@ -1032,7 +1331,8 @@ pub fn World.set_out(
             .Some(i) => {
                 match w.lights[i].stands() {
                     .Some(from) => {
-                        if from.on != w.lights[i].desired.on {
+                        let target = output_state(w, id, w.lights[i].desired)
+                        if from.on != target.on {
                             turn_power = true
                         }
                     },
@@ -1052,7 +1352,15 @@ pub fn World.set_out(
         let from_opt = w.lights[idx].stands()
         let .Some(from) = from_opt else { continue }
         let desired = w.lights[idx].desired
-        let power = from.on != desired.on
+        if overlay_masks(w, id) {
+            let _ = w.lights[idx].flight.clear()
+            if w.lights[idx].dirty_since_ns.is_none() {
+                w.lights[idx].dirty_since_ns = .Some(now_ns)
+            }
+            continue
+        }
+        let target = output_state(w, id, desired)
+        let power = from.on != target.on
         let planned_motion = turn || options.fade || (options.soft_switch && power)
         if !planned_motion || (follows(followed, id) && !power) {
             let _ = w.lights[idx].flight.clear()
@@ -1084,7 +1392,7 @@ pub fn World.set_out(
                 keys.len() - 1u64
             }
         }
-        groups[group_index].push((id.clone(), from, desired))
+        groups[group_index].push((id.clone(), from, target))
     }
 
     // Sort units by gang key for deterministic ordering.
@@ -1170,11 +1478,12 @@ pub fn World.nod(mut w: World, ids: [str], now_ns: u64) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     if !w.options.nod {
         for id in ids {
-            out.push(id.clone())
+            if !overlay_masks(w, id) { out.push(id.clone()) }
         }
         return out
     }
     for id in ids {
+        if overlay_masks(w, id) { continue }
         let idx_opt = w.find(id)
         let .Some(idx) = idx_opt else { continue }
         let stands = w.lights[idx].stands()
@@ -1211,6 +1520,8 @@ pub fn World.next_due(w: World, debounce_ns: u64) -> Option<u64> {
     let earliest: Option<u64> = .None
     for i in 0..w.lights.len() {
         let l = w.lights[i]
+        // A worker reply wakes the poller. An overdue edit must not spin it.
+        if l.push_pending { continue }
         let candidate: Option<u64> = .None
         if l.retry_at_ns is .Some(retry_at) {
             let at = retry_at
@@ -1260,6 +1571,9 @@ pub fn World.take_due(mut w: World, now_ns: u64, debounce_ns: u64) -> Vec<Push> 
     let warm = w.options.tungsten
     let out: Vec<Push> = Vec.new()
     for i in 0..w.lights.len() {
+        // Leave edits and timed steps here until this lamp can take a write.
+        // Then the ordinary debounce and fade logic selects the latest state.
+        if w.lights[i].push_pending { continue }
         if w.lights[i].retry_at_ns is .Some(retry_at) && now_ns < retry_at {
             continue
         }
@@ -1267,11 +1581,13 @@ pub fn World.take_due(mut w: World, now_ns: u64, debounce_ns: u64) -> Vec<Push> 
             .Some(since) => now_ns >= since + debounce_ns,
             .None => false
         }
+        let light_id = w.lights[i].id.clone()
+        let desired = w.lights[i].desired
         let state_opt: Option<gaffer.core.state.LightState> = if dirty_due {
             w.lights[i].dirty_since_ns = .None
             let _ = w.lights[i].flight.clear()
             w.lights[i].retry_at_ns = .None
-            .Some(gaffer.core.hand.shown(w.lights[i].desired, warm))
+            .Some(gaffer.core.hand.shown(output_state(w, light_id, desired), warm))
         } else {
             let latest: Option<gaffer.core.state.LightState> = .None
             while w.lights[i].flight.len() > 0u64 && w.lights[i].flight[0u64].at_ns <= now_ns {
@@ -1286,6 +1602,7 @@ pub fn World.take_due(mut w: World, now_ns: u64, debounce_ns: u64) -> Vec<Push> 
         let .Some(state) = state_opt else { continue }
         w.lights[i].retry_at_ns = .None
         w.lights[i].sent = .Some(state)
+        w.lights[i].sent_transformed = overlay_affects(w, light_id)
         w.lights[i].pushes += 1u64
         let seq = w.lights[i].pushes
         out.push(Push {
@@ -1333,7 +1650,10 @@ pub fn World.top_for(w: World, id: str) -> Option<u16> {
 pub fn World.owe_all(mut w: World, now_ns: u64) {
     let warm = w.options.tungsten
     for i in 0..w.lights.len() {
-        if w.lights[i].reported != .Some(gaffer.core.hand.shown(w.lights[i].desired, warm))
+        if !w.lights[i].online() { continue }
+        let id = w.lights[i].id.clone()
+        let expected = gaffer.core.hand.shown(output_state(w, id, w.lights[i].desired), warm)
+        if w.lights[i].reported != .Some(expected)
             && w.lights[i].dirty_since_ns.is_none()
         {
             w.lights[i].dirty_since_ns = .Some(now_ns)
@@ -1357,9 +1677,26 @@ pub fn World.hear(
     let .Some(idx) = idx_opt else { return false }
     let known = w.lights[idx].stands().is_some()
     let was = w.lights[idx].desired
-    let was_online = w.lights[idx].reported.is_some()
+    let old_report = w.lights[idx].reported
+    let was_online = old_report.is_some()
     let old_error = w.lights[idx].last_error.clone()
-    w.lights[idx].hear(said, stale, warm, top)
+    let aim = gaffer.core.hand.shown(output_state(w, id, was), warm)
+    // A newly discovered lamp must supply its own unscaled level before we
+    // attenuate it. Never adopt a scaled readback as the new fader position.
+    let first = !known && !w.lights[idx].busy() && !stale
+    // A light can go offline while dimmed and miss Restore. Only recognize
+    // our own last write; a different setting on recovery is an external edit.
+    let returning = !was_online && w.lights[idx].sent_transformed &&
+        w.lights[idx].sent is .Some(sent) && gaffer.core.hand.same_setting(sent, said)
+    let adopt = first || (!overlay_affects(w, id) && !returning)
+    w.lights[idx].hear(said, aim, stale, warm, top, adopt, now_ns)
+    if adopt && !stale && !w.lights[idx].busy() { w.lights[idx].sent_transformed = false }
+    if first && overlay_affects(w, id) {
+        w.lights[idx].desired = said
+        if output_state(w, id, said) != said {
+            w.lights[idx].dirty_since_ns = .Some(now_ns)
+        }
+    }
     let recovered = !was_online && w.lights[idx].reported.is_some()
     if recovered {
         w.lights[idx].info_fetched = false
@@ -1369,11 +1706,12 @@ pub fn World.hear(
         w.lights[idx].retry_at_ns = .None
     }
     let moved = known && w.lights[idx].desired != was
-    let online_now = w.lights[idx].reported.is_some()
     let error_now = w.lights[idx].last_error != old_error
     remember(mut w, before, now_ns, moved)
-    if moved || recovered || was_online != online_now || error_now {
+    if moved {
         w.bump()
+    } else if old_report != w.lights[idx].reported || error_now {
+        w.bump_status()
     }
     recovered
 }
@@ -1392,7 +1730,7 @@ pub fn World.hear_partial(
     let .Some(idx) = idx_opt else { return false }
     let base = match w.lights[idx].sent {
         .Some(s) => s,
-        .None => gaffer.core.hand.shown(w.lights[idx].desired, warm)
+        .None => gaffer.core.hand.shown(output_state(w, id, w.lights[idx].desired), warm)
     }
     let said = partial.merge_into(base)
     World.hear(mut w, id, said, stale, now_ns)
@@ -1414,7 +1752,7 @@ pub fn World.on_push_error(mut w: World, id: str, message: str, now_ns: u64) {
     let delay = w.lights[idx].retry_delay_ns()
     w.lights[idx].retry_at_ns = .Some(now_ns + delay)
     if w.lights[idx].last_error != old_error {
-        w.bump()
+        w.bump_status()
     }
 }
 
@@ -1441,7 +1779,7 @@ pub fn World.on_refresh_error(mut w: World, id: str, message: str, now_ns: u64) 
     let _ = now_ns
     let online_now = w.lights[idx].reported.is_some()
     if was_online != online_now || w.lights[idx].last_error != old_error {
-        w.bump()
+        w.bump_status()
     }
 }
 
@@ -1480,7 +1818,11 @@ pub fn World.on_found(
             }
             match migrated {
                 .Some(i) => {
+                    let old_id = w.lights[i].id.clone()
                     w.lights[i].id = id.clone()
+                    if w.solo_id == old_id {
+                        w.solo_id = id.clone()
+                    }
                     w.lights[i].is_static = false
                     w.lights[i].endpoint = Endpoint { ip: ip.clone(), port: port }
                     if w.lights[i].device_name.is_empty() && !name.is_empty() {
@@ -1613,8 +1955,18 @@ pub fn World.remove_device(mut w: World, id: str) -> bool {
     let address = w.lights[idx].endpoint.ip.clone()
     let port = w.lights[idx].endpoint.port
     let is_static = w.lights[idx].is_static
-    let _ = World.unlink(mut w, id)
+    let old_scale = effective_scale(w)
+    let old_solo = w.solo_id.clone()
+    let removing_solo = w.solo_id == id
+    if removing_solo {
+        w.solo_id = ""
+    }
+    let _ = World.unlink_member(mut w, id)
     let _ = w.lights.try_remove(idx)
+    if removing_solo {
+        apply_output_change(mut w, old_scale, old_solo, 0u64)
+    }
+    w.redo_history.clear()
     if is_static {
         let si: Option<u64> = .None
         for i in 0..w.static_devices.len() {
@@ -1702,7 +2054,7 @@ pub fn World.update_info(
     w.lights[idx].info_fetched = true
     let _ = now_ns
     if Changed.between(old, w.lights[idx].clone()).any() {
-        w.bump()
+        w.bump_status()
     }
 }
 
@@ -1715,7 +2067,7 @@ pub fn World.update_battery(
     let .Some(idx) = idx_opt else { return }
     if w.lights[idx].battery != .Some(battery) {
         w.lights[idx].battery = .Some(battery)
-        w.bump()
+        w.bump_status()
     }
 }
 
@@ -1732,7 +2084,7 @@ pub fn World.update_settings(
     }
     if changed {
         w.lights[idx].settings = .Some(settings.clone())
-        w.bump()
+        w.bump_status()
     }
 }
 
@@ -1911,6 +2263,11 @@ pub fn World.to_desk_snapshot(
         options: w.options,
         light_count: visible_count,
         online_count: visible_online,
-        revision: w.revision
+        revision: w.revision,
+        master_scale: w.master_scale,
+        solo_id: w.solo_id.clone(),
+        blackout: w.blackout,
+        can_back: w.history.len() > 0u64,
+        can_redo: w.redo_history.len() > 0u64
     }
 }

@@ -14,18 +14,33 @@ pub fn theme_of(s: AppState) -> ui.tokens.Theme {
 }
 
 pub fn window_spec(s: AppState) -> ui.app.WindowSpec {
-    let sidebar_w: f32 = if s.is_inspector_open() { 276.0 } else { 0.0 }
+    let sidebar_w: f32 = if s.studio.enabled { 196.0 } else if s.is_inspector_open() { 276.0 } else { 0.0 }
     let motion: ui.MotionPref = if s.reduce_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
     ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(920.0, 580.0),
-            min: .Some(ui.app.Size.new(820.0, 520.0)),
+            initial_size: if s.studio.enabled { ui.app.Size.new(1100.0, 760.0) } else { ui.app.Size.new(920.0, 580.0) },
+            min: .Some(if s.studio.enabled { ui.app.Size.new(640.0, 480.0) } else { ui.app.Size.new(820.0, 520.0) }),
             toolbar: ui.app.Toolbar.Unified { sidebar_w },
+            visible: s.show_main,
             close: .Ask,
         }
         theme: theme_of(s)
         motion
-        capacity: 1024u64
+        // Runner allocates this once, including when Classic opens first.
+        capacity: 4096u64
+    }
+}
+
+priv const MINI_RADIUS: f32 = 14.0
+
+// FloatingPanel normally puts an opaque rectangle behind transparent Metal
+// pixels. A rounded frost backing clips the native window and its shadow too.
+fn mini_backing(dark: bool) -> ui.GlassKnobs {
+    ui.GlassKnobs {
+        frost_opacity: 1.0
+        corner_radius: MINI_RADIUS
+        appearance: if dark { .Dark } else { .Light }
+        ..ui.GlassKnobs.off()
     }
 }
 
@@ -46,6 +61,7 @@ pub fn mini_window_spec(s: AppState) -> ui.app.WindowSpec {
             size: ui.app.Size.new(340.0, mini_window_height(s)),
             min: .Some(ui.app.Size.new(320.0, 260.0)),
             focus: ui.PanelFocus.NonActivating,
+            visible: !s.preparing_mini,
             close: .Ask,
         }
         theme: theme_of(s)
@@ -60,13 +76,16 @@ pub fn needs_poll_timer(s: AppState) -> bool {
 }
 
 pub fn shell(s: AppState, mut sh: ui.app.Shell<DeskWin, Msg>) {
-    if s.show_main {
+    // The native host pumps AppKit, IPC wakes and global shortcuts through a
+    // window. Keep a hidden host when only the menu bar extra is left.
+    if s.show_main || (std.os.macos() && s.show_menubar_extra && !s.show_mini) {
         sh.window_with(DeskWin.Main, "Gaffer", window_spec(s))
         sh.on_close(.CloseMain)
     }
     if s.show_mini {
         sh.window_with(DeskWin.Mini, "Gaffer Mini", mini_window_spec(s))
         sh.on_close(.CloseMiniDesk)
+        if s.preparing_mini { sh.frame() }
     }
     if s.sub_fd is .Some(fd) {
         sh.fd(fd, .DaemonReadable)
@@ -155,6 +174,7 @@ priv fn pill_sized(
     pad_x: f32,
     font_pt: f32,
     move msg: Msg,
+    max_label_w: f32 = 0.0,
 ) {
     let soft_a: f32 = if p.dark { 0.18 } else { 0.13 }
     let bg: ui.Color = match tone {
@@ -201,12 +221,13 @@ priv fn pill_sized(
         pad: ui.Insets.xy(pad_x, 0.0)
         focus_for: id
     })
+    let font = ui.Font.aligned(font_pt, label_face(label, ui.FACE_MEDIUM), .Center)
     let txt_st = v.style(ui.Style {
-        font: ui.Font.aligned(font_pt, ui.FACE_MEDIUM, .Center)
+        font
         color: .Some(fg)
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: box_st }, |mut v| {
-        v.text("lbl", label, txt_st)
+        bounded_label(mut v, "lbl", label, font, txt_st, max_label_w)
     })
     v.on_click(move msg)
 }
@@ -218,7 +239,7 @@ priv fn pill(mut v: ui.View<Msg>, p: Look, key: str, label: str, tone: PillTone,
 priv fn icon_button_box(
     mut v: ui.View<Msg>,
     key: str,
-    symbol: str,
+    symbol: DeskIcon,
     box_pt: f32,
     sym_pt: f32,
     weight: u8,
@@ -240,25 +261,25 @@ priv fn icon_button_box(
         pad: ui.Insets.zero()
     })
     v.row(key, ui.Box { w: .Fixed { pt: box_pt }, h: .Fixed { pt: box_pt }, align: .Center, justify: .Center, style: box_st }, |mut v| {
-        v.system_symbol("sym", symbol, box_pt, sym_pt, weight, ui.IconTint.Color { color: ink })
+        desk_icon(mut v, "sym", symbol, box_pt, sym_pt, weight, ink)
     })
     v.on_click(move msg)
     v.describe(0u8, label)
     v.describe_click_label(label)
 }
 
-priv fn icon_button(mut v: ui.View<Msg>, p: Look, key: str, symbol: str, box_pt: f32, sym_pt: f32, ink: ui.Color, label: str, move msg: Msg) {
+priv fn icon_button(mut v: ui.View<Msg>, p: Look, key: str, symbol: DeskIcon, box_pt: f32, sym_pt: f32, ink: ui.Color, label: str, move msg: Msg) {
     let hover = tint_over(p.deck, p.ink, if p.dark { 0.10 } else { 0.06 })
     let pressed = tint_over(p.deck, p.ink, if p.dark { 0.17 } else { 0.11 })
     icon_button_box(mut v, key, symbol, box_pt, sym_pt, 2u8, ui.Color.clear(), hover, pressed, ink, 7.0, label, move msg)
 }
 
-/// Rogue Amoeba–style stacked toolbar action: crisp SF Symbol over a concise 9.2pt word label.
+/// Stacked toolbar action: icon over a concise 9.2pt label.
 priv fn toolbar_labeled_button(
     mut v: ui.View<Msg>,
     p: Look,
     key: str,
-    symbol: str,
+    symbol: DeskIcon,
     caption: str,
     active: bool,
     active_bg: ui.Color,
@@ -293,7 +314,7 @@ priv fn toolbar_labeled_button(
         color: .Some(sub_ink)
     })
     v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 1.5, align: .Center, justify: .Center, style: box_st }, |mut v| {
-        v.system_symbol("sym", symbol, 17.0, 13.5, 1u8, ui.IconTint.Color { color: ink })
+        desk_icon(mut v, "sym", symbol, 17.0, 13.5, 1u8, ink)
         v.text("lbl", caption, lbl_st)
     })
     v.on_click(move msg)
@@ -305,7 +326,7 @@ priv fn top_icon_button(
     mut v: ui.View<Msg>,
     p: Look,
     key: str,
-    symbol: str,
+    symbol: DeskIcon,
     active: bool,
     active_bg: ui.Color,
     active_ink: ui.Color,
@@ -336,7 +357,7 @@ priv fn symbol_pill(
     mut v: ui.View<Msg>,
     p: Look,
     key: str,
-    symbol: str,
+    symbol: DeskIcon,
     label: str,
     active: bool,
     h: f32,
@@ -361,7 +382,7 @@ priv fn symbol_pill(
         color: .Some(fg)
     })
     v.row(key, ui.Box { style: box_st, w: .Hug, h: .Fixed { pt: h }, gap: 5.0, align: .Center }, |mut v| {
-        v.system_symbol("sym", symbol, 14.0, 11.2, 2u8, ui.IconTint.Color { color: fg })
+        desk_icon(mut v, "sym", symbol, 14.0, 11.2, 2u8, fg)
         v.text("lbl", label, ts)
     })
     v.on_click(move msg)
@@ -404,7 +425,7 @@ priv fn hand_toggle_pill(
     })
     v.row(key, ui.Box { style: box_st, w: .Hug, h: .Fixed { pt: 25.0 }, gap: 4.0, align: .Center }, |mut v| {
         if on {
-            v.system_symbol("chk", "checkmark", 10.5, 9.5, 3u8, ui.IconTint.Color { color: fg })
+            desk_icon(mut v, "chk", .Check, 10.5, 9.5, 3u8, fg)
         }
         v.text("lbl", label, ts)
     })
@@ -414,7 +435,7 @@ priv fn hand_toggle_pill(
 }
 
 priv fn x_button(mut v: ui.View<Msg>, p: Look, key: str, move msg: Msg) {
-    icon_button(mut v, p, key, "xmark", 24.0, 11.2, p.muted, "Close", move msg)
+    icon_button(mut v, p, key, .Close, 24.0, 11.2, p.muted, "Close", move msg)
 }
 
 priv fn keycap(mut v: ui.View<Msg>, p: Look, key: str, label: str) {
@@ -486,7 +507,7 @@ priv fn editable_readout(s: AppState, mut v: ui.View<Msg>, p: Look, spec: Readou
         return
     }
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(size, ui.FACE_TABULAR_MONO, .Right)
+        font: ui.Font.aligned(size, ui.FACE_TABULAR_MONO, if s.studio.enabled { .Center } else { .Right })
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(tint_over(p.card, p.ink, if p.dark { 0.10 } else { 0.06 }))
         pressed_bg: .Some(tint_over(p.card, p.ink, if p.dark { 0.16 } else { 0.11 }))
@@ -501,7 +522,10 @@ priv fn editable_readout(s: AppState, mut v: ui.View<Msg>, p: Look, spec: Readou
         .Fixed { pt: w },
         .Fixed { pt: 22.0 },
         st,
-        .StartEditReadout { key: edit_key.clone(), initial: initial_digits.clone() },
+        .StartEditReadout {
+            key: edit_key.clone(), initial: initial_digits.clone(),
+            field: v.scope_id().child(key).child("edit_${key}")
+        },
     )
     v.describe_click_label("Edit ${display}")
 }
@@ -529,16 +553,16 @@ priv fn tag_pill(mut v: ui.View<Msg>, key: str, label: str, ink: ui.Color, base:
     v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
         let ts = v.style(ui.Style {
             font: ui.Font.sized(9.2, ui.FACE_SEMIBOLD)
-            color: .Some(ink)
+            color: .Some(readable_ink(ink, bg))
         })
         v.text("t", label, ts)
     })
 }
 
-priv fn field_style(mut v: ui.View<Msg>, p: Look, key: str) -> ui.StyleId {
+priv fn field_style(mut v: ui.View<Msg>, p: Look, key: str, text: str = "") -> ui.StyleId {
     let id = v.scope_id().child(key)
     v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        font: label_font(text, 11.5, ui.FACE_REGULAR)
         bg: .Some(p.well)
         color: .Some(p.ink)
         border_w: 0.75
@@ -550,7 +574,7 @@ priv fn field_style(mut v: ui.View<Msg>, p: Look, key: str) -> ui.StyleId {
     })
 }
 
-priv fn gaffer_field(
+fn gaffer_field(
     mut v: ui.View<Msg>,
     p: Look,
     key: str,
@@ -559,7 +583,7 @@ priv fn gaffer_field(
     h: f32,
     send: |move ui.FieldChange| -> Msg,
 ) {
-    let st = field_style(mut v, p, key)
+    let st = field_style(mut v, p, key, f.value)
     v.text_field(key, label, f, .{ style: st, h: .Fixed { pt: h } }, |move c| send(move c))
 }
 
@@ -861,7 +885,7 @@ priv fn sat_widget(
     })
 }
 
-priv fn power_toggle(mut v: ui.View<Msg>, p: Look, key: str, on: bool, color: ui.Color, move msg: Msg) {
+priv fn power_toggle(mut v: ui.View<Msg>, p: Look, key: str, on: bool, color: ui.Color, move msg: Msg, label: str = "Power") {
     v.stack(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 } }, |mut v| {
         v.canvas_static("paint", ui.Size { w: 40.0, h: 22.0 }, |mut c| {
             paint_power_toggle(mut c, 40.0, 22.0, on, color, p)
@@ -869,7 +893,7 @@ priv fn power_toggle(mut v: ui.View<Msg>, p: Look, key: str, on: bool, color: ui
         let hit_st = transparent_style(mut v)
         v.button_box("hit", "", .Fill, .Fill, hit_st, move msg)
         v.describe_switch(on)
-        v.describe_click_label("Power")
+        v.describe_click_label(label)
     })
 }
 
@@ -1022,9 +1046,11 @@ priv fn battery_badge(mut v: ui.View<Msg>, p: Look, light: gaffer.ipc.LightView,
         } else {
             p.daylight
         }
-        let sym: str = battery_symbol_name(bat)
+        let sym = battery_icon(bat)
+        let bg = tint_over(base, ink, 0.14)
+        let fg = readable_ink(ink, bg)
         let st = v.style(ui.Style {
-            bg: .Some(tint_over(base, ink, 0.14))
+            bg: .Some(bg)
             border_w: 0.0
             border: .Some(ui.Color.clear())
             corners: .Squircle
@@ -1032,8 +1058,8 @@ priv fn battery_badge(mut v: ui.View<Msg>, p: Look, light: gaffer.ipc.LightView,
             pad: ui.Insets.xy(4.5, 1.0)
         })
         v.row("battery", ui.Box { style: st, w: .Hug, h: .Hug, gap: 2.5, align: .Center }, |mut v| {
-            v.system_symbol("ico", sym, 11.0, 9.0, 2u8, ui.IconTint.Color { color: ink })
-            let ts = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+            desk_icon(mut v, "ico", sym, 11.0, 9.0, 2u8, fg)
+            let ts = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(fg) })
             v.text("t", label, ts)
         })
     }
@@ -1128,7 +1154,7 @@ priv fn draw_console_bar(s: AppState, mut v: ui.View<Msg>, p: Look) {
             mut v,
             p,
             "back",
-            "arrow.uturn.backward",
+            .Undo,
             "Undo",
             false,
             p.accent,
@@ -1140,7 +1166,7 @@ priv fn draw_console_bar(s: AppState, mut v: ui.View<Msg>, p: Look) {
             mut v,
             p,
             "blackout",
-            if s.blackout_active { "lightbulb.slash.fill" } else { "lightbulb.slash" },
+            if s.blackout_active { .Blackout } else { .BulbOff },
             if s.blackout_active { "Restore" } else { "Blackout" },
             s.blackout_active,
             p.danger,
@@ -1154,7 +1180,7 @@ priv fn draw_console_bar(s: AppState, mut v: ui.View<Msg>, p: Look) {
             mut v,
             p,
             "add_device",
-            "plus",
+            .Plus,
             "Add",
             add_active,
             p.accent,
@@ -1167,7 +1193,7 @@ priv fn draw_console_bar(s: AppState, mut v: ui.View<Msg>, p: Look) {
             mut v,
             p,
             "inspector_toggle",
-            "sidebar.right",
+            .Inspector,
             "Inspector",
             inspector_open,
             p.accent,
@@ -1175,23 +1201,24 @@ priv fn draw_console_bar(s: AppState, mut v: ui.View<Msg>, p: Look) {
             if inspector_open { "Close Inspector" } else { "Open Inspector" },
             .ToggleInspector,
         )
+        let mini_key = if std.os.macos() { "⇧⌘M" } else { "Ctrl Shift M" }
         toolbar_labeled_button(
             mut v,
             p,
             "mini_toggle",
-            if s.show_mini { "pip.exit" } else { "pip.enter" },
+            if s.show_mini { .ExitMini } else { .EnterMini },
             "Mini",
             s.show_mini,
             p.accent,
             p.on_accent,
-            if s.show_mini { "Close Pop-Out Mini Desk (⇧⌘M)" } else { "Pop-Out Mini Desk (⇧⌘M)" },
+            if s.show_mini { "Close Pop-Out Mini Desk (${mini_key})" } else { "Pop-Out Mini Desk (${mini_key})" },
             .ToggleMiniDesk,
         )
         top_icon_button(
             mut v,
             p,
             "prefs",
-            "gearshape",
+            .Settings,
             s.open_panel is .Prefs,
             p.accent,
             p.on_accent,
@@ -1206,8 +1233,6 @@ priv fn draw_cue_strip(s: AppState, mut v: ui.View<Msg>, p: Look, total_w: f32) 
         bg: .Some(p.deck)
         pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 }
     })
-    let max_inline: u64 = if total_w < 880.0 { 4u64 } else { 5u64 }
-    let shown_n: u64 = std.num.min(s.desk.scenes.len(), max_inline)
     let has_drifted: bool = false
     let active_cue_name: str = ""
     for pi in 0..s.desk.scene_previews.len() {
@@ -1217,6 +1242,13 @@ priv fn draw_cue_strip(s: AppState, mut v: ui.View<Msg>, p: Look, total_w: f32) 
                 has_drifted = true
             }
         }
+    }
+    // Reserve the bar actions, active mark, and (when needed) Modified and Update.
+    let room = std.num.max(190.0, total_w - 210.0 - (if has_drifted { 140.0 } else { 0.0 }))
+    let cue_w = if std.os.macos() { 185.0 } else { 202.0 }
+    let shown_n = std.num.min(5u64, s.desk.scenes.len())
+    while shown_n > 1 && shown_n.to_f32() * cue_w + (if shown_n < s.desk.scenes.len() { 85.0 } else { 0.0 }) > room {
+        shown_n -= 1
     }
     v.row("cues", ui.Box { style: bar_st, h: .Fixed { pt: 42.0 }, w: .Fill, gap: 7.0, align: .Center }, |mut v| {
         let lab_st = v.style(ui.Style {
@@ -1274,22 +1306,20 @@ priv fn draw_cue_strip(s: AppState, mut v: ui.View<Msg>, p: Look, total_w: f32) 
             v.row("cue_${i}", ui.Box { style: cue_st, w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center }, |mut v| {
                 // Always-visible Farrago-style ⌘1..⌘9 shortcuts (never unbound ⌘10).
                 if i < 9u64 {
-                    keycap(mut v, p, "shortcut", "⌘${i + 1u64}")
+                    keycap(mut v, p, "shortcut", if std.os.macos() { "⌘${i + 1u64}" } else { "Ctrl ${i + 1u64}" })
                 }
                 v.canvas_static("swatch", ui.Size { w: 42.0, h: 19.0 }, |mut c| {
                     paint_swatch_bar(mut c, 42.0, 19.0, sw.clone(), p)
                 })
                 if active && !drifted {
-                    v.system_symbol("active_chk", "checkmark", 10.0, 9.0, 3u8, ui.IconTint.Color { color: p.accent_ink })
+                    desk_icon(mut v, "active_chk", .Check, 10.0, 9.0, 3u8, p.accent_ink)
                 } else if active && drifted {
                     let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(p.warn) })
                     v.rect("active_dot", ui.Box { w: .Fixed { pt: 5.5 }, h: .Fixed { pt: 5.5 }, style: dot_st })
                 }
-                let ls = v.style(ui.Style {
-                    font: ui.Font.sized(11.4, ui.FACE_MEDIUM)
-                    color: .Some(p.ink)
-                })
-                v.text("label", name, ls)
+                let font = label_font(name, 11.4, ui.FACE_MEDIUM)
+                let ls = v.style(ui.Style { font, color: .Some(p.ink) })
+                bounded_label(mut v, "label", name, font, ls, 80.0)
                 if drifted {
                     let ds = v.style(ui.Style {
                         font: ui.Font.sized(9.6, ui.FACE_SEMIBOLD)
@@ -1336,7 +1366,7 @@ priv fn draw_cue_strip(s: AppState, mut v: ui.View<Msg>, p: Look, total_w: f32) 
             mut v,
             p,
             "save_toggle",
-            "plus",
+            .Plus,
             "Save Cue…",
             s.open_panel is .SaveCue,
             28.0,
@@ -1348,8 +1378,8 @@ priv fn draw_cue_strip(s: AppState, mut v: ui.View<Msg>, p: Look, total_w: f32) 
 priv fn draw_master_row(s: AppState, mut v: ui.View<Msg>, p: Look, main_w: f32) {
     let selected: bool = s.selected_row == 0u64
     let gst = s.desk.group.state
-    let lit_n: u32 = lit_count(s.desk)
-    let master_on: bool = lit_n > 0u32
+    let emitting = output_count(s) > 0u32
+    let master_on = lit_count(s.desk) > 0u32
     let fill: ui.Color = emitted_color_of_state(gst)
     let mixed_b: bool = master_brightness_mixed(s.desk)
     let mixed_c: bool = master_color_mixed(s.desk)
@@ -1360,7 +1390,7 @@ priv fn draw_master_row(s: AppState, mut v: ui.View<Msg>, p: Look, main_w: f32) 
     let content_w: f32 = std.num.max<f32>(240.0, main_w - 28.0 - 24.0)
     let cols = cols_for(content_w)
     let card_st = card_style(mut v, p, selected, true)
-    let lit_text: str = rig_lit_text(s.desk)
+    let lit_text: str = rig_lit_text(s)
     let k_c: u16 = gaffer.core.color.clamp_kelvin(gst.kelvin)
     let pct_disp: str = if mixed_b { "≈${gst.brightness}%" } else { "${gst.brightness}%" }
     let k_disp: str = if mixed_c { "≈${k_c}K" } else { "${k_c}K" }
@@ -1380,7 +1410,7 @@ priv fn draw_master_row(s: AppState, mut v: ui.View<Msg>, p: Look, main_w: f32) 
                 v.col("master_ident", ui.Box { w: .Fixed { pt: cols.name_w }, h: .Hug, gap: 2.0 }, |mut v| {
                     v.row("line1", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
                         row_key_badge(mut v, p, 0u64, selected, .SelectRow { row: 0u64 })
-                        status_orb(mut v, p, "orb", fill, master_on, true)
+                        status_orb(mut v, p, "orb", fill, emitting, true)
                         let ts = v.style(ui.Style {
                             font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
                             color: .Some(p.ink)
@@ -1388,7 +1418,7 @@ priv fn draw_master_row(s: AppState, mut v: ui.View<Msg>, p: Look, main_w: f32) 
                         v.text("name", "Master", ts)
                     })
                     v.row("line2", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
-                        tag_pill(mut v, "rig_pill", lit_text, if lit_n == 0u32 { p.muted } else { p.online }, p.master_card)
+                        tag_pill(mut v, "rig_pill", lit_text, if s.blackout_active { p.warn } else if emitting { p.online } else { p.muted }, p.master_card)
                         if mixed_b || mixed_c {
                             let ms = v.style(ui.Style {
                                 font: ui.Font.sized(9.8, ui.FACE_MEDIUM)
@@ -1417,7 +1447,7 @@ priv fn draw_master_row(s: AppState, mut v: ui.View<Msg>, p: Look, main_w: f32) 
                     gst.brightness.to_f32() / 100.0,
                     confirmed_ratio(gst, s.desk.group.reported),
                     fill,
-                    master_on,
+                    emitting,
                     "Master brightness",
                     .Some(0u64),
                     .MasterBrightness,
@@ -1431,7 +1461,7 @@ priv fn draw_master_row(s: AppState, mut v: ui.View<Msg>, p: Look, main_w: f32) 
                     SLIDER_H,
                     0.0,
                     gst.kelvin,
-                    master_on,
+                    emitting,
                     "Master colour temperature",
                     .Some(0u64),
                     .MasterKelvin,
@@ -1485,7 +1515,7 @@ priv fn draw_gang_row(s: AppState, gi: u64, row_num: u64, selected: bool, mut v:
     for m in g.members {
         match find_light_index(s.desk, m.id) {
             .Some(ix) => {
-                if s.desk.lights[ix].online && s.desk.lights[ix].state.on {
+                if studio_output(s, s.desk.lights[ix]) > 0u8 {
                     any_lit = true
                 }
             }
@@ -1493,7 +1523,11 @@ priv fn draw_gang_row(s: AppState, gi: u64, row_num: u64, selected: bool, mut v:
         }
     }
     let show_trim: bool = selected || s.pro_mode
-    let card_h: f32 = if show_trim { 88.0 } else { 60.0 }
+    // Reserve the mode switch at the right. Wrap complete trim controls
+    // together so names never push another lamp's buttons out of the card.
+    let per_row = std.num.max(1u64, (std.num.max(0.0, content_w - 120.0) / 185.0).to_u64())
+    let rows = std.num.max(1u64, (g.members.len() + per_row - 1u64) / per_row)
+    let card_h: f32 = if show_trim { 60.0 + 28.0 * rows.to_f32() } else { 60.0 }
     let card_st = card_style(mut v, p, selected, false)
     let name: str = gang_compact_name(s.desk, g)
     let rk: u16 = gaffer.core.color.clamp_kelvin(ref_light.state.kelvin)
@@ -1523,18 +1557,18 @@ priv fn draw_gang_row(s: AppState, gi: u64, row_num: u64, selected: bool, mut v:
                     v.row("line1", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
                         row_key_badge(mut v, p, row_num, selected, .SelectRow { row: row_num })
                         let link_ink: ui.Color = if any_lit { fill } else { p.muted }
-                        v.system_symbol("link", "link", 13.0, 11.0, 2u8, ui.IconTint.Color { color: link_ink })
+                        desk_icon(mut v, "link", .Link, 13.0, 11.0, 2u8, link_ink)
                         let ns = v.style(ui.Style {
-                            font: ui.Font.sized(name_pt, ui.FACE_SEMIBOLD)
+                            font: label_font(name, name_pt, ui.FACE_SEMIBOLD)
                             color: .Some(p.ink)
                         })
-                        v.text("name", name, ns)
+                        v.text_box("name", name, .Fill, .Fixed { pt: 17.0 }, ns)
                     })
                     let cs = v.style(ui.Style {
-                        font: ui.Font.sized(9.8, ui.FACE_MEDIUM)
+                        font: label_font(caption, 9.8, ui.FACE_MEDIUM)
                         color: .Some(p.muted)
                     })
-                    v.text_box("caption", caption, .Fill, .Hug, cs)
+                    v.text_box("caption", caption, .Fill, .Fixed { pt: 14.0 }, cs)
                 })
                 v.on_click(.SelectRow { row: row_num })
                 v.describe_click_label("Select ${name}")
@@ -1578,67 +1612,83 @@ priv fn draw_gang_row(s: AppState, gi: u64, row_num: u64, selected: bool, mut v:
             if show_trim {
                 let rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
                 v.rect("trim_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
-                v.row("trim", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 8.0, align: .Center }, |mut v| {
-                    for j in 0..g.members.len() {
-                        let mid: str = g.members[j].id.clone()
-                        let off: i32 = g.members[j].offset
-                        let is_ref: bool = mid == rid || (g.reference.is_empty() && j == 0u64)
-                        let mname: str = short_word(light_name(s.desk, mid))
-                        let mb: u8 = match find_light_index(s.desk, mid) {
-                            .Some(mx) => s.desk.lights[mx].state.brightness,
-                            .None => 0u8,
-                        }
-                        if j > 0u64 {
-                            let sep_st = v.style(ui.Style { bg: .Some(p.hairline) })
-                            v.rect("msep_${j}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 }, style: sep_st })
-                        }
-                        v.row("m_${j}", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center }, |mut v| {
-                            if is_ref {
-                                let ref_st = v.style(ui.Style {
-                                    bg: .Some(p.accent_soft)
-                                    corners: .Squircle
-                                    radius: 4.0
-                                    pad: ui.Insets.xy(4.5, 1.0)
-                                })
-                                v.row("ref_tag", ui.Box { style: ref_st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
-                                    let rt = v.style(ui.Style { font: ui.Font.sized(8.8, ui.FACE_SEMIBOLD), color: .Some(p.accent_ink) })
-                                    v.text("t", "REF", rt)
-                                })
+                for line in 0..rows {
+                    let start = line * per_row
+                    let end = std.num.min(start + per_row, g.members.len())
+                    let key = if line == 0 { "trim" } else { "trim_${line}" }
+                    let member_w = (content_w - 120.0) / std.num.max(1u64, end - start).to_f32() - 17.0
+                    v.row(key, ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+                        for j in start..end {
+                            if j > start {
+                                let sep_st = v.style(ui.Style { bg: .Some(p.hairline) })
+                                v.rect("msep_${j}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 }, style: sep_st })
                             }
-                            let label = "${mname} ${mb}%"
-                            let ts = v.style(ui.Style {
-                                font: ui.Font.sized(10.8, if is_ref { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
-                                color: .Some(p.ink)
+                            trim_member(s, mut v, p, g.members[j], j, g.members[j].id == rid, mirror, member_w)
+                        }
+                        if line == 0 {
+                            v.space()
+                            let wrap_st = seg_wrap_style(mut v, p)
+                            v.row("mode_seg", ui.Box { style: wrap_st, w: .Hug, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
+                                seg_button(mut v, p, "mode_offset", "Offset", !mirror, .SetGangModeOf { selector: rid_mode.clone(), mirror: false })
+                                seg_button(mut v, p, "mode_mirror", "Mirror", mirror, .SetGangModeOf { selector: rid_mode.clone(), mirror: true })
                             })
-                            v.text("name", label, ts)
-                            if !mirror && off != 0i32 {
-                                let ds = v.style(ui.Style {
-                                    font: ui.Font.aligned(9.4, ui.FACE_TABULAR_MONO, .Center)
-                                    bg: .Some(p.well)
-                                    color: .Some(p.muted)
-                                    corners: .Squircle
-                                    radius: 4.0
-                                    pad: ui.Insets.xy(4.5, 1.0)
-                                })
-                                v.text("delta", offset_delta_text(off), ds)
-                            }
-                            let minus_id: str = mid.clone()
-                            let plus_id: str = mid.clone()
-                            icon_button(mut v, p, "m_minus_${j}", "minus", 20.0, 9.5, p.muted, "Trim ${mname} down", .TrimMember { id: minus_id, delta: -5i32 })
-                            icon_button(mut v, p, "m_plus_${j}", "plus", 20.0, 9.5, p.muted, "Trim ${mname} up", .TrimMember { id: plus_id, delta: 5i32 })
-                        })
-                    }
-                    v.space()
-                    let wrap_st = seg_wrap_style(mut v, p)
-                    v.row("mode_seg", ui.Box { style: wrap_st, w: .Hug, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
-                        let r1: str = rid_mode.clone()
-                        seg_button(mut v, p, "mode_offset", "Offset", !mirror, .SetGangModeOf { selector: r1, mirror: false })
-                        let r2: str = rid_mode.clone()
-                        seg_button(mut v, p, "mode_mirror", "Mirror", mirror, .SetGangModeOf { selector: r2, mirror: true })
+                        }
                     })
-                })
+                }
             }
         })
+    })
+}
+
+priv fn trim_member(
+    s: AppState, mut v: ui.View<Msg>, p: Look, member: gaffer.core.link.LinkOffset,
+    j: u64, is_ref: bool, mirror: bool, width: f32,
+) {
+    let name = light_name(s.desk, member.id)
+    let word = short_word(name)
+    let level = match find_light_index(s.desk, member.id) {
+        .Some(ix) => "${s.desk.lights[ix].state.brightness}%"
+        .None => "—"
+    }
+    let delta = !mirror && member.offset != 0
+    let font = label_font(word, 10.8, if is_ref { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let label = "${word} ${level}"
+    // Use the natural width for short names. In a crowded row only the
+    // name contracts; the level, badges and buttons stay at full width.
+    let room = width - 48.0 - (if is_ref { 35.0 } else { 0.0 }) - (if delta { 44.0 } else { 0.0 })
+    let compact = v.measure_text(label, font) > room
+    v.row("m_${j}", ui.Box { w: if compact { .Fixed { pt: width } } else { .Hug }, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center }, |mut v| {
+        if is_ref {
+            let ref_st = v.style(ui.Style {
+                bg: .Some(p.accent_soft)
+                corners: .Squircle
+                radius: 4.0
+                pad: ui.Insets.xy(4.5, 1.0)
+            })
+            v.row("ref_tag", ui.Box { style: ref_st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+                studio_text(mut v, "t", "REF", 8.8, ui.FACE_SEMIBOLD, p.accent_ink)
+            })
+        }
+        let ts = v.style(ui.Style { font, color: .Some(p.ink) })
+        if compact {
+            v.text_box("name", word, .Fill, .Fixed { pt: 16.0 }, ts)
+            v.text("level", level, ts)
+        } else {
+            v.text("name", label, ts)
+        }
+        if delta {
+            let ds = v.style(ui.Style {
+                font: ui.Font.aligned(9.4, ui.FACE_TABULAR_MONO, .Center)
+                bg: .Some(p.well)
+                color: .Some(p.muted)
+                corners: .Squircle
+                radius: 4.0
+                pad: ui.Insets.xy(4.5, 1.0)
+            })
+            v.text("delta", offset_delta_text(member.offset), ds)
+        }
+        icon_button(mut v, p, "m_minus_${j}", .Minus, 20.0, 9.5, p.muted, "Trim ${name} down", .TrimMember { id: member.id.clone(), delta: -5 })
+        icon_button(mut v, p, "m_plus_${j}", .Plus, 20.0, 9.5, p.muted, "Trim ${name} up", .TrimMember { id: member.id.clone(), delta: 5 })
     })
 }
 
@@ -1652,7 +1702,7 @@ priv fn draw_color_subrow(
 ) {
     let light = s.desk.lights[li]
     let id: str = light.id.clone()
-    let lit: bool = light.online && light.state.on
+    let lit = studio_output(s, light) > 0u8
     let is_hsv: bool = light.state.color_mode is .Hsv
     let hex: str = light_hex(light)
     let fill: ui.Color = light_emitted_color(light)
@@ -1727,7 +1777,7 @@ priv fn draw_color_subrow(
 priv fn draw_loose_row(s: AppState, li: u64, row_num: u64, selected: bool, mut v: ui.View<Msg>, p: Look, content_w: f32) {
     let light = s.desk.lights[li]
     let id: str = light.id.clone()
-    let lit: bool = light.online && light.state.on
+    let lit = studio_output(s, light) > 0u8
     let fill: ui.Color = light_emitted_color(light)
     let is_hsv: bool = light.capabilities.supports_color && light.state.color_mode is .Hsv
     let show_sub: bool = light.capabilities.supports_color && (selected || s.pro_mode)
@@ -1756,10 +1806,10 @@ priv fn draw_loose_row(s: AppState, li: u64, row_num: u64, selected: bool, mut v
                         status_orb(mut v, p, "orb", fill, lit, light.online)
                         let name_pt: f32 = if content_w < 680.0 { 11.4 } else { 12.2 }
                         let ns = v.style(ui.Style {
-                            font: ui.Font.sized(name_pt, ui.FACE_SEMIBOLD)
+                            font: label_font(light.name, name_pt, ui.FACE_SEMIBOLD)
                             color: .Some(if light.online { p.ink } else { p.muted })
                         })
-                        v.text("name", light.name, ns)
+                        v.text_box("name", light.name, .Fill, .Fixed { pt: 17.0 }, ns)
                     })
                     if has_line2 {
                         v.row("line2", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
@@ -1775,13 +1825,13 @@ priv fn draw_loose_row(s: AppState, li: u64, row_num: u64, selected: bool, mut v
                                     font: ui.Font.sized(9.6, if s.pro_mode { ui.FACE_TABULAR_MONO } else { ui.FACE_MEDIUM })
                                     color: .Some(p.muted)
                                 })
-                                v.text_box("detail", sub_text, .Fill, .Hug, ds)
+                                v.text_box("detail", sub_text, .Fill, .Fixed { pt: 14.0 }, ds)
                             } else if !light.online && !light.last_error.is_empty() {
                                 let es = v.style(ui.Style {
-                                    font: ui.Font.sized(9.4, ui.FACE_MEDIUM)
+                                    font: label_font(light.last_error, 9.4, ui.FACE_MEDIUM)
                                     color: .Some(p.danger)
                                 })
-                                v.text_box("err", light.last_error, .Fill, .Hug, es)
+                                v.text_box("err", light.last_error, .Fill, .Fixed { pt: 14.0 }, es)
                             }
                         })
                     }
@@ -1902,17 +1952,17 @@ priv fn draw_instrument_list(s: AppState, mut v: ui.View<Msg>, p: Look, list_w: 
 
 priv fn meta_line(mut v: ui.View<Msg>, p: Look, key: str, label: str, value: str) {
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        let font = label_font(label, 10.5, ui.FACE_MEDIUM)
         let ks = v.style(ui.Style {
-            font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
+            font
             color: .Some(p.muted)
         })
-        v.text("k", label, ks)
-        v.space()
+        bounded_label(mut v, "k", label, font, ks, 126.0)
         let vs = v.style(ui.Style {
-            font: ui.Font.aligned(10.5, ui.FACE_TABULAR_MONO, .Right)
+            font: ui.Font.aligned(10.5, label_face(value, ui.FACE_TABULAR_MONO), .Right)
             color: .Some(p.ink)
         })
-        v.text("v", value, vs)
+        v.text_box("v", value, .Fill, .Hug, vs)
     })
 }
 
@@ -1936,7 +1986,7 @@ priv fn collapsible_section_header(mut v: ui.View<Msg>, p: Look, key: str, label
         let ls = v.style(ui.Style { font: ui.Font.sized(9.8, ui.FACE_SEMIBOLD), color: .Some(p.muted) })
         v.text("lbl", label, ls)
         v.space()
-        v.system_symbol("chev", if open { "chevron.down" } else { "chevron.right" }, 10.0, 9.0, 2u8, ui.IconTint.Color { color: p.muted })
+        desk_icon(mut v, "chev", if open { .Down } else { .Right }, 10.0, 9.0, 2u8, p.muted)
     })
     v.on_click(move msg)
 }
@@ -2006,20 +2056,24 @@ priv fn draw_inspector_header_actions(
     identify_selector: str,
     identify_label: str,
 ) {
-    icon_button(mut v, p, "identify_head", "light.beacon.max", 24.0, 12.5, p.muted, identify_label, .Identify { id: identify_selector.clone() })
+    icon_button(mut v, p, "identify_head", .Identify, 24.0, 12.5, p.muted, identify_label, .Identify { id: identify_selector.clone() })
     let pin_ink: ui.Color = if s.inspector_pinned { p.accent_ink } else { p.muted }
     icon_button(
         mut v,
         p,
         "pin_head",
-        if s.inspector_pinned { "pin.fill" } else { "pin" },
+        if s.inspector_pinned { .Pinned } else { .Pin },
         24.0,
         11.5,
         pin_ink,
         if s.inspector_pinned { "Unpin Inspector" } else { "Pin Inspector to current selection" },
         .ToggleInspectorPin,
     )
-    x_button(mut v, p, "close_head", .CloseInspector)
+    if s.studio.enabled {
+        studio_close(mut v, p, "close_head", "Close Inspector", .CloseInspector)
+    } else {
+        x_button(mut v, p, "close_head", .CloseInspector)
+    }
 }
 
 /// Selection-following Inspector (Farrago + Loopback craft): retargets cleanly to Master,
@@ -2031,7 +2085,11 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
         pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 12.0 }
     })
     let row: u64 = s.inspected_row()
-    let target: Option<RowTarget> = row_target(s.desk, row)
+    let target: Option<RowTarget> = if s.studio.enabled {
+        if s.inspector_id.is_empty() { .Some(.Master) }
+        else if find_light_index(s.desk, s.inspector_id) is .Some(ix) { .Some(.Light { ix }) }
+        else { .None }
+    } else { row_target(s.desk, row) }
     v.col("inspector", ui.Box { style: drawer_st, w: .Fixed { pt: 276.0 }, h: .Fill, gap: 10.0 }, |mut v| {
         match target {
             .None => {
@@ -2043,7 +2101,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 let k_c: u16 = gaffer.core.color.clamp_kelvin(gst.kelvin)
                 let fill: ui.Color = emitted_color_of_state(gst)
                 v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
-                    status_orb(mut v, p, "orb", fill, lit_count(s.desk) > 0u32, true)
+                    status_orb(mut v, p, "orb", fill, output_count(s) > 0u32, true)
                     let ts = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
                     v.text_box("title", "Master Rig", .Fill, .Hug, ts)
                     draw_inspector_header_actions(s, mut v, p, "all", "Identify all lights")
@@ -2053,7 +2111,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                     v.col("inspector_body", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 } }, |mut v| {
                         let g0 = settings_group_style(mut v, p)
                         v.col("rig_status", ui.Box { style: g0, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                            meta_line(mut v, p, "lit", "Status", rig_lit_text(s.desk))
+                            meta_line(mut v, p, "lit", "Status", rig_lit_text(s))
                             meta_line(mut v, p, "avg", "Average", "${gst.brightness}% · ${k_c}K")
                             meta_line(mut v, p, "count", "Rig", "${plural_count(s.desk.lights.len(), "light", "lights")} · ${plural_count(s.desk.links.len(), "gang", "gangs")}")
                         })
@@ -2083,9 +2141,9 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 let rk: u16 = gaffer.core.color.clamp_kelvin(ref_light.state.kelvin)
                 let fill: ui.Color = light_emitted_color(ref_light)
                 v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
-                    v.system_symbol("link", "link", 13.0, 11.5, 2u8, ui.IconTint.Color { color: fill })
-                    let ts = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
-                    v.text_box("title", gname, .Fill, .Hug, ts)
+                    desk_icon(mut v, "link", .Link, 13.0, 11.5, 2u8, fill)
+                    let ts = v.style(ui.Style { font: label_font(gname, 12.5, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+                    v.text_box("title", gname, .Fill, .Fixed { pt: 19.0 }, ts)
                     draw_inspector_header_actions(s, mut v, p, rid.clone(), "Identify ${gname}")
                 })
                 let scroll_st = v.style(ui.Style { bg: .Some(p.deck) })
@@ -2132,7 +2190,8 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 let light = s.desk.lights[ix]
                 let lid: str = light.id.clone()
                 let settings = settings_of(light)
-                let lit: bool = light.online && light.state.on
+                let output = studio_output(s, light)
+                let lit = output > 0u8
                 let fill: ui.Color = light_emitted_color(light)
                 let k_c: u16 = gaffer.core.color.clamp_kelvin(light.state.kelvin)
                 let is_renaming: bool = s.renaming_id == lid
@@ -2142,7 +2201,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                         match rename_field_value(s, lid.clone()) {
                             .Some(fld) => {
                                 let cap_id: str = lid.clone()
-                                let rst = field_style(mut v, p, "rename_field")
+                                let rst = field_style(mut v, p, "rename_field", fld.value)
                                 v.text_field("rename_field", "Custom name", fld, .{ style: rst, h: .Fixed { pt: 26.0 } }, |move c| .RenameChange {
                                     id: cap_id.clone(),
                                     change: move c,
@@ -2152,11 +2211,15 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             }
                             .None => {}
                         }
-                        icon_button(mut v, p, "rename_ok", "checkmark", 22.0, 11.0, p.accent_ink, "Save name", .RenameSave { id: lid.clone() })
+                        icon_button(mut v, p, "rename_ok", .Check, 22.0, 11.0, p.accent_ink, "Save name", .RenameSave { id: lid.clone() })
                     } else {
-                        let ts = v.style(ui.Style { font: ui.Font.sized(12.8, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
-                        v.text_box("title", light.name, .Fill, .Hug, ts)
-                        icon_button(mut v, p, "rename_pencil", "pencil", 22.0, 11.0, p.muted, "Rename ${light.name}", .StartRename { id: lid.clone() })
+                        let font = label_font(light.name, 12.8, ui.FACE_SEMIBOLD)
+                        let ts = v.style(ui.Style { font, color: .Some(p.ink) })
+                        // The 252pt header also holds the orb, four actions and five gaps.
+                        let title = if v.measure_text(light.name, font) > 123.0 { studio_short(light.name) } else { light.name.clone() }
+                        v.text_box("title", title, .Fill, .Fixed { pt: 19.0 }, ts)
+                        v.describe(0u8, light.name)
+                        icon_button(mut v, p, "rename_pencil", .Edit, 22.0, 11.0, p.muted, "Rename ${light.name}", .StartRename { id: lid.clone() })
                     }
                     draw_inspector_header_actions(s, mut v, p, lid.clone(), "Identify ${light.name}")
                 })
@@ -2176,7 +2239,9 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                         // 1. LIVE TELEMETRY FIRST (State, Battery, Wi-Fi, Errors)
                         let g0 = settings_group_style(mut v, p)
                         v.col("live_status", ui.Box { style: g0, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                            meta_line(mut v, p, "state", "State", state_summary)
+                            let scaled = light.online && (s.blackout_active || s.studio.scale != 100u8 || !s.studio.solo.is_empty())
+                            meta_line(mut v, p, "state", if scaled { "Mix" } else { "State" }, state_summary)
+                            if scaled { meta_line(mut v, p, "output", "Output", "${output}%") }
                             if light.battery is .Some(_) {
                                 meta_line(mut v, p, "bat", "Battery", battery_text(light))
                             }
@@ -2216,9 +2281,9 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                                                 let lab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
                                                 v.text("label", "Min battery", lab)
                                                 v.space()
-                                                icon_button(mut v, p, "min_minus", "minus", 22.0, 10.0, p.muted, "Lower min battery", .AdjustMinBattery { id: lid.clone(), delta: -5i32 })
+                                                icon_button(mut v, p, "min_minus", .Minus, 22.0, 10.0, p.muted, "Lower min battery", .AdjustMinBattery { id: lid.clone(), delta: -5i32 })
                                                 readout(mut v, p, "min_val", "${settings.energy_saving.minimum_battery_level}%", 36.0, 11.0)
-                                                icon_button(mut v, p, "min_plus", "plus", 22.0, 10.0, p.muted, "Raise min battery", .AdjustMinBattery { id: lid.clone(), delta: 5i32 })
+                                                icon_button(mut v, p, "min_plus", .Plus, 22.0, 10.0, p.muted, "Raise min battery", .AdjustMinBattery { id: lid.clone(), delta: 5i32 })
                                             })
                                         }
                                     }
@@ -2341,16 +2406,15 @@ priv fn draw_footer(s: AppState, mut v: ui.View<Msg>, p: Look) {
             let on: bool = gaffer.core.hand.Options.get(s.desk.options, name) ?? false
             hand_toggle_pill(mut v, p, "hand_${i}", title, on, .SetHandOption { name: name, on: !on })
         }
-        v.space()
         if !cue_note.is_empty() {
-            let cs = v.style(ui.Style { font: ui.Font.sized(10.4, ui.FACE_MEDIUM), color: .Some(p.muted) })
-            v.text("cue_status", cue_note, cs)
-        }
+            let cs = v.style(ui.Style { font: ui.Font.aligned(10.4, label_face(cue_note, ui.FACE_MEDIUM), .Right), color: .Some(p.muted) })
+            v.text_box("cue_status", cue_note, .Fill, .Fixed { pt: 16.0 }, cs)
+        } else { v.space() }
         symbol_pill(
             mut v,
             p,
             "curves",
-            "point.topleft.down.to.point.bottomright.curvepath",
+            .Curve,
             "Curves…",
             s.open_panel is .HandCurves,
             26.0,
@@ -2403,14 +2467,14 @@ priv fn anchored_popover(
 
 struct MenuActionSpec {
     key: str
-    symbol: str
+    symbol: DeskIcon
     title: str
     subtitle: str
 }
 
 priv fn menu_action_row(mut v: ui.View<Msg>, p: Look, spec: MenuActionSpec, move msg: Msg) {
     let key: str = spec.key
-    let symbol: str = spec.symbol
+    let symbol = spec.symbol
     let title: str = spec.title
     let subtitle: str = spec.subtitle
     let row_st = v.style(ui.Style {
@@ -2422,7 +2486,7 @@ priv fn menu_action_row(mut v: ui.View<Msg>, p: Look, spec: MenuActionSpec, move
         pad: ui.Insets.xy(9.0, 7.0)
     })
     v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 9.0, align: .Center }, |mut v| {
-        v.system_symbol("ico", symbol, 18.0, 13.5, 2u8, ui.IconTint.Color { color: p.accent_ink })
+        desk_icon(mut v, "ico", symbol, 18.0, 13.5, 2u8, p.accent_ink)
         v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 1.5 }, |mut v| {
             let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
             v.text("title", title, ts)
@@ -2438,9 +2502,9 @@ priv fn draw_add_menu(mut v: ui.View<Msg>, p: Look) {
     anchored_popover(mut v, "add_menu_overlay", 54.0, 108.0, |mut v| {
         let panel_st = popover_panel_style(mut v, p)
         v.col("add_menu_panel", ui.Box { style: panel_st, w: .Fixed { pt: 264.0 }, h: .Hug, gap: 4.0 }, |mut v| {
-            menu_action_row(mut v, p, MenuActionSpec { key: "act_ip", symbol: "plus.circle", title: "Add Light by IP…", subtitle: "Connect an Elgato endpoint on port 9123" }, .OpenAddDevice)
-            menu_action_row(mut v, p, MenuActionSpec { key: "act_gang", symbol: "link", title: "Create New Gang…", subtitle: "Link two or more lamps in Offset or Mirror" }, .OpenCreateGang)
-            menu_action_row(mut v, p, MenuActionSpec { key: "act_rescan", symbol: "arrow.clockwise", title: "Rescan LAN", subtitle: "Send an active mDNS discovery query" }, .Rescan)
+            menu_action_row(mut v, p, MenuActionSpec { key: "act_ip", symbol: .PlusCircle, title: "Add Light by IP…", subtitle: "Connect an Elgato endpoint on port 9123" }, .OpenAddDevice)
+            menu_action_row(mut v, p, MenuActionSpec { key: "act_gang", symbol: .Link, title: "Create New Gang…", subtitle: "Link two or more lamps in Offset or Mirror" }, .OpenCreateGang)
+            menu_action_row(mut v, p, MenuActionSpec { key: "act_rescan", symbol: .Rescan, title: "Rescan LAN", subtitle: "Send an active mDNS discovery query" }, .Rescan)
         })
     })
 }
@@ -2451,7 +2515,7 @@ priv fn draw_add_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
         v.col("add_panel", ui.Box { style: panel_st, w: .Fixed { pt: 344.0 }, h: .Hug, gap: 8.0 }, |mut v| {
             v.row("head", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
                 let ts = v.style(ui.Style { font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
-                v.system_symbol("icon", "plus", 16.0, 12.0, 2u8, ui.IconTint.Color { color: p.accent_ink })
+                desk_icon(mut v, "icon", .Plus, 16.0, 12.0, 2u8, p.accent_ink)
                 v.text("title", "Add Light by IP", ts)
                 v.space()
                 x_button(mut v, p, "close", .AddDeviceCancel)
@@ -2481,33 +2545,30 @@ priv fn draw_create_gang_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
         let panel_st = popover_panel_style(mut v, p)
         v.col("gang_panel", ui.Box { style: panel_st, w: .Fixed { pt: 360.0 }, h: .Hug, gap: 8.0 }, |mut v| {
             v.row("head", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
-                v.system_symbol("icon", "link", 15.0, 12.0, 2u8, ui.IconTint.Color { color: p.accent_ink })
+                desk_icon(mut v, "icon", .Link, 15.0, 12.0, 2u8, p.accent_ink)
                 let ts = v.style(ui.Style { font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
                 v.text("title", "Create New Gang", ts)
                 v.space()
                 x_button(mut v, p, "close", .ClosePanel)
             })
             let desc = v.style(ui.Style { font: ui.Font.sized(10.8, ui.FACE_REGULAR), color: .Some(p.muted) })
-            v.text("desc", "Pick two or more lamps to move together as one instrument.", desc)
+            v.text_box("desc", "Pick two or more lamps to move together as one instrument.", .Fill, .Hug, desc)
             let works_n: u64 = s.desk.lights.len()
-            let idx: u64 = 0u64
-            while idx < works_n {
-                v.row("pick_row_${idx}", ui.Box { h: .Hug, w: .Fill, gap: 5.0, align: .Center }, |mut v| {
-                    let a: u64 = idx
-                    let id_a: str = s.desk.lights[a].id.clone()
-                    let name_a: str = s.desk.lights[a].name.clone()
-                    let sel_a: bool = vec_contains(s.gang_pick, id_a)
-                    pill_sized(mut v, p, "pick_${a}", name_a, if sel_a { PillTone.Accent } else { PillTone.Neutral }, 24.0, 8.0, 10.5, .ToggleGangPick { id: id_a })
-                    if idx + 1u64 < works_n {
-                        let b: u64 = idx + 1u64
-                        let id_b: str = s.desk.lights[b].id.clone()
-                        let name_b: str = s.desk.lights[b].name.clone()
-                        let sel_b: bool = vec_contains(s.gang_pick, id_b)
-                        pill_sized(mut v, p, "pick_${b}", name_b, if sel_b { PillTone.Accent } else { PillTone.Neutral }, 24.0, 8.0, 10.5, .ToggleGangPick { id: id_b })
+            v.scroll("choices", ui.Box { w: .Fill, h: .Hug, max_h: 248.0 }, |mut v| {
+                v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                    for row in 0..((works_n + 1u64) / 2u64) {
+                        let start = row * 2u64
+                        v.row("pick_row_${start}", ui.Box { h: .Hug, w: .Fill, gap: 5.0, align: .Center }, |mut v| {
+                            for i in start..std.num.min(start + 2u64, works_n) {
+                                let light = s.desk.lights[i]
+                                let tone = if vec_contains(s.gang_pick, light.id) { PillTone.Accent } else { PillTone.Neutral }
+                                pill_sized(mut v, p, "pick_${i}", light.name, tone, 24.0, 8.0, 10.5, .ToggleGangPick { id: light.id.clone() }, 144.0)
+                                v.describe_click_label(light.name)
+                            }
+                        })
                     }
                 })
-                idx += 2u64
-            }
+            })
             v.row("gang_mode_row", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
                 let ml = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) })
                 v.text("mode_lab", "MODE", ml)
@@ -2539,18 +2600,18 @@ priv fn draw_save_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
         v.col("save_panel", ui.Box { style: panel_st, w: .Fixed { pt: 340.0 }, h: .Hug, gap: 8.0 }, |mut v| {
             v.row("head", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
                 let ts = v.style(ui.Style { font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
-                v.text("title", "Save Current Look as Cue", ts)
+                v.text("title", if s.studio.enabled { "Save new scene" } else { "Save Current Look as Cue" }, ts)
                 v.space()
                 x_button(mut v, p, "close", .ClosePanel)
             })
             v.row("entry", ui.Box { h: .Fixed { pt: 28.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
                 v.col("field_wrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                    gaffer_field(mut v, p, "scene_name", "Cue name (e.g. Keynote)", s.scene_name, 28.0, |move c| on_scene_name(move c))
+                    gaffer_field(mut v, p, "scene_name", "Scene name (e.g. Keynote)", s.scene_name, 28.0, |move c| on_scene_name(move c))
                     v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SaveScene)
                 })
                 pill_sized(mut v, p, "save", "Save", PillTone.Accent, 28.0, 11.0, 11.2, .SaveScene)
             })
-            if !s.desk.scenes.is_empty() {
+            if !s.studio.enabled && !s.desk.scenes.is_empty() {
                 let rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
                 v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
                 for i in 0..s.desk.scenes.len() {
@@ -2571,10 +2632,10 @@ priv fn draw_save_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
                         v.canvas_static("swatch", ui.Size { w: 42.0, h: 18.0 }, |mut c| {
                             paint_swatch_bar(mut c, 42.0, 18.0, sw.clone(), p)
                         })
-                        let ns = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(p.ink) })
-                        v.text_box("name", name, .Fill, .Hug, ns)
+                        let ns = v.style(ui.Style { font: label_font(name, 11.5, ui.FACE_MEDIUM), color: .Some(p.ink) })
+                        v.text_box("name", name, .Fill, .Fixed { pt: 18.0 }, ns)
                         pill_sized(mut v, p, "apply_${i}", "Apply", PillTone.Neutral, 22.0, 7.0, 10.2, .ApplyScene { name: name.clone() })
-                        pill_sized(mut v, p, "del_${i}", "Delete", PillTone.Danger, 22.0, 7.0, 10.2, .DeleteScene { name: name.clone() })
+                        pill_sized(mut v, p, "del_${i}", "Delete…", PillTone.Danger, 22.0, 7.0, 10.2, .AskDelete { name: name.clone() })
                     })
                 }
             }
@@ -2588,7 +2649,7 @@ priv fn draw_more_cues_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
         v.col("more_cues_panel", ui.Box { style: panel_st, w: .Fixed { pt: 340.0 }, h: .Hug, gap: 8.0 }, |mut v| {
             v.row("head", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
                 let ts = v.style(ui.Style { font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
-                v.text("title", "All Saved Cues (${s.desk.scenes.len()})", ts)
+                v.text("title", "Saved scenes (${s.desk.scenes.len()})", ts)
                 v.space()
                 x_button(mut v, p, "close", .ClosePanel)
             })
@@ -2612,10 +2673,10 @@ priv fn draw_more_cues_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             v.canvas_static("swatch", ui.Size { w: 42.0, h: 18.0 }, |mut c| {
                                 paint_swatch_bar(mut c, 42.0, 18.0, sw.clone(), p)
                             })
-                            let ns = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(p.ink) })
-                            v.text_box("name", name, .Fill, .Hug, ns)
+                            let ns = v.style(ui.Style { font: label_font(name, 11.5, ui.FACE_MEDIUM), color: .Some(p.ink) })
+                            v.text_box("name", name, .Fill, .Fixed { pt: 18.0 }, ns)
                             pill_sized(mut v, p, "apply_${i}", "Apply", PillTone.Neutral, 22.0, 7.0, 10.2, .ApplyScene { name: name.clone() })
-                            pill_sized(mut v, p, "del_${i}", "Delete", PillTone.Danger, 22.0, 7.0, 10.2, .DeleteScene { name: name.clone() })
+                            pill_sized(mut v, p, "del_${i}", "Delete…", PillTone.Danger, 22.0, 7.0, 10.2, .AskDelete { name: name.clone() })
                         })
                     }
                 })
@@ -2645,6 +2706,9 @@ priv fn draw_prefs_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
                     seg_button_sized(mut v, p, "theme_light", "Light", s.theme_pref is .Light, 10.0, 20.0, 8.0, .SetThemePref { pref: .Light })
                 })
             })
+            if !s.studio.enabled {
+                pill(mut v, p, "studio", "Switch to Studio", .Accent, .StudioClassic)
+            }
             v.row("pro_mode_row", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
                 let plab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
                 v.text("label", "Pro Readouts (mired · dBm · hex)", plab)
@@ -2691,7 +2755,7 @@ priv fn draw_prefs_popover(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 }
                 v.space()
                 let kb = v.style(ui.Style { font: ui.Font.sized(9.4, ui.FACE_TABULAR_MONO), color: .Some(p.muted) })
-                v.text("shortcut_hint", "⇧⌘M Mini · ⌘/ Pro · B Blackout", kb)
+                v.text("shortcut_hint", if std.os.macos() { "⇧⌘M Mini · ⌘/ Pro · B Blackout" } else { "Ctrl Shift M Mini · Ctrl / Pro · B Blackout" }, kb)
             })
         })
     })
@@ -2768,10 +2832,7 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
     })
     v.stack("hand_overlay", ui.Box { style: overlay_st, w: .Fill, h: .Fill }, |mut v| {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePanel)
-        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
-        v.on_click(.ClosePanel)
-        v.decorative()
+        sheet_backdrop(mut v, v.scope_id().child("center").child("hand_panel"))
         v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }, |mut v| {
             let panel_st = v.style(ui.Style {
                 overlay: true
@@ -2788,15 +2849,19 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 shadow_dy: 10.0
                 shadow_alpha: if p.dark { 0.56 } else { 0.22 }
             })
-            v.col("hand_panel", ui.Box { style: panel_st, w: .Fixed { pt: 684.0 }, h: .Hug, gap: 8.0 }, |mut v| {
+            let width = std.num.min<f32>(684.0, v.width() - 24.0)
+            v.col("hand_panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 8.0 }, |mut v| {
+                v.describe_dialog()
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePanel)
                 v.row("head", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 8.0, align: .Center }, |mut v| {
-                    v.system_symbol("icon", "point.topleft.down.to.point.bottomright.curvepath", 17.0, 13.0, 2u8, ui.IconTint.Color { color: p.accent_ink })
+                    if s.studio.enabled && std.os.macos() { studio_close(mut v, p, "close", "Close", .ClosePanel) }
+                    desk_icon(mut v, "icon", .Curve, 17.0, 13.0, 2u8, p.accent_ink)
                     let ts = v.style(ui.Style { font: ui.Font.sized(13.8, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
                     v.text("title", "The Hand", ts)
                     let sub = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
                     v.text("sub", "How your lights transition · example planner curves", sub)
                     v.space()
-                    x_button(mut v, p, "close", .ClosePanel)
+                    if !s.studio.enabled || !std.os.macos() { x_button(mut v, p, "close", .ClosePanel) }
                 })
                 // Row 1: Tungsten + Fade + Soft Switch (3 tiles × 214pt + 2×8pt = 658pt)
                 v.row("row1", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Start }, |mut v| {
@@ -2811,7 +2876,7 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             caption: "Warms white balance as it dims"
                             left_cap: "0% · 2900K"
                             right_cap: "100% · 5600K"
-                            tile_w: 214.0
+                            tile_w: (width - 44.0) / 3.0
                             plot_h: 74.0
                         },
                         |mut c, w, h, lk| paint_hand_tungsten(mut c, w, h, lk),
@@ -2827,7 +2892,7 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             caption: "Perceptual step ramp (20% → 85%)"
                             left_cap: "0 ms"
                             right_cap: "${hand_fade_span_ms()} ms"
-                            tile_w: 214.0
+                            tile_w: (width - 44.0) / 3.0
                             plot_h: 74.0
                         },
                         |mut c, w, h, lk| paint_hand_fade(mut c, w, h, lk),
@@ -2843,7 +2908,7 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             caption: "3% ember hold before settling off"
                             left_cap: "150 ms ember"
                             right_cap: "750 ms out"
-                            tile_w: 214.0
+                            tile_w: (width - 44.0) / 3.0
                             plot_h: 74.0
                         },
                         |mut c, w, h, lk| paint_hand_soft(mut c, w, h, lk),
@@ -2862,7 +2927,7 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             caption: "Staggers rig switches one lamp at a time"
                             left_cap: "lamp 1"
                             right_cap: "lamp 3"
-                            tile_w: 325.0
+                            tile_w: (width - 36.0) / 2.0
                             plot_h: 74.0
                         },
                         |mut c, w, h, lk| paint_hand_turn(mut c, w, h, lk),
@@ -2878,7 +2943,7 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             caption: "Gentle brightness dip on Identify"
                             left_cap: "0 ms"
                             right_cap: "400 ms"
-                            tile_w: 325.0
+                            tile_w: (width - 36.0) / 2.0
                             plot_h: 74.0
                         },
                         |mut c, w, h, lk| paint_hand_nod(mut c, w, h, lk),
@@ -2886,7 +2951,7 @@ priv fn draw_hand_curves(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 })
                 v.row("foot", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }, |mut v| {
                     let hint = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
-                    v.text("hint", "Toggle any behavior directly above or from the footer bar · Esc to close", hint)
+                    v.text("hint", "Changes take effect immediately · Esc to close", hint)
                     v.space()
                     pill_sized(mut v, p, "done", "Done", PillTone.Accent, 26.0, 14.0, 11.5, .ClosePanel)
                 })
@@ -2909,11 +2974,11 @@ priv fn draw_about_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
     })
     v.stack("about_overlay", ui.Box { style: overlay_st, w: .Fill, h: .Fill }, |mut v| {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePanel)
-        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
-        v.on_click(.ClosePanel)
+        sheet_backdrop(mut v, v.scope_id().child("center").child("about_card"))
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
             let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
                 bg: .Some(p.deck)
                 border_w: 0.75
                 border: .Some(p.hairline)
@@ -2926,6 +2991,8 @@ priv fn draw_about_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 glass_rim: .Some(glass_rim())
             })
             v.col("about_card", ui.Box { style: panel_st, w: .Fixed { pt: 360.0 }, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .ClosePanel)
                 let title_st = v.style(ui.Style { font: ui.Font.aligned(20.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.ink) })
                 let ver_st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, .Center), color: .Some(p.muted) })
                 let tag_st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: .Some(p.ink) })
@@ -2980,9 +3047,8 @@ priv fn draw_toast(s: AppState, mut v: ui.View<Msg>, p: Look) {
                     shadow_alpha: if p.dark { 0.44 } else { 0.14 }
                 })
                 v.row("toast", ui.Box { style: toast_st, w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    let ts = v.style(ui.Style { font: ui.Font.sized(11.4, ui.FACE_MEDIUM), color: .Some(p.ink) })
-                    v.text("text", s.toast, ts)
-                    x_button(mut v, p, "dismiss", .DismissToast)
+                    studio_text(mut v, "text", s.toast, 11.4, ui.FACE_MEDIUM, p.ink, v.width() - 90.0)
+                    if s.open_panel is .None { x_button(mut v, p, "dismiss", .DismissToast) }
                 })
             })
         })
@@ -3029,16 +3095,33 @@ fn bind_keys(s: AppState, mut v: ui.View<Msg>) {
 }
 
 pub fn draw(s: AppState, mut v: ui.View<Msg>) {
-    let p: Look = look_for(s)
+    let p: Look = if s.studio.enabled { studio_look(s) } else { look_for(s) }
+    let root_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.zero() })
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }, |mut v| {
+        if s.studio.enabled {
+            draw_studio(s, mut v, p)
+        } else {
+            draw_classic(s, mut v, p)
+        }
+        draw_panels(s, mut v, p)
+    })
+}
+
+priv fn draw_classic(s: AppState, mut v: ui.View<Msg>, p: Look) {
     let total_w: f32 = v.width()
     let inspector_open: bool = s.is_inspector_open()
     let drawer_w: f32 = if inspector_open { 276.0 } else { 0.0 }
     let main_w: f32 = std.num.max<f32>(320.0, total_w - drawer_w - (if inspector_open { 1.0 } else { 0.0 }))
-    let root_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.zero() })
-    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }, |mut v| {
         bind_keys(s, mut v)
         v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: v.style(ui.Style { bg: .Some(p.canvas) }) }, |mut v| {
             draw_console_bar(s, mut v, p)
+            if s.mode is .Live && s.desk.output_active() {
+                v.row("shared_output", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, pad: ui.Insets.xy(14.0, 0.0), gap: 8.0, align: .Center }, |mut v| {
+                    studio_line(mut v, "status", "Studio output: ${desk_output_hint(s)}", 12.0, ui.FACE_MEDIUM, p.warn)
+                    studio_button(mut v, p, "reset", "Reset Output", false, .ResetOutput)
+                    studio_button(mut v, p, "studio", "Open Studio", false, .StudioClassic)
+                })
+            }
             let bar_rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
             v.rect("bar_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: bar_rule_st })
             draw_cue_strip(s, mut v, p, total_w)
@@ -3057,8 +3140,16 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
             v.rect("footer_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: bar_rule_st })
             draw_footer(s, mut v, p)
         })
+}
+
+priv fn draw_panels(s: AppState, mut v: ui.View<Msg>, p: Look) {
         match s.open_panel {
             .None => {}
+            .ConfirmDelete => delete_sheet(s, mut v, p)
+            .AddDevice if s.studio.enabled => add_sheet(s, mut v, p)
+            .CreateGang if s.studio.enabled => gang_sheet(s, mut v, p)
+            .SaveCue if s.studio.enabled => save_sheet(s, mut v, p)
+            .MoreCues if s.studio.enabled => scenes_sheet(s, mut v, p)
             .AddMenu => draw_add_menu(mut v, p)
             .AddDevice => draw_add_popover(s, mut v, p)
             .CreateGang => draw_create_gang_popover(s, mut v, p)
@@ -3067,48 +3158,68 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
             .Prefs => draw_prefs_popover(s, mut v, p)
             .HandCurves => draw_hand_curves(s, mut v, p)
             .About => draw_about_sheet(s, mut v, p)
+            .QuickFind => studio_find(s, mut v, p)
+            .Color => studio_color_sheet(s, mut v, p)
+            .Balance => studio_balance(s, mut v, p)
+            .Shortcuts => studio_shortcuts(mut v, p)
+            .PreviewInfo => studio_preview_info(mut v, p)
+            .Links => studio_links(s, mut v, p)
+            .Navigation => studio_navigation(s, mut v, p)
         }
         if !s.toast.is_empty() && !(s.open_panel is .HandCurves) && !(s.open_panel is .About) {
             draw_toast(s, mut v, p)
         }
-    })
 }
 
-/// 320pt Pop-Out Mini Desk (`FloatingPanel`): always-on-top compact studio lighting deck
+/// Put Blackout first so even an unusually long Solo name can't hide it.
+priv fn desk_output_hint(s: AppState) -> str {
+    let status = if s.desk.blackout { "Blackout · " } else { "" }
+    status.push("Master ${s.desk.master_scale}%")
+    if !s.desk.solo_id.is_empty() {
+        let name = studio_short(light_name(s.desk, s.desk.solo_id))
+        status.push(" · Solo: ${name}")
+    }
+    status
+}
+
+fn mini_hint(s: AppState) -> str {
+    if s.mode is .Live && s.desk.output_active() { return desk_output_hint(s) }
+    if std.os.macos() { "⇧⌘M Mini · B Blackout · ⌘Z Undo" } else { "Ctrl Shift M Mini · B Blackout · Ctrl Z Undo" }
+}
+
+/// 340pt Pop-Out Mini Desk (`FloatingPanel`): always-on-top compact studio lighting deck
 /// that floats over Zoom, OBS, or Keynote without stealing focus.
 pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
-    let p: Look = look_for(s)
+    let p: Look = if s.studio.enabled { studio_look(s) } else { look_for(s) }
     let w: f32 = std.num.max<f32>(320.0, v.width())
     let slider_w: f32 = std.num.max<f32>(180.0, w - 46.0)
     let row_fader_w: f32 = std.num.max<f32>(80.0, w - 233.0)
     let drag_on: bool = s.mini_drag_active
     let gst = s.desk.group.state
-    let lit_n: u32 = lit_count(s.desk)
-    let master_on: bool = lit_n > 0u32
+    let master_level = if s.studio.enabled { s.studio.scale } else { gst.brightness }
+    let emitting = output_count(s) > 0u32
+    let master_on = lit_count(s.desk) > 0u32
     let master_fill: ui.Color = emitted_color_of_state(gst)
     let master_k: u16 = gaffer.core.color.clamp_kelvin(gst.kelvin)
 
-    let outer_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        pad: ui.Insets.all(1.0)
-    })
     let card_st = v.style(ui.Style {
         bg: .Some(p.deck)
-        border_w: 1.0
-        border: .Some(p.hairline)
         corners: .Squircle
-        radius: 14.0
-        glass_rim: .Some(glass_rim())
+        radius: MINI_RADIUS
     })
     let body_st = v.style(ui.Style { bg: .Some(p.canvas) })
     let rule_st = v.style(ui.Style { bg: .Some(p.hairline) })
 
-    v.col("mini_root", ui.Box { style: outer_st, w: .Fill, h: .Fill }, |mut v| {
+    v.col("mini_root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         let no_mod = ui.Mods {}
         let cmd_mod = ui.Mods { cmd: true }
-        let shift_cmd = ui.Mods { shift: true, cmd: true }
+        let shift_cmd = ui.Mods { shift: true, ..cmd_mod }
         v.key(ui.KeyIn.Char { ch: 98u32 }, no_mod, .ToggleBlackout)
         v.key(ui.KeyIn.Char { ch: 122u32 }, cmd_mod, .Back)
+        if s.studio.enabled {
+            v.key(.Char { ch: 122 }, shift_cmd, .StudioRedo)
+            v.key(.Char { ch: 90 }, shift_cmd, .StudioRedo)
+        }
         v.key(ui.KeyIn.Char { ch: 109u32 }, shift_cmd, .ToggleMiniDesk)
         v.key(ui.KeyIn.Char { ch: 77u32 }, shift_cmd, .ToggleMiniDesk)
         v.key(ui.KeyIn.Char { ch: 119u32 }, cmd_mod, .CloseMiniDesk)
@@ -3128,14 +3239,8 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                 pad: ui.Insets.xy(11.0, 0.0)
             })
             v.row("mini_header", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 38.0 }, gap: 6.0, align: .Center }, |mut v| {
-                let st_ink: ui.Color = match s.mode {
-                    .Demo => p.accent_ink
-                    .Offline => p.danger
-                    .Live => if s.desk.online_count == 0u32 { p.warn } else { p.online }
-                }
+                if std.os.macos() { studio_close(mut v, p, "mini_close", "Close Mini Desk", .CloseMiniDesk) }
                 v.row("drag_grip", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }, |mut v| {
-                    let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(st_ink) })
-                    v.rect("dot", ui.Box { w: .Fixed { pt: 6.5 }, h: .Fixed { pt: 6.5 }, style: dot_st })
                     let ts = v.style(ui.Style {
                         font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
                         color: .Some(p.ink)
@@ -3143,6 +3248,8 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                     v.text("title", "Gaffer Mini", ts)
                     if s.mode is .Demo {
                         tag_pill(mut v, "demo_tag", "Demo", p.accent_ink, p.deck)
+                    } else if s.mode is .Offline || s.desk.online_count == 0u32 {
+                        tag_pill(mut v, "offline_tag", "Offline", p.warn, p.deck)
                     }
                     v.space()
                 })
@@ -3165,11 +3272,12 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                     10.2,
                     .ToggleBlackout,
                 )
-                if !s.show_main {
+                // On macOS Main can be minimized while Runner still considers it open.
+                if std.os.macos() || !s.show_main {
                     icon_button_box(
                         mut v,
                         "mini_expand",
-                        "pip.exit",
+                        .ExitMini,
                         24.0,
                         12.5,
                         1u8,
@@ -3182,7 +3290,7 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                         .ShowMainDesk,
                     )
                 }
-                x_button(mut v, p, "mini_close", .CloseMiniDesk)
+                if !std.os.macos() { studio_close(mut v, p, "mini_close", "Close Mini Desk", .CloseMiniDesk) }
             })
             v.rect("hdr_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
 
@@ -3202,13 +3310,20 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
             v.col("mini_master_band", ui.Box { style: master_wrap, w: .Fill, h: .Hug }, |mut v| {
                 v.col("mini_master", ui.Box { style: master_card, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 5.0, align: .Center }, |mut v| {
-                        status_orb(mut v, p, "orb", master_fill, master_on, true)
+                        status_orb(mut v, p, "orb", master_fill, emitting, true)
                         let mt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
                         v.text("name", "Master", mt)
-                        tag_pill(mut v, "lit", rig_lit_text(s.desk), if lit_n == 0u32 { p.muted } else { p.online }, p.master_card)
+                        let status = if s.mode is .Offline { "Offline" }
+                            else if s.blackout_active { "Blackout" }
+                            else if s.studio.scale == 0u8 { "0% out" }
+                            else if !s.studio.solo.is_empty() { "Solo" }
+                            else { rig_lit_text(s) }
+                        let ink = if s.mode is .Offline || s.blackout_active || s.studio.scale == 0u8 { p.warn }
+                            else if emitting { p.online } else { p.muted }
+                        tag_pill(mut v, "lit", status, ink, p.master_card)
                         v.space()
                         let ps = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(p.ink) })
-                        v.text("pct", "${gst.brightness}%", ps)
+                        v.text("pct", "${master_level}%", ps)
                         let ks = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(p.muted) })
                         v.text("k", "${master_k}K", ks)
                         power_toggle(mut v, p, "power", master_on, p.accent, .ToggleMasterPower)
@@ -3220,13 +3335,13 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                         "mini_master_fader",
                         slider_w,
                         SLIDER_H,
-                        gst.brightness.to_f32() / 100.0,
-                        confirmed_ratio(gst, s.desk.group.reported),
+                        master_level.to_f32() / 100.0,
+                        if s.studio.enabled { .None } else { confirmed_ratio(gst, s.desk.group.reported) },
                         master_fill,
-                        master_on,
+                        emitting,
                         "Master brightness",
                         .Some(0u64),
-                        .MasterBrightness,
+                        if s.studio.enabled { .StudioMaster } else { .MasterBrightness },
                     )
                     kelvin_widget(
                         s,
@@ -3237,7 +3352,7 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                         SLIDER_H,
                         0.0,
                         gst.kelvin,
-                        master_on,
+                        emitting,
                         "Master colour temperature",
                         .Some(0u64),
                         .MasterKelvin,
@@ -3253,24 +3368,32 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                 })
                 v.row("mini_cues", ui.Box { style: cue_wrap, w: .Fill, h: .Fixed { pt: 32.0 }, gap: 5.0, align: .Center }, |mut v| {
                     let show_n: u64 = std.num.min(3u64, s.desk.scenes.len())
+                    let active = active_cue_index(s)
+                    let modified = if s.mode is .Demo { s.scene_drifted && !s.active_scene.is_empty() }
+                        else { studio_active_index(s) is .Some(ix) && s.desk.scene_previews[ix].drifted }
+                    // Leave room for the row padding, the badge and each pill's gap and insets.
+                    let badge = if modified { v.measure_text("Modified", ui.Font.sized(9.2, ui.FACE_SEMIBOLD)) + 16.0 } else { 0.0 }
+                    let label_w = (w - 20.0 - badge) / show_n.to_f32() - 23.0
                     for i in 0..show_n {
                         let cname: str = s.desk.scenes[i].clone()
-                        let is_act: bool = active_cue_index(s) == i.to_i32()
+                        let is_act: bool = active == i.to_i32()
                         let tone = if is_act { PillTone.Accent } else { PillTone.Neutral }
                         pill_sized(
                             mut v,
                             p,
                             "mini_cue_${i}",
-                            cname.clone(),
+                            cname,
                             tone,
                             23.0,
                             9.0,
                             10.4,
-                            .ApplyScene { name: cname },
+                            .ApplyScene { name: cname.clone() },
+                            label_w,
                         )
+                        v.describe_click_label("Apply scene ${cname}")
                     }
                     v.space()
-                    if s.scene_drifted && !s.active_scene.is_empty() {
+                    if modified {
                         tag_pill(mut v, "mod_tag", "Modified", p.warn, p.canvas)
                     }
                 })
@@ -3303,7 +3426,7 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                         for li in 0..s.desk.lights.len() {
                             let light = s.desk.lights[li]
                             let lid: str = light.id.clone()
-                            let lit: bool = light.online && light.state.on
+                            let lit = studio_output(s, light) > 0u8
                             let fill: ui.Color = light_emitted_color(light)
                             let row_st = v.style(ui.Style {
                                 bg: .Some(p.card)
@@ -3316,10 +3439,10 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                             v.row("mini_row_${li}", ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: 33.0 }, gap: 5.0, align: .Center }, |mut v| {
                                 status_orb(mut v, p, "orb", fill, lit, light.online)
                                 let ns = v.style(ui.Style {
-                                    font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+                                    font: label_font(light.name, 11.0, ui.FACE_MEDIUM)
                                     color: .Some(if light.online { p.ink } else { p.muted })
                                 })
-                                v.text_box("name", light.name, .Fixed { pt: 92.0 }, .Hug, ns)
+                                v.text_box("name", studio_short(light.name), .Fixed { pt: 92.0 }, .Fixed { pt: 16.0 }, ns)
                                 fader_widget(
                                     s,
                                     mut v,
@@ -3340,7 +3463,7 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                                     color: .Some(if lit { p.ink } else { p.muted })
                                 })
                                 v.text_box("pct", "${light.state.brightness}%", .Fixed { pt: 29.0 }, .Hug, ps)
-                                power_toggle(mut v, p, "power", light.state.on, p.accent, .ToggleLightPower { id: lid })
+                                power_toggle(mut v, p, "power", light.state.on, p.accent, .ToggleLightPower { id: lid }, "${light.name} power")
                             })
                         }
                     }
@@ -3354,9 +3477,9 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                 pad: ui.Insets.xy(11.0, 0.0)
             })
             v.row("mini_footer", ui.Box { style: foot_st, w: .Fill, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center }, |mut v| {
-                let hs = v.style(ui.Style { font: ui.Font.sized(9.4, ui.FACE_TABULAR_MONO), color: .Some(p.muted) })
-                v.text("hint", "⇧⌘M Mini · B Blackout · ⌘Z Undo", hs)
-                v.space()
+                let hint = mini_hint(s)
+                let hs = v.style(ui.Style { font: label_font(hint, 9.4, ui.FACE_TABULAR_MONO), color: .Some(p.muted) })
+                v.text_box("hint", hint, .Fill, .Fixed { pt: 15.0 }, hs)
                 if !s.show_main {
                     let ls = v.style(ui.Style { font: ui.Font.sized(9.8, ui.FACE_SEMIBOLD), color: .Some(p.accent_ink) })
                     v.text("open_full", "Full Desk", ls)

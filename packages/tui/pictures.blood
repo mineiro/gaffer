@@ -1,0 +1,227 @@
+namespace gaffer.tui
+
+// Keep the scene and desk in the same fixture order. A lamp without a saved
+// setting keeps its current level. Missing or offline lamps emit no light in
+// the illustration; the numeric table still labels their output unknown.
+fn preview_mix(state: AppState, saved: bool) -> gaffer.core.study.StudyMix {
+    let desk = state.desk
+    let scene: Option<u64> = if saved { preview_index(desk, state.comparison.scene) } else { .None }
+    let lamps: Vec<gaffer.core.study.Lamp> = []
+    for lamp in desk.lights {
+        if lamp.is_group || lamp.hidden { continue }
+        let st = lamp.state
+        if scene is .Some(i) {
+            for sw in desk.scene_previews[i].swatches {
+                if sw.id == lamp.id {
+                    st = saved_setting(sw)
+                    break
+                }
+            }
+        }
+        let out = projected(state, lamp.id, st)
+        let rgb = match st.color_mode {
+            .Hsv => gaffer.core.color.hsv_to_rgb(st.hue, st.saturation, 100),
+            .Cct => gaffer.core.color.kelvin_to_rgb(st.kelvin)
+        }
+        lamps.push(gaffer.core.study.Lamp {
+            color: rgb, strip: lamp.capabilities.supports_color,
+            level: if lamp.online && out.on { out.brightness.to_f32() } else { 0.0 }
+        })
+    }
+    gaffer.core.study.mix(lamps.view_of(), false)
+}
+
+priv fn split_column(width: u16, percent: u16) -> u16 {
+    ((width.to_u32() * percent.to_u32() + 50) / 100).to_u16()
+}
+
+priv fn cell_image(
+    mut v: tui.View<Msg>, left: gaffer.core.study.StudyMix, right: gaffer.core.study.StudyMix,
+    w: u16, h: u16, cut: u16,
+) {
+    let unit = 0.5f32 / h.to_f32()
+    for y in 0..h.to_u64() {
+        v.rich(width: .fixed(w), height: .fixed(1)) { v =>
+            let top = (y.to_f32() * 2.0 + 0.5) * unit - 0.5
+            for x in 0..w.to_u64() {
+                let mix = if x < cut.to_u64() { left } else { right }
+                let u = (x.to_f32() + 0.5 - w.to_f32() * 0.5) * unit
+                let a = gaffer.core.study.sample(mix, u, top)
+                let b = gaffer.core.study.sample(mix, u, top + unit)
+                v.span("▀", tui.Style {
+                    foreground: tui.Color.rgb(a.r, a.g, a.b),
+                    background: tui.Color.rgb(b.r, b.g, b.b)
+                })
+            }
+        }
+    }
+}
+
+fn comparison_images(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan) -> u64 {
+    if (!state.pixels && !state.cell_preview) || state.desk.lights.len() == 0 { return 0 }
+    let h = std.num.min<u16>(std.num.min<u16>(plan.cols / 10, 12), plan.rows - 17)
+    let w = std.num.min<u16>((plan.cols - 4) / 2, 6 * h)
+    let wipe = state.comparison.wipe
+    let split = state.comparison.split
+    v.row_keyed("images", width: .Fill, height: .fixed(h), gap: 2, justify: .Center) { v =>
+        if wipe {
+            v.col_keyed("split", width: .fixed(w), height: .fixed(h)) { v =>
+                if !state.pixels {
+                    cell_image(mut v, preview_mix(state, false), preview_mix(state, true), w, h, split_column(w, split))
+                }
+            }
+        } else {
+            for saved in [false, true] {
+                let key = if saved { "saved" } else { "mix" }
+                v.col_keyed(key, width: .fixed(w), height: .fixed(h)) { v =>
+                    if !state.pixels {
+                        let mix = preview_mix(state, saved)
+                        cell_image(mut v, mix, mix, w, h, w)
+                    }
+                }
+            }
+        }
+    }
+    v.row_keyed("captions", width: .Fill, height: .fixed(1), gap: 2, justify: .Center) { v =>
+        if wipe {
+            v.text("Simulated mix │ scene · ${split}% split · , / . move", foreground: th.accent.foreground)
+        } else {
+            v.text("Simulated mix", width: .fixed(w), align: .Center, foreground: th.quiet.foreground)
+            v.text("Simulated scene", width: .fixed(w), align: .Center, foreground: th.accent.foreground)
+        }
+    }
+    h.to_u64() + 1
+}
+
+@derive(Copy, Eq)
+struct Placement {
+    area: ui.tokens.Area
+    start: u16
+    end: u16
+}
+
+// A query transmits a single RGB sample without displaying it. DA1 bounds the
+// reply window; no frame waits for an answer. Only our own two IDs are deleted.
+struct Pictures {
+    id: u32
+    probe_until: u64 = 0
+    tone: Vec<u8> = []
+    mix: gaffer.core.study.StudyBuffer = gaffer.core.study.StudyBuffer {}
+    scene: gaffer.core.study.StudyBuffer = gaffer.core.study.StudyBuffer {}
+    mix_area: Option<Placement> = .None
+    scene_area: Option<Placement> = .None
+}
+
+fn Pictures.probe(mut p: Pictures, mut out: std.bytes.Bytes, now: u64) {
+    p.probe_until = now + 1_000_000_000u64
+    out.push_str("\x1b_Ga=q,i=${p.id},t=d,f=24,s=1,v=1;AAAA\x1b\\\x1b[c")
+}
+
+fn Pictures.hear(mut p: Pictures, ev: terminal.Event, bytes: [u8], now: u64, mut state: AppState) -> bool {
+    if ev is .DeviceAttrs || now >= p.probe_until { p.probe_until = 0 }
+    let .Unknown { span } = ev else { return false }
+    let a = span.off.to_u64()
+    let b = a + span.len.to_u64()
+    if b > bytes.len() { return false }
+    let .Some(reply) = terminal.parse_kitty_apc_reply(bytes[a..b]) else { return false }
+    if p.probe_until != 0 && reply.image_id == p.id {
+        p.probe_until = 0
+        state.pixels = reply.status is .Ok
+        return state.pixels
+    }
+    if state.pixels && reply.status is .Error &&
+        (reply.image_id == p.id + 1 || reply.image_id == p.id + 2) {
+        state.pixels = false
+        return true
+    }
+    false
+}
+
+priv fn remove_image(mut out: std.bytes.Bytes, id: u32) {
+    out.push_str("\x1b_Ga=d,d=I,i=${id},q=2\x1b\\")
+}
+
+fn Pictures.clear(mut p: Pictures, mut out: std.bytes.Bytes) {
+    if p.mix_area.is_some() { remove_image(mut out, p.id + 1) }
+    if p.scene_area.is_some() { remove_image(mut out, p.id + 2) }
+    p.mix_area = .None
+    p.scene_area = .None
+}
+
+/// Fixed placement IDs replace the last crop without moving the text cursor.
+/// Round both edges from the same full width to avoid a seam at odd widths.
+priv fn place(mut out: std.bytes.Bytes, id: u32, pos: Placement, w: u64, h: u64, rgba: [u8], upload: bool) {
+    let rect = pos.area
+    let cols = rect.w.to_u64()
+    let left = (w * pos.start.to_u64() + cols / 2) / cols
+    let right = (w * pos.end.to_u64() + cols / 2) / cols
+    let crop = "c=${pos.end - pos.start},r=${rect.h},x=${left},y=0,w=${right - left},h=${h}"
+    out.push_str("\x1b7\x1b[${rect.y + 1};${rect.x + pos.start + 1}H")
+    if !upload {
+        out.push_str("\x1b_Ga=p,i=${id},p=1,C=1,${crop},q=1\x1b\\\x1b8")
+        return
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(rgba, 1u8)
+    let data = compressed.view_of()
+    out.push_str("\x1b_Ga=T,t=d,f=32,o=z,i=${id},p=1,C=1,s=${w},v=${h},${crop},")
+    // 3072 raw bytes produce 4096 base64 characters, the protocol's chunk limit.
+    let start = 0u64
+    while start < data.len() {
+        if start > 0 { out.push_str("\x1b_G") }
+        let end = std.num.min(start + 3072, data.len())
+        out.push_str(if end < data.len() { "q=1,m=1;" } else { "q=1,m=0;" })
+        let offset = out.len()
+        let size = std.enc.base64_encoded_len(end - start, .Standard)
+        out.resize(offset + size, 0)
+        let dst = out.slice_mut(offset, offset + size)
+        let _ = std.enc.base64_encode_into(data[start..end], .Standard, mut dst)
+        out.push_str("\x1b\\")
+        start = end
+    }
+    out.push_str("\x1b8")
+}
+
+priv fn sync_image(
+    mut out: std.bytes.Bytes, id: u32, mut buf: gaffer.core.study.StudyBuffer, tone: [u8],
+    mut previous: Option<Placement>, area: Option<ui.tokens.Area>, form: terminal.InputForm,
+    state: AppState, saved: bool,
+) {
+    let .Some(rect) = area else {
+        if previous.is_some() { remove_image(mut out, id) }
+        previous = .None
+        return
+    }
+    if rect.w == 0 || rect.h == 0 { return }
+    let wipe = state.modal is .Compare && state.comparison.wipe
+    let cut = split_column(rect.w, state.comparison.split)
+    let pos = Placement {
+        area: rect, start: if wipe && saved { cut } else { 0 },
+        end: if wipe && !saved { cut } else { rect.w }
+    }
+    let measured = form.w > 0 && form.h > 0
+    let cw = if measured { form.w.to_f32() } else { 12.0f32 }
+    let ch = if measured { form.h.to_f32() } else { 24.0f32 }
+    let width = rect.w.to_f32() * cw
+    let height = rect.h.to_f32() * ch
+    let scale = std.num.min<f32>(1.0, std.f32.sqrt(180000.0 / (width * height)))
+    let w = std.num.clamp((width * scale + 0.5).to_u64(), 1u64, 2048u64)
+    let h = std.num.clamp((height * scale + 0.5).to_u64(), 1u64, 1024u64)
+    let upload = buf.render(tone, w, h, preview_mix(state, saved)) || previous.is_none()
+    if upload || previous != .Some(pos) {
+        place(mut out, id, pos, w, h, buf.rgba.view_of(), upload)
+    }
+    previous = .Some(pos)
+}
+
+fn Pictures.frame(mut p: Pictures, mut out: std.bytes.Bytes, rt: tui.Runtime<Msg>, state: AppState) {
+    if !state.pixels { p.clear(mut out); return }
+    let root = tui.Id.root()
+    let pair = root.child("compare").child("images")
+    let home = root.child("root").child("workspace").child("inspector_panel").child("mix_image")
+    let left = if state.modal is .Compare { pair.child(if state.comparison.wipe { "split" } else { "mix" }) } else { home }
+    let right = pair.child(if state.comparison.wipe { "split" } else { "saved" })
+    if p.tone.is_empty() { p.tone = gaffer.core.study.tone_table() }
+    let form = rt.keys.cursor.form
+    sync_image(mut out, p.id + 1, mut p.mix, p.tone.view_of(), mut p.mix_area, rt.node_rect(left), form, state, false)
+    sync_image(mut out, p.id + 2, mut p.scene, p.tone.view_of(), mut p.scene_area, rt.node_rect(right), form, state, true)
+}

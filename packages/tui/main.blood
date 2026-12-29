@@ -1,6 +1,37 @@
 namespace gaffer.tui
 
-priv const USAGE: str = "gaffer-tui — terminal studio lighting desk\n\nUsage: gaffer-tui [OPTIONS]\n\nOptions:\n  --socket PATH   Connect to gafferd at PATH (default: $$GAFFER_SOCKET or XDG path)\n  --demo          Launch the offline five-accessory demo studio desk\n  -h, --help      Show this help and exit\n  -V, --version   Show version and exit\n\nKeys:\n  ↑/↓, j/k        Select light or All Lights  (0 master, 1-9 rows)\n  Space/Enter     Toggle power\n  ←/→, h/l        Brightness -/+ 5%  (H/L or Shift+←/→: 1%)\n  Alt+←/→, a      Solo trim: trim a ganged lamp alone (a arms mode)\n  [ / ]           Kelvin -/+ 100K  (HSV: hue ±15°)\n  { / }           Saturation -/+ 10%\n  c               Toggle CCT / HSV colour mode\n  i               Identify lamp    B: blackout    u: back    r: rescan\n  F1-F9           Instant cue recall\n  s o g A / ?     Scenes, Hand, Gangs, Add device, Filter, Help\n  Tab             Toggle Inspector pane\n  Esc             Close modal / clear filter\n  q, Ctrl-C       Quit\n\nMouse: click any light row or on-screen button.\n"
+priv const USAGE: str = """
+gaffer-tui — terminal studio lighting desk
+
+Usage: gaffer-tui [OPTIONS]
+
+Options:
+  --socket PATH   Connect to gafferd at PATH (default: $$GAFFER_SOCKET or XDG path)
+  --demo          Launch the offline five-accessory demo studio desk
+  --no-images     Skip graphics detection and simulated previews
+  -h, --help      Show this help and exit
+  -V, --version   Show version and exit
+
+Keys:
+  ↑/↓, j/k        Select light or All Lights  (0 master, 1-9 rows)
+  Space/Enter     Toggle power
+  ←/→, h/l        Brightness -/+ 5%  (H/L or Shift+←/→: 1%)
+  Alt+←/→, a      Solo trim: trim a ganged lamp alone (a arms mode)
+  [ / ]           Kelvin -/+ 100K  (HSV: hue ±15°)
+  { / }           Saturation -/+ 10%
+  c               Toggle CCT / HSV colour mode
+  i               Identify lamp    B: blackout    X: reset output    u: back    r: rescan
+  F1-F9           Instant cue recall on the live desk
+  v               Compare scenes (read-only): ←/→ scene, ↑/↓ light, Esc back
+  w               In Compare, toggle a wipe. Move the split with comma and period.
+  s o g A / ?     Scenes, Hand, Gangs, Add device, Filter, Help
+  Tab             Toggle Inspector pane / compare selected scene in Scenes
+  Esc             Close modal / clear filter
+  q, Ctrl-C       Quit
+
+Mouse: click any light row or on-screen button.
+Previews use pixels automatically on direct Ghostty and Kitty connections.
+"""
 
 /// Parse options, print help/version, and run the demo or live console.
 pub fn main() -> u8 {
@@ -82,19 +113,18 @@ priv fn run_console(mut state: AppState, opts: CliOptions, socket_path: str) -> 
         config,
     )
     let wake: terminal.WakeChannel = terminal.WakeChannel.open()
+    state.cell_preview = !opts.no_images && !rt.caps.graphics_disabled && !(rt.caps.color is .Mono)
     let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(256)
     let status: i32 = 0
 
     if opts.demo {
-        status = tui.run(
+        status = run_desk(
             mut rt,
             mut state,
             config,
             wake,
             inbox,
-            { mut s, mut v => draw(s, mut v) },
             { mut s, move msg => on_msg_demo(mut s, move msg) },
-            { mut s, ev, _ => on_event_demo(mut s, ev) },
         )
         std.sync.Channel.close(inbox)
         std.sync.Channel.release<Msg>(move inbox)
@@ -103,7 +133,6 @@ priv fn run_console(mut state: AppState, opts: CliOptions, socket_path: str) -> 
         let inbox_cmd: std.sync.Sink<Msg> = inbox.sink()
         let cmd_ch: std.sync.Channel<gaffer.ipc.Request> = std.sync.Channel.new<gaffer.ipc.Request>(64)
         let cmd_sink_msg: std.sync.Sink<gaffer.ipc.Request> = cmd_ch.sink()
-        let cmd_sink_ev: std.sync.Sink<gaffer.ipc.Request> = cmd_ch.sink()
         let stop_sub: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
         let stop_cmd: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
         let sock_sub: str = socket_path.clone()
@@ -118,15 +147,13 @@ priv fn run_console(mut state: AppState, opts: CliOptions, socket_path: str) -> 
             let cmd_task = fork {
                 worker_commands(sock_cmd, cmd_ch, inbox_cmd, waker_cmd, stop_cmd)
             }
-            status = tui.run(
+            status = run_desk(
                 mut rt,
                 mut state,
                 config,
                 wake,
                 inbox,
-                { mut s, mut v => draw(s, mut v) },
                 { mut s, move msg => on_msg(mut s, move msg, cmd_sink_msg) },
-                { mut s, ev, _ => on_event(mut s, ev, cmd_sink_ev) },
             )
             std.sync.Channel.close(stop_sub)
             std.sync.Channel.close(stop_cmd)
@@ -137,7 +164,6 @@ priv fn run_console(mut state: AppState, opts: CliOptions, socket_path: str) -> 
         }
 
         std.sync.Sink.release<gaffer.ipc.Request>(move cmd_sink_msg)
-        std.sync.Sink.release<gaffer.ipc.Request>(move cmd_sink_ev)
         std.sync.Sink.release<Msg>(move inbox_sub)
         std.sync.Sink.release<Msg>(move inbox_cmd)
         std.sync.Channel.release<gaffer.ipc.Request>(move cmd_ch)

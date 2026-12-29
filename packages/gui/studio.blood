@@ -1,0 +1,213 @@
+namespace gaffer.gui
+
+@derive(Copy, Eq)
+pub enum StudioPage {
+    Mixer
+    Devices
+    Changes
+    Settings
+}
+
+/// UI state is separate from the device settings carried by a scene.
+pub struct StudioState {
+    pub enabled: bool = false
+    pub page: StudioPage = .Mixer
+    pub preview: bool = true
+    pub garnet: bool = true
+    pub scale: u8 = 100u8
+    pub solo: str = ""
+    pub selected: str = ""
+    pub offset: u64 = 0
+    pub follow_selection: bool = false
+    pub trim: bool = false
+    pub query: ui.TextField = ui.TextField {}
+    pub choice: u64 = 0
+    pub color_id: str = ""
+    pub balance: u8 = 20u8
+    pub proposed: bool = true
+    pub past: Vec<StudioStep> = []
+    pub future: Vec<StudioStep> = []
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub comparison: ui.ImageId = ui.ImageId.none()
+}
+
+/// Demo history is local. Live history always belongs to gafferd.
+pub struct StudioStep {
+    pub desk: gaffer.ipc.DeskSnapshot
+    pub scenes: Vec<SceneSnap>
+    pub cue: str
+    pub drifted: bool
+    pub scale: u8
+    pub solo: str
+    pub blackout: bool
+    pub restore: Vec<str>
+}
+
+fn studio_editable(s: AppState) -> bool {
+    !(s.mode is .Offline) && !s.desk.lights.is_empty()
+}
+
+fn studio_available(s: AppState, id: str) -> bool {
+    if !studio_editable(s) { return false }
+    if id == "all" || id.is_empty() { return true }
+    find_light_index(s.desk, id) is .Some(ix) && s.desk.lights[ix].online
+}
+
+fn studio_disconnected(mut s: AppState) {
+    if !s.studio.enabled { return }
+    s.drag.active = false
+    s.studio.trim = false
+    s.edit_readout_key.clear()
+    s.renaming_id.clear()
+    s.inspector_id.clear()
+    s.inspector_open = false
+    s.inspector_pinned = false
+    s.open_panel = .None
+    s.pending_cmds.clear()
+}
+
+fn studio_scaled_level(s: AppState, value: u8) -> u8 {
+    gaffer.core.state.scale_brightness(value, s.studio.scale)
+}
+
+fn studio_output(s: AppState, light: gaffer.ipc.LightView) -> u8 {
+    if !light.online || s.blackout_active { return 0u8 }
+    let out = gaffer.core.state.output_state(light.state, light.id, s.studio.scale, s.studio.solo)
+    if out.on { out.brightness } else { 0u8 }
+}
+
+fn studio_set_output(mut s: AppState, scale: u8, solo: str, record: bool) {
+    if !studio_editable(s) || scale > 100u8 || (s.studio.scale == scale && s.studio.solo == solo) {
+        return
+    }
+    if s.mode is .Live && s.desk.protocol_version < 2u32 {
+        set_toast(mut s, "Restart with the updated gafferd for Master and Solo", .Warn)
+        return
+    }
+    if record {
+        remember(mut s)
+    }
+    s.studio.scale = scale
+    s.studio.solo = solo.clone()
+    if s.mode is .Live {
+        // Coalesce pointer moves still waiting for the IPC pump.
+        let n = s.pending_cmds.len()
+        if n > 0u64 && s.pending_cmds[n - 1u64] is .Output { .. } {
+            let _ = s.pending_cmds.try_pop()
+        }
+        queue(mut s, .Output { scale, solo: solo.clone() })
+    }
+}
+
+fn studio_checkpoint(s: AppState) -> StudioStep {
+    StudioStep {
+        desk: s.desk.clone()
+        scenes: s.scene_snaps.clone()
+        cue: s.active_scene.clone()
+        drifted: s.scene_drifted
+        scale: s.studio.scale
+        solo: s.studio.solo.clone()
+        blackout: s.blackout_active
+        restore: s.blackout_ids.clone()
+    }
+}
+
+fn studio_remember(mut s: AppState) {
+    if s.studio.past.len() >= 16u64 {
+        let _ = s.studio.past.try_remove(0u64)
+    }
+    let step = studio_checkpoint(s)
+    s.studio.past.push(move step)
+    s.studio.future.clear()
+}
+
+fn studio_travel(mut s: AppState, redo: bool) {
+    if s.mode is .Live {
+        if !redo {
+            queue(mut s, .Back)
+        } else if s.desk.can_redo {
+            queue(mut s, .Redo)
+        }
+        return
+    }
+    if !(s.mode is .Demo) { return }
+    let entry = if redo { s.studio.future.try_pop() } else { s.studio.past.try_pop() }
+    let .Some(prev) = move entry else { return }
+    let now = studio_checkpoint(s)
+    if redo {
+        s.studio.past.push(move now)
+    } else {
+        s.studio.future.push(move now)
+    }
+    s.desk = prev.desk
+    s.scene_snaps = prev.scenes
+    s.active_scene = prev.cue
+    s.scene_drifted = prev.drifted
+    s.studio.scale = prev.scale
+    s.studio.solo = prev.solo
+    s.blackout_active = prev.blackout
+    s.blackout_ids = prev.restore
+    s.open_panel = .None
+    s.edit_readout_key.clear()
+    s.toast.clear()
+}
+
+fn studio_reset(mut s: AppState) {
+    s.studio = StudioState {
+        enabled: s.studio.enabled
+        preview: s.studio.preview
+        garnet: s.studio.garnet
+        image: s.studio.image
+        comparison: s.studio.comparison
+    }
+}
+
+fn studio_accept(mut s: AppState, move desk: gaffer.ipc.DeskSnapshot) {
+    if s.mode is .Live && desk.pid == s.desk.pid && desk.revision < s.desk.revision { return }
+    if desk.protocol_version >= 2u32 || s.studio.enabled { s.blackout_active = desk.blackout }
+    s.studio.scale = desk.master_scale
+    s.studio.solo = desk.solo_id.clone()
+    s.desk = move desk
+    if !s.studio.selected.is_empty() && find_light_index(s.desk, s.studio.selected).is_none() {
+        s.studio.selected.clear()
+    }
+    if s.studio.enabled && s.open_panel is .Color && !studio_available(s, s.studio.color_id) {
+        s.open_panel = .None
+        s.edit_readout_key.clear()
+        s.drag.active = false
+    }
+    if s.studio.enabled && !s.inspector_id.is_empty() && !studio_available(s, s.inspector_id) {
+        reduce(mut s, .CloseInspector)
+    }
+}
+
+fn studio_open(mut s: AppState, panel: OpenPanel) {
+    s.edit_readout_key.clear()
+    s.open_panel = panel
+    if panel is .QuickFind {
+        s.studio.query = new_field("")
+        s.studio.choice = 0u64
+    }
+    if panel is .Balance {
+        s.studio.balance = 20u8
+        s.studio.proposed = true
+    }
+}
+
+fn studio_choose(mut s: AppState, index: u64) {
+    let results = studio_results(s)
+    if index >= results.len() { return }
+    let msg = results[index].msg.clone()
+    s.open_panel = .None
+    reduce(mut s, move msg)
+}
+
+fn studio_apply_balance(mut s: AppState) {
+    let .Some((_, ix)) = studio_pair(s) else { return }
+    let .Some(pct) = studio_fill(s) else { return }
+    let id = s.desk.lights[ix].id.clone()
+    if s.desk.lights[ix].state.brightness != pct {
+        set_member_brightness_alone(mut s, id, pct, true)
+    }
+    s.open_panel = .None
+}

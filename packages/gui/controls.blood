@@ -1,0 +1,134 @@
+namespace gaffer.gui
+
+// Keep the actual strip or sidebar scope, even when the sheet opens a second sheet.
+fn studio_click(mut v: ui.View<Msg>, key: str, move msg: Msg) {
+    let opener = v.scope_id().child(key)
+    match move msg {
+        .StudioPanel { panel, .. } => v.on_click(.StudioPanel { panel, opener })
+        .StudioColor { id, .. } => v.on_click(.StudioColor { id, opener })
+        .ToggleSaveScene => v.on_click(.StudioPanel { panel: .SaveCue, opener })
+        .ToggleMoreCues => v.on_click(.StudioPanel { panel: .MoreCues, opener })
+        .OpenAddDevice => v.on_click(.StudioPanel { panel: .AddDevice, opener })
+        .OpenCreateGang => v.on_click(.StudioPanel { panel: .CreateGang, opener })
+        .ToggleHandCurves => v.on_click(.StudioPanel { panel: .HandCurves, opener })
+        .ShowAbout => if std.os.macos() { v.on_click(.ShowAbout) }
+            else { v.on_click(.StudioPanel { panel: .About, opener }) }
+        other => v.on_click(move other)
+    }
+}
+
+fn studio_close(mut v: ui.View<Msg>, p: Look, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(tint_over(p.deck, p.ink, 0.07))
+        hover_bg: .Some(tint_over(p.deck, p.ink, 0.14))
+        pressed_bg: .Some(tint_over(p.deck, p.ink, 0.22))
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st }, |mut v| {
+        desk_icon(mut v, "symbol", .Close, 14.0, 10.0, 3u8, p.muted)
+    })
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+priv fn ctl_fill(p: Look, active: bool) -> (ui.Color, ui.Color, ui.Color, ui.Color) {
+    if active {
+        let bg: ui.Color = p.accent_soft
+        (bg, tint_over(bg, p.accent_ink, 0.08), tint_over(bg, p.accent_ink, 0.16), p.accent_ink)
+    } else {
+        let hover: ui.Color = if p.dark {
+            ui.Color.from_rgb(0x242424u32, 1.0)
+        } else {
+            ui.Color.from_rgb(0xEEEEF2u32, 1.0)
+        }
+        let press: ui.Color = if p.dark {
+            ui.Color.from_rgb(0x343434u32, 1.0)
+        } else {
+            ui.Color.from_rgb(0xE8E8EDu32, 1.0)
+        }
+        (p.elevated, hover, press, p.ink)
+    }
+}
+
+// In a toolbar, use a single line and let the text host ellipsize at a
+// grapheme boundary. Keep the full string for accessibility and actions.
+fn bounded_label(mut v: ui.View<Msg>, key: str, label: str, font: ui.Font, st: ui.StyleId, limit: f32) {
+    if limit > 0.0 && v.measure_text(label, font) > limit {
+        v.text_box(key, label, .Fixed { pt: limit }, .Fixed { pt: font.effective_pt() * 1.5 }, st)
+    } else {
+        v.text(key, label, st)
+    }
+}
+
+fn studio_text(mut v: ui.View<Msg>, key: str, label: str, pt: f32, face: u8, ink: ui.Color, limit: f32 = 0.0) {
+    let font = label_font(label, pt, face)
+    let st = v.style(ui.Style {
+        font
+        color: .Some(ink)
+    })
+    bounded_label(mut v, key, label, font, st, limit)
+}
+
+// Fill the space left by the actions in a row. A fixed height keeps long
+// labels on one line and lets the host fit an ellipsis to the actual font.
+fn studio_line(mut v: ui.View<Msg>, key: str, label: str, pt: f32, face: u8, ink: ui.Color) {
+    let st = v.style(ui.Style { font: label_font(label, pt, face), color: .Some(ink) })
+    v.text_box(key, label, .Fill, .Fixed { pt: pt * 1.35 }, st)
+}
+
+fn studio_button(mut v: ui.View<Msg>, p: Look, key: str, label: str, active: bool, move msg: Msg) {
+    let (bg, hover, press, fg) = ctl_fill(p, active)
+    let id = v.scope_id().child(key)
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(press)
+        border_w: 1.0
+        border: .Some(if active { p.accent_ink } else { p.hairline })
+        corners: .Squircle
+        radius: 6.0
+        pad: ui.Insets.xy(9.0, 0.0)
+        focus_for: id
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, label_face(label, ui.FACE_MEDIUM), .Center)
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { style: box_st, w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }, |mut v| {
+        v.text("lbl", label, txt_st)
+    })
+    studio_click(mut v, key, move msg)
+    v.describe(0u8, label)
+    v.describe_click_label(label)
+}
+
+fn studio_symbol(mut v: ui.View<Msg>, key: str, symbol: DeskIcon, ink: ui.Color) {
+    desk_icon(mut v, key, symbol, 28.0, 14.0, 2u8, ink)
+}
+
+fn studio_icon(mut v: ui.View<Msg>, p: Look, key: str, symbol: DeskIcon, label: str, active: bool, move msg: Msg) {
+    let (bg, hover, press, fg) = ctl_fill(p, active)
+    let box_st = v.style(ui.Style {
+        bg: .Some(if active { bg } else { ui.Color.clear() })
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(press)
+        border_w: 0.0
+        corners: .Squircle
+        radius: 6.0
+        pad: ui.Insets.zero()
+        focus_for: v.scope_id().child(key)
+    })
+    let ink: ui.Color = if active { fg } else { p.muted }
+    v.row(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: box_st }, |mut v| {
+        studio_symbol(mut v, "sym", symbol, ink)
+    })
+    studio_click(mut v, key, move msg)
+    v.describe(0u8, label)
+    v.describe_click_label(label)
+}
+
+fn studio_rule(mut v: ui.View<Msg>, p: Look, key: str) {
+    let st = v.style(ui.Style { bg: .Some(p.hairline) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}

@@ -343,6 +343,16 @@ pub fn dispatch(
                 .Err(e) => mcp.Tool.Result.error(e.message()),
             }
         }
+        "reset_output" => {
+            let _args = match try std.json.decode<EmptyArgs>(arguments_raw) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try gaffer.ipc.Client.reset_output(mut c) {
+                .Ok(desk) => desk_result(desk),
+                .Err(e) => mcp.Tool.Result.error(e.message()),
+            }
+        }
         "undo" => {
             let _args = match try std.json.decode<EmptyArgs>(arguments_raw) {
                 .Ok(a) => a,

@@ -14,7 +14,13 @@
         x86_64-linux = "linux-x86_64";
         aarch64-linux = "linux-arm64";
       };
-      forEachSystem = nixpkgs.lib.genAttrs (builtins.attrNames archives);
+      # Nixpkgs 26.11 dropped Intel Macs. Keep their archive available to
+      # overlays and input overrides using a nixpkgs that still supports them.
+      forEachSystem = nixpkgs.lib.genAttrs (
+        builtins.filter (system: builtins.elem system nixpkgs.lib.systems.flakeExposed) (
+          builtins.attrNames archives
+        )
+      );
       hasApp = system: release ? app && nixpkgs.lib.hasSuffix "darwin" system;
 
       gafferAppFor =
@@ -80,21 +86,11 @@
               $out/lib/systemd/user/gaffer.service
             install -Dm644 data/io.mineiro.gaffer.service.in \
               $out/share/dbus-1/services/io.mineiro.gaffer.service
-            install -Dm644 data/io.mineiro.gaffer.desktop.in \
-              $out/share/applications/io.mineiro.gaffer.desktop
             substituteInPlace \
               $out/lib/systemd/user/gaffer.service \
               $out/share/dbus-1/services/io.mineiro.gaffer.service \
-              $out/share/applications/io.mineiro.gaffer.desktop \
               --replace-fail '@BINDIR@' "$out/bin"
-            if [ -d icons ]; then
-              for sz in 16 32 64 128 256 512; do
-                if [ -f "icons/gaffer_''${sz}.png" ]; then
-                  install -Dm644 "icons/gaffer_''${sz}.png" \
-                    "$out/share/icons/hicolor/''${sz}x''${sz}/apps/gaffer.png"
-                fi
-              done
-            fi
+            # The Linux GUI archive supplies the launcher and icons with gaffer-gui.
           ''
           + ''
             runHook postInstall

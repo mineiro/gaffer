@@ -10,10 +10,14 @@ targets=$(uname -m | sed 's/arm64/aarch64/')
 
 rm -rf build/app-gui-* build/app-daemon-*
 mkdir -p build
-for t in $targets; do
+build_slice() (
+    local t=$1
+    # The default Intel build loses illuminated fader dots under Rosetta.
+    if [ "$t" = x86_64 ]; then export BLOOD_CPU=generic; fi
     blood build --release --target "$t-apple-darwin" gaffer.gui.main -o "build/app-gui-$t"
     blood build --release --target "$t-apple-darwin" gafferd.main    -o "build/app-daemon-$t"
-done
+)
+for t in $targets; do build_slice "$t"; done
 
 app=build/Gaffer.app
 rm -rf "$app"

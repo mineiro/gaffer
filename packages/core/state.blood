@@ -22,6 +22,22 @@ pub struct LightState {
     pub saturation: u8
 }
 
+/// Half-up percentage rounding shared by hardware writes and visual previews.
+pub fn scale_brightness(brightness: u8, scale: u8) -> u8 {
+    ((brightness.to_u32() * scale.to_u32() + 50u32) / 100u32).to_u8()
+}
+
+/// Apply the output mask without changing a fixture's saved fader level.
+/// Pass zero for the effective scale during blackout. Preserve a usable level
+/// on the powered-off accessory so it can be switched on independently.
+pub fn output_state(state: LightState, id: str, scale: u8, solo: str) -> LightState {
+    LightState {
+        on: state.on && scale > 0u8 && (solo.is_empty() || solo == id),
+        brightness: if scale == 0u8 { state.brightness } else { scale_brightness(state.brightness, scale) },
+        ..state
+    }
+}
+
 /// Matches the defaults the earlier apps opened with.
 pub fn LightState.default() -> LightState {
     LightState {

@@ -35,11 +35,17 @@ pub enum UiCommand {
     Identify { selector: str }
     Rescan
     Back
+    Redo
+    Output { scale: u8, solo: str }
+    ResetOutput
+    Blackout { on: bool }
     Link { selectors: Vec<str>, mirror: bool }
     Unlink { selector: str }
     SetLinkMode { selector: str, mode: str }
     SetLinkLevel { selector: str, level: i32 }
     SaveScene { name: str }
+    SaveSceneOnline { name: str, update: bool }
+    ApplySceneOnline { name: str }
     ApplyScene { name: str }
     DeleteScene { name: str }
     SetOption { name: str, on: bool }
@@ -92,11 +98,20 @@ pub enum OpenPanel {
     Prefs
     HandCurves
     About
+    QuickFind
+    Color
+    Balance
+    Shortcuts
+    PreviewInfo
+    Links
+    Navigation
+    ConfirmDelete
 }
 
 /// Which slider a continuous drag or scroll-wheel gesture targets.
 @derive(Eq)
 pub enum SliderTarget {
+    StudioMaster
     MasterBrightness
     MasterKelvin
     GangLevel { selector: str }
@@ -114,6 +129,7 @@ pub enum SliderTarget {
 @derive(Copy)
 pub struct DragSession {
     pub active: bool = false
+    pub awaiting_move: bool = false
     pub grab_offset_x: f32 = 0.0
     pub anchor_x: f32 = 0.0
     pub anchor_ratio: f32 = 0.0
@@ -122,6 +138,7 @@ pub struct DragSession {
 
 /// Everything the window draws and the reducer mutates.
 pub struct AppState {
+    pub studio: StudioState = StudioState {}
     pub mode: DeskMode = .Offline
     pub desk: gaffer.ipc.DeskSnapshot = gaffer.ipc.DeskSnapshot.empty()
     pub theme_pref: ThemePref = .Auto
@@ -132,14 +149,20 @@ pub struct AppState {
     pub pro_mode: bool = false
     pub selected_row: u64 = 0
     pub open_panel: OpenPanel = .None
+    pub panel_opener: ui.Id = ui.Id.none()
+    pub delete_name: str = ""
+    pub delete_origin: OpenPanel = .None
+    pub pending_layout: Option<bool> = .None
     pub show_main: bool = true
     pub show_mini: bool = false
+    pub preparing_mini: bool = false
     pub show_menubar_extra: bool = true
     pub global_hotkeys: bool = true
     pub login_item_state: i32 = 0
     pub pending_login_set: Option<bool> = .None
     pub want_quit: bool = false
     pub pending_about: bool = false
+    pub pending_show_main: bool = false
     pub mini_drag_active: bool = false
     pub mini_drag_grab_x: f32 = 0.0
     pub mini_drag_grab_y: f32 = 0.0
@@ -180,6 +203,30 @@ pub struct AppState {
 
 /// Messages produced by the view and delivered to `reduce`.
 pub enum Msg {
+    StudioPageTo { page: StudioPage }
+    StudioPanel { panel: OpenPanel, opener: ui.Id = ui.Id.none() }
+    StudioClassic
+    StudioPreview
+    StudioAccent
+    StudioColor { id: str, opener: ui.Id = ui.Id.none() }
+    AskDelete { name: str }
+    ConfirmDelete
+    FocusPanel
+    SheetWrap { panel: ui.Id, reverse: bool }
+    StudioSelect { id: str }
+    StudioSolo { id: str }
+    StudioScale { value: u8 }
+    ResetOutput
+    StudioBank { offset: u64 }
+    StudioRatio { tenths: u8 }
+    StudioPropose { on: bool }
+    StudioApplyBalance
+    StudioQuery { change: ui.FieldChange }
+    StudioChoose { index: u64 }
+    StudioMove { delta: i32 }
+    StudioSubmit
+    StudioCommandRun { id: str, patch: gaffer.core.state.StatePatch }
+    StudioRedo
     ToggleTheme
     SetTheme { dark: bool }
     SetThemePref { pref: ThemePref }
@@ -209,7 +256,7 @@ pub enum Msg {
     SliderUp
     SliderCancel
     SliderWheel { target: SliderTarget, delta_steps: i32 }
-    StartEditReadout { key: str, initial: str }
+    StartEditReadout { key: str, initial: str, field: ui.Id = ui.Id.none() }
     EditReadoutChange { change: ui.FieldChange }
     CommitEditReadout
     CancelEditReadout
@@ -413,7 +460,7 @@ pub fn settings_of(l: gaffer.ipc.LightView) -> gaffer.core.settings.LightSetting
     }
 }
 
-/// Online lamps currently emitting.
+/// Online lamps with power enabled in the underlying mix.
 pub fn lit_count(desk: gaffer.ipc.DeskSnapshot) -> u32 {
     let n: u32 = 0u32
     for l in desk.lights {
@@ -424,12 +471,24 @@ pub fn lit_count(desk: gaffer.ipc.DeskSnapshot) -> u32 {
     n
 }
 
-/// Master/live rig lit summary: never says OFF while lamps are burning.
-pub fn rig_lit_text(desk: gaffer.ipc.DeskSnapshot) -> str {
-    let total: u32 = desk.online_count
-    let lit: u32 = lit_count(desk)
+/// Indicators follow the output; power switches still edit the underlying mix.
+fn output_count(s: AppState) -> u32 {
+    let n = 0u32
+    for light in s.desk.lights {
+        if studio_output(s, light) > 0u8 { n += 1u32 }
+    }
+    n
+}
+
+fn rig_lit_text(s: AppState) -> str {
+    let total = s.desk.online_count
+    let lit = output_count(s)
+    if s.mode is .Offline { return "Offline" }
+    if s.blackout_active { return "Blackout" }
     if total == 0u32 {
         "No lights"
+    } else if lit == 0u32 && lit_count(s.desk) > 0u32 {
+        "0% out"
     } else if lit == 0u32 {
         "All off"
     } else if lit == total {
@@ -461,22 +520,22 @@ pub fn battery_mode_text(l: gaffer.ipc.LightView) -> str {
     }
 }
 
-/// Accurate SF Symbol for the lamp's actual battery charge level (or AC bolt in Studio Mode).
-pub fn battery_symbol_name(b: gaffer.core.settings.BatteryInfo) -> str {
+/// Show the nearest quarter charge, or the AC bolt in Studio Mode.
+fn battery_icon(b: gaffer.core.settings.BatteryInfo) -> DeskIcon {
     if b.power_source != 2u8 {
-        return "bolt.fill"
+        return .AC
     }
     let pct: u8 = b.level_percent()
     if pct >= 88u8 {
-        "battery.100percent"
+        .Full
     } else if pct >= 63u8 {
-        "battery.75percent"
+        .ThreeQuarters
     } else if pct >= 38u8 {
-        "battery.50percent"
+        .Half
     } else if pct >= 13u8 {
-        "battery.25percent"
+        .Quarter
     } else {
-        "battery.0percent"
+        .Empty
     }
 }
 
@@ -579,7 +638,7 @@ pub fn status_tone(s: AppState) -> ui.kit.BadgeTone {
         .Live => {
             if s.desk.light_count == 0u32 || s.desk.online_count == 0u32 {
                 .Danger
-            } else if lit_count(s.desk) == s.desk.online_count {
+            } else if output_count(s) == s.desk.online_count {
                 .Ok
             } else {
                 .Neutral
@@ -684,8 +743,8 @@ pub fn gang_display_name(desk: gaffer.ipc.DeskSnapshot, g: gaffer.ipc.GangView) 
 pub fn short_word(name: str) -> str {
     let i: u64 = name.len()
     while i > 0u64 {
-        let ch: str = name[i - 1u64..i].clone()
-        if ch == " " {
+        // Only slice after an ASCII separator, never inside a UTF-8 scalar.
+        if std.text.is_ascii_space(name.byte(i - 1u64)) {
             if i < name.len() {
                 return name[i..].clone()
             }
@@ -998,7 +1057,11 @@ pub fn ensure_rename_slot(mut s: AppState, id: str, initial: str) {
 
 fn remember(mut s: AppState) {
     if s.mode is .Demo {
-        s.last_desk = .Some(s.desk.clone())
+        if s.studio.enabled {
+            studio_remember(mut s)
+        } else {
+            s.last_desk = .Some(s.desk.clone())
+        }
     }
 }
 
@@ -1024,10 +1087,7 @@ fn queue(mut s: AppState, move cmd: UiCommand) {
 }
 
 fn apply_selected_patch(mut s: AppState, selector: str, patch: gaffer.core.state.StatePatch) {
-    remember(mut s)
-    local_apply_patch(mut s.desk, selector, patch)
-    queue(mut s, UiCommand.Patch { selector: selector.clone(), patch })
-    mark_demo_drifted(mut s)
+    apply_selected_patch_opt(mut s, selector, patch, true)
 }
 
 fn detach_from_gangs(mut desk: gaffer.ipc.DeskSnapshot, id: str) {
@@ -1229,6 +1289,7 @@ fn unlink_local(mut desk: gaffer.ipc.DeskSnapshot, selector: str) {
 }
 
 fn set_light_settings(mut s: AppState, id: str, patch: gaffer.core.settings.SettingsPatch, move cmd: gaffer.core.settings.SettingsPatch) {
+    if s.studio.enabled && !studio_available(s, id) { return }
     match find_light_index(s.desk, id) {
         .Some(ix) => {
             let base = settings_of(s.desk.lights[ix])
@@ -1244,7 +1305,7 @@ pub fn build_demo_desk() -> gaffer.ipc.DeskSnapshot {
     let desk = gaffer.ipc.DeskSnapshot.empty()
     desk.version = gaffer.core.VERSION.clone()
     desk.build_id = "demo"
-    desk.protocol_version = 1u32
+    desk.protocol_version = gaffer.ipc.PROTOCOL_VERSION
     desk.pid = 0i32
     desk.platform = gaffer.ipc.platform_name()
 
@@ -1588,6 +1649,11 @@ priv fn sync_inspector_selection(mut s: AppState) {
     if s.inspector_pinned {
         return
     }
+    if s.studio.enabled {
+        s.inspector_id = s.studio.selected.clone()
+        s.renaming_id.clear()
+        return
+    }
     let row: u64 = s.inspected_row()
     match row_light_id(s.desk, row) {
         .Some(id) => {
@@ -1632,6 +1698,7 @@ priv fn set_rename_text(mut s: AppState, id: str, value: str) {
 }
 
 priv fn toggle_inspector_for(mut s: AppState, id: str) {
+    if s.studio.enabled && !studio_available(s, id) { return }
     if id.is_empty() {
         return
     }
@@ -1641,6 +1708,11 @@ priv fn toggle_inspector_for(mut s: AppState, id: str) {
         s.inspector_id.clear()
         s.renaming_id.clear()
     } else {
+        if s.studio.enabled {
+            s.studio.selected = id.clone()
+            // The inspector can reduce the number of visible channels.
+            s.studio.follow_selection = true
+        }
         if row_for_light_id(s.desk, id) is .Some(r) {
             s.selected_row = r
         }
@@ -1675,6 +1747,7 @@ pub fn kelvin_from_slider_ratio(raw: f32, width: f32, fine: bool) -> (u16, u16) 
 }
 
 priv fn apply_selected_patch_opt(mut s: AppState, selector: str, patch: gaffer.core.state.StatePatch, record_undo: bool) {
+    if s.studio.enabled && !studio_available(s, selector) { return }
     if record_undo {
         remember(mut s)
     }
@@ -1683,10 +1756,10 @@ priv fn apply_selected_patch_opt(mut s: AppState, selector: str, patch: gaffer.c
     mark_demo_drifted(mut s)
 }
 
-priv fn set_member_brightness_alone(mut s: AppState, id: str, b: u8, record_undo: bool) {
-    if find_light_index(s.desk, id) is .None {
-        return
-    }
+fn set_member_brightness_alone(mut s: AppState, id: str, b: u8, record_undo: bool) {
+    if s.studio.enabled && !studio_available(s, id) { return }
+    let .Some(lix) = find_light_index(s.desk, id) else { return }
+    if s.studio.enabled && s.desk.lights[lix].state.brightness == b { return }
     if record_undo {
         remember(mut s)
     }
@@ -1698,7 +1771,6 @@ priv fn set_member_brightness_alone(mut s: AppState, id: str, b: u8, record_undo
             set_toast(mut s, "Switched to Offset", .Info)
         }
     }
-    let .Some(lix) = find_light_index(s.desk, id) else { return }
     s.desk.lights[lix].state.brightness = b
     if find_gang_index(s.desk, id) is .Some(gx) {
         relearn_gang_offsets_local(mut s.desk, gx)
@@ -1718,6 +1790,7 @@ priv fn apply_slider_ratio(
 ) {
     let r: f32 = ui.clamp01(ratio)
     match target {
+        .StudioMaster => studio_set_output(mut s, clamp_brightness(r * 100.0), s.studio.solo.clone(), record_undo)
         .MasterBrightness => {
             let b: u8 = clamp_brightness(r * 100.0)
             apply_selected_patch_opt(mut s, "all", brightness_patch(b), record_undo)
@@ -1795,6 +1868,10 @@ priv fn apply_slider_wheel(mut s: AppState, target: SliderTarget, delta_steps: i
         return
     }
     match target {
+        .StudioMaster => {
+            let pct = clamp_brightness(s.studio.scale.to_f32() + delta_steps.to_f32())
+            studio_set_output(mut s, pct, s.studio.solo.clone(), true)
+        }
         .MasterBrightness => {
             let b: u8 = clamp_brightness(s.desk.group.state.brightness.to_f32() + delta_steps.to_f32())
             apply_selected_patch(mut s, "all", brightness_patch(b))
@@ -1896,11 +1973,20 @@ priv fn commit_readout_edit(mut s: AppState) {
     if key.is_empty() {
         return
     }
+    if s.studio.enabled && (key == "scale" || key.starts_with("b:")) {
+        let digits = if raw.ends_with("%") { raw[0u64..raw.len() - 1u64].trim() } else { raw.clone() }
+        if !studio_digits(digits) || (parse_digits_u64(digits) ?? 101u64) > 100u64 {
+            set_toast(mut s, "Enter a whole percentage from 0 to 100", .Warn)
+            return
+        }
+    }
     let .Some(num) = parse_digits_u64(raw) else {
         return
     }
     let val: f32 = num.to_f32()
-    if key == "master:b" {
+    if key == "scale" {
+        studio_set_output(mut s, clamp_brightness(val), s.studio.solo.clone(), true)
+    } else if key == "master:b" {
         apply_selected_patch(mut s, "all", brightness_patch(clamp_brightness(val)))
     } else if key == "master:k" {
         apply_selected_patch(mut s, "all", kelvin_patch(clamp_kelvin(val)))
@@ -1929,27 +2015,45 @@ priv fn commit_readout_edit(mut s: AppState) {
     }
 }
 
+priv fn can_edit_scenes(mut s: AppState) -> bool {
+    if !s.studio.enabled { return true }
+    if s.mode is .Live && s.desk.protocol_version < 2u32 {
+        set_toast(mut s, "Update and restart gafferd to use Studio scenes", .Warn)
+        return false
+    }
+    studio_editable(s)
+}
+
 priv fn save_cue_named(mut s: AppState, name: str, close_panel: bool) {
     remember(mut s)
-    if !vec_contains(s.desk.scenes, name) {
+    let await_desk = s.studio.enabled && s.mode is .Live
+    if !await_desk && !vec_contains(s.desk.scenes, name) {
         s.desk.scenes.push(name.clone())
     }
     if s.mode is .Demo {
         let snap = SceneSnap { name: name.clone(), desk: s.desk.clone() }
-        let replaced = false
-        for i in 0..s.scene_snaps.len() {
+        snap.desk.scene_previews.clear()
+        let replaced = for i in 0..s.scene_snaps.len() {
             if s.scene_snaps[i].name == name {
-                s.scene_snaps[i] = SceneSnap { name: name.clone(), desk: s.desk.clone() }
-                replaced = true
+                if s.studio.enabled {
+                    let old = s.scene_snaps[i].desk
+                    for j in 0..snap.desk.lights.len() {
+                        if !snap.desk.lights[j].online && find_light_index(old, snap.desk.lights[j].id) is .Some(k) {
+                            snap.desk.lights[j].state = old.lights[k].state
+                        }
+                    }
+                }
+                s.scene_snaps[i] = snap.clone()
+                break true
             }
-        }
+        } else { false }
         if !replaced {
             s.scene_snaps.push(snap)
         }
         s.active_scene = name.clone()
         s.scene_drifted = false
         sync_demo_scene_names(mut s)
-    } else {
+    } else if !await_desk {
         for i in 0..s.desk.scene_previews.len() {
             if s.desk.scene_previews[i].name == name {
                 s.desk.scene_previews[i].active = true
@@ -1957,7 +2061,11 @@ priv fn save_cue_named(mut s: AppState, name: str, close_panel: bool) {
             }
         }
     }
-    queue(mut s, UiCommand.SaveScene { name: name.clone() })
+    if await_desk {
+        queue(mut s, .SaveSceneOnline { name: name.clone(), update: !close_panel })
+    } else {
+        queue(mut s, .SaveScene { name: name.clone() })
+    }
     if close_panel {
         s.scene_name.set("")
         s.open_panel = .None
@@ -1966,6 +2074,112 @@ priv fn save_cue_named(mut s: AppState, name: str, close_panel: bool) {
 
 pub fn reduce(mut s: AppState, move msg: Msg) {
     match msg {
+        .StudioPageTo { page } => {
+            s.studio.page = page
+            s.open_panel = .None
+            s.edit_readout_key.clear()
+            s.inspector_open = false
+            s.inspector_pinned = false
+            s.inspector_id.clear()
+            s.renaming_id.clear()
+        }
+        .StudioPanel { panel, .. } => match panel {
+            .SaveCue => reduce(mut s, .ToggleSaveScene)
+            .AddDevice => reduce(mut s, .OpenAddDevice)
+            .CreateGang => reduce(mut s, .OpenCreateGang)
+            .MoreCues => reduce(mut s, .ToggleMoreCues)
+            .HandCurves => reduce(mut s, .ToggleHandCurves)
+            _ => studio_open(mut s, panel)
+        }
+        .StudioClassic => {
+            // IPC v2 owns the mix across layouts. Demo and legacy blackout
+            // use layout-specific local restore state that can't be transferred.
+            if (!(s.mode is .Live) || s.desk.protocol_version < 2u32) &&
+                (!s.studio.solo.is_empty() || s.studio.scale != 100u8 || s.blackout_active) {
+                set_toast(mut s, "Restore output, end Solo and reset Master before switching desks", .Warn)
+                return
+            }
+            s.studio.enabled = !s.studio.enabled
+            s.pending_layout = .Some(s.studio.enabled)
+            s.studio.page = .Mixer
+            s.studio.past.clear()
+            s.studio.future.clear()
+            s.last_desk = .None
+            s.open_panel = .None
+            s.inspector_open = false
+            s.inspector_pinned = false
+            s.inspector_id.clear()
+            s.renaming_id.clear()
+            s.edit_readout_key.clear()
+        }
+        .StudioPreview => s.studio.preview = !s.studio.preview
+        .StudioAccent => s.studio.garnet = !s.studio.garnet
+        .StudioColor { id, .. } => {
+            if !studio_available(s, id) { return }
+            s.studio.color_id = id
+            studio_open(mut s, .Color)
+        }
+        .StudioSelect { id } => {
+            if !studio_available(s, id) { return }
+            s.studio.selected = id.clone()
+            s.studio.follow_selection = true
+            if id.is_empty() {
+                s.selected_row = 0u64
+            } else if row_for_light_id(s.desk, id) is .Some(row) {
+                s.selected_row = row
+            }
+            sync_inspector_selection(mut s)
+        }
+        .StudioSolo { id } => {
+            let solo = if s.studio.solo == id { "" } else { id.clone() }
+            if !solo.is_empty() {
+                let .Some(i) = find_light_index(s.desk, solo) else { return }
+                if !s.desk.lights[i].online || !s.desk.lights[i].state.on { return }
+            }
+            let scale = s.studio.scale
+            studio_set_output(mut s, scale, solo, true)
+        }
+        .StudioScale { value } => studio_set_output(mut s, value, s.studio.solo.clone(), true)
+        .ResetOutput => {
+            if s.mode is .Live && s.desk.protocol_version >= 2u32 && s.desk.output_active() {
+                queue(mut s, .ResetOutput)
+            }
+        }
+        .StudioBank { offset } => {
+            s.studio.offset = offset
+            s.studio.follow_selection = false
+            s.edit_readout_key.clear()
+        }
+        .StudioRatio { tenths } => {
+            s.studio.balance = tenths
+            s.studio.proposed = true
+        }
+        .StudioPropose { on } => s.studio.proposed = on
+        .StudioApplyBalance => studio_apply_balance(mut s)
+        .StudioQuery { change } => {
+            let _ = s.studio.query.apply_change(change)
+            s.studio.choice = 0u64
+        }
+        .StudioChoose { index } => studio_choose(mut s, index)
+        .StudioMove { delta } => {
+            let n = studio_results(s).len()
+            if n > 0u64 {
+                s.studio.choice = (s.studio.choice.to_i64() + delta.to_i64() + n.to_i64()).to_u64() % n
+            }
+        }
+        .StudioSubmit => {
+            let index = s.studio.choice
+            studio_choose(mut s, index)
+        }
+        .StudioCommandRun { id, patch } => {
+            let .Some(i) = find_light_index(s.desk, id) else { return }
+            if studio_editable(s) && s.desk.lights[i].online {
+                reduce(mut s, .StudioSelect { id: id.clone() })
+                s.studio.page = .Mixer
+                apply_selected_patch(mut s, id, patch)
+            }
+        }
+        .StudioRedo => studio_travel(mut s, true)
         .ToggleTheme => {
             s.theme_dark = !s.theme_dark
             s.theme_pref = if s.theme_dark { .Dark } else { .Light }
@@ -1981,6 +2195,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         .ToggleProMode => s.pro_mode = !s.pro_mode,
         .EnterDemo => {
             let demo = AppState.for_demo(!s.theme_dark)
+            studio_reset(mut s)
             s.mode = .Demo
             s.desk = demo.desk
             s.scene_snaps = demo.scene_snaps
@@ -2003,6 +2218,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             set_toast(mut s, "Demo studio active — 5 simulated accessories", .Info)
         }
         .ExitDemo => {
+            studio_reset(mut s)
             s.mode = .Offline
             s.desk = gaffer.ipc.DeskSnapshot.empty()
             s.scene_snaps.clear()
@@ -2040,6 +2256,17 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             sync_inspector_selection(mut s)
         }
         .NudgeSelected { delta } => {
+            if s.studio.enabled {
+                if s.studio.selected.is_empty() {
+                    let level = clamp_brightness(s.studio.scale.to_f32() + delta.to_f32())
+                    reduce(mut s, .StudioScale { value: level })
+                } else if find_light_index(s.desk, s.studio.selected) is .Some(i) && s.desk.lights[i].online {
+                    let value = s.desk.lights[i].state.brightness.to_f32() + delta.to_f32()
+                    let id = s.studio.selected.clone()
+                    reduce(mut s, .SetBrightness { id, value })
+                }
+                return
+            }
             match row_target(s.desk, s.selected_row) {
                 .Some(.Master) => {
                     let b: u8 = clamp_brightness(s.desk.group.state.brightness.to_f32() + delta.to_f32())
@@ -2106,6 +2333,15 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
         }
         .ToggleSelectedPower => {
+            if s.studio.enabled {
+                if s.studio.selected.is_empty() {
+                    reduce(mut s, .ToggleMasterPower)
+                } else {
+                    let id = s.studio.selected.clone()
+                    reduce(mut s, .ToggleLightPower { id })
+                }
+                return
+            }
             match row_target(s.desk, s.selected_row) {
                 .Some(.Master) => {
                     let any_on: bool = lit_count(s.desk) > 0u32
@@ -2134,6 +2370,20 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
         }
         .ToggleBlackout => {
+            if s.studio.enabled || (s.mode is .Live && s.desk.protocol_version >= 2u32) {
+                if !studio_editable(s) { return }
+                if s.mode is .Live && s.desk.protocol_version < 2u32 {
+                    set_toast(mut s, "Restart with the updated gafferd for Blackout", .Warn)
+                    return
+                }
+                remember(mut s)
+                s.blackout_active = !s.blackout_active
+                if s.mode is .Live {
+                    let on = s.blackout_active
+                    queue(mut s, .Blackout { on })
+                }
+                return
+            }
             if s.blackout_active {
                 let saved: Vec<str> = s.blackout_ids.clone()
                 remember(mut s)
@@ -2185,6 +2435,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         .ToggleLightPower { id } => {
             match find_light_index(s.desk, id) {
                 .Some(ix) => {
+                    if s.studio.enabled && (!studio_editable(s) || !s.desk.lights[ix].online) { return }
                     let on: bool = !s.desk.lights[ix].state.on
                     apply_selected_patch(mut s, id, power_patch(on))
                 }
@@ -2215,11 +2466,21 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             apply_selected_patch(mut s, id, hue_sat_patch(h, sat))
         }
         .Identify { id } => {
+            if s.studio.enabled && (!studio_available(s, id) || s.blackout_active || s.studio.scale == 0u8 ||
+                (!s.studio.solo.is_empty() && s.studio.solo != id)) { return }
             let name = if id == "all" { "all lights" } else { light_name(s.desk, id) }
             queue(mut s, UiCommand.Identify { selector: id })
             set_toast(mut s, "Identifying ${name}", .Info)
         }
         .SliderDown { target, x, width, current_ratio, shift, row } => {
+            if s.studio.enabled {
+                s.studio.trim = target is .GangFlag { .. }
+                match target {
+                    .LightBrightness { id } | .GangFlag { id } => reduce(mut s, .StudioSelect { id: id.clone() })
+                    .StudioMaster => reduce(mut s, .StudioSelect { id: "" })
+                    _ => {}
+                }
+            }
             if row is .Some(r) {
                 let max: u64 = instrument_row_count(s.desk)
                 s.selected_row = std.num.min(r, max)
@@ -2238,15 +2499,14 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
             s.drag = DragSession {
                 active: true,
+                awaiting_move: hit_thumb,
                 grab_offset_x,
                 anchor_x: x,
                 anchor_ratio: start_ratio,
                 last_detent: 0u16,
             }
-            // Record one undo snapshot for the entire drag gesture.
-            if hit_thumb {
-                remember(mut s)
-            } else {
+            // A click on the cap only selects it. Save history on the first move.
+            if !hit_thumb {
                 apply_slider_ratio(mut s, target, start_ratio, width, shift, true)
             }
         }
@@ -2264,24 +2524,36 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             } else {
                 ui.clamp01((x - s.drag.grab_offset_x - pad) / travel)
             }
+            if s.drag.awaiting_move {
+                if next_ratio == s.drag.anchor_ratio { return }
+                // Sub-percent motion must keep the checkpoint pending until
+                // the first actual change, especially during a fine drag.
+                if (target is .StudioMaster || target is .LightBrightness { .. } || target is .GangFlag { .. }) &&
+                    clamp_brightness(next_ratio * 100.0) == clamp_brightness(s.drag.anchor_ratio * 100.0) { return }
+            }
+            let record = s.drag.awaiting_move
+            s.drag.awaiting_move = false
             s.drag.anchor_x = x
             s.drag.anchor_ratio = next_ratio
-            apply_slider_ratio(mut s, target, next_ratio, width, shift, false)
+            apply_slider_ratio(mut s, target, next_ratio, width, shift, record)
         }
         .SliderUp => {
             s.drag.active = false
+            s.studio.trim = false
             s.drag.last_detent = 0u16
         }
         .SliderCancel => {
             s.drag.active = false
+            s.studio.trim = false
             s.drag.last_detent = 0u16
         }
         .SliderWheel { target, delta_steps } => {
             apply_slider_wheel(mut s, target, delta_steps)
         }
-        .StartEditReadout { key, initial } => {
+        .StartEditReadout { key, initial, .. } => {
             s.edit_readout_key = key
             s.edit_readout_field = new_field(initial)
+            s.edit_readout_field.select_all()
         }
         .EditReadoutChange { change } => {
             let _ = s.edit_readout_field.apply_change(change)
@@ -2300,6 +2572,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
                 s.renaming_id.clear()
                 return
             }
+            if s.studio.enabled && !studio_available(s, s.studio.selected) { return }
             s.inspector_open = true
             s.inspector_pinned = false
             s.open_panel = .None
@@ -2430,15 +2703,28 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
         }
         .ClosePanel => {
-            s.open_panel = .None
+            if s.open_panel is .AddDevice {
+                reduce(mut s, .AddDeviceCancel)
+            } else if s.open_panel is .ConfirmDelete {
+                s.open_panel = s.delete_origin
+                s.delete_name.clear()
+                s.delete_origin = .None
+            } else {
+                if s.open_panel is .CreateGang { s.gang_pick.clear() }
+                if s.open_panel is .SaveCue { s.scene_name.set("") }
+                s.open_panel = .None
+            }
+            s.edit_readout_key.clear()
         }
         .ToggleAddMenu => {
             s.open_panel = if s.open_panel is .AddMenu { .None } else { .AddMenu }
         }
         .OpenAddDevice => {
+            if s.studio.enabled && s.mode is .Offline { return }
             s.open_panel = .AddDevice
         }
         .OpenCreateGang => {
+            if s.studio.enabled && !studio_editable(s) { return }
             s.open_panel = .CreateGang
         }
         .ToggleAddDevice => {
@@ -2454,6 +2740,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             let _ = s.add_name.apply_change(change)
         }
         .AddDeviceSubmit => {
+            if s.studio.enabled && s.mode is .Offline { return }
             let address: str = s.add_ip.value.trim().clone()
             if address.is_empty() {
                 set_toast(mut s, "Enter the device IP address", .Warn)
@@ -2527,9 +2814,14 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             s.add_name.set("")
         }
         .TogglePrefs => {
-            s.open_panel = if s.open_panel is .Prefs { .None } else { .Prefs }
+            if s.studio.enabled {
+                reduce(mut s, .StudioPageTo { page: .Settings })
+            } else {
+                s.open_panel = if s.open_panel is .Prefs { .None } else { .Prefs }
+            }
         }
         .ToggleSaveScene => {
+            if !can_edit_scenes(mut s) { return }
             s.open_panel = if s.open_panel is .SaveCue { .None } else { .SaveCue }
         }
         .ToggleMoreCues => {
@@ -2547,10 +2839,18 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
         }
         .CloseMain => {
+            if !(s.open_panel is .None) {
+                reduce(mut s, .ClosePanel)
+                return
+            }
+            s.drag.active = false
+            s.edit_readout_key.clear()
+            s.renaming_id.clear()
             s.show_main = false
         }
         .ShowMainDesk => {
             s.show_main = true
+            s.pending_show_main = true
         }
         .ToggleMiniDesk => {
             s.show_mini = !s.show_mini
@@ -2579,14 +2879,20 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
         }
         .MasterPreset { pct } => {
+            if s.studio.enabled {
+                reduce(mut s, .StudioScale { value: pct })
+                return
+            }
             let p = gaffer.core.state.StatePatch.empty()
             if pct == 0u8 {
                 p.power = .Some(gaffer.core.state.Power.Off)
             } else {
                 p.power = .Some(gaffer.core.state.Power.On)
                 p.brightness = .Some(gaffer.core.state.Adjust.Set { value: pct.to_i32() })
-                s.blackout_active = false
-                s.blackout_ids.clear()
+                if !(s.mode is .Live) || s.desk.protocol_version < 2u32 {
+                    s.blackout_active = false
+                    s.blackout_ids.clear()
+                }
             }
             apply_selected_patch(mut s, "all", p)
         }
@@ -2618,6 +2924,15 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         .SetGangMode { mirror } => s.gang_mirror = mirror,
         .ClearGangPick => s.gang_pick.clear(),
         .CreateGang => {
+            if s.studio.enabled && !studio_editable(s) { return }
+            if s.studio.enabled {
+                for id in s.gang_pick {
+                    if !studio_available(s, id) {
+                        set_toast(mut s, "Choose online lights to create a gang", .Warn)
+                        return
+                    }
+                }
+            }
             if s.gang_pick.len() < 2u64 {
                 set_toast(mut s, "Pick at least two lights to gang", .Warn)
                 return
@@ -2633,6 +2948,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             set_toast(mut s, "Gang created", .Ok)
         }
         .SetGangModeOf { selector, mirror } => {
+            if s.studio.enabled && !studio_editable(s) { return }
             remember(mut s)
             set_gang_mode_local(mut s.desk, selector.clone(), mirror)
             let mode: str = if mirror { "mirror" } else { "offset" }
@@ -2653,6 +2969,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             set_member_brightness_alone(mut s, id, next.to_u8(), true)
         }
         .UnlinkGang { selector } => {
+            if s.studio.enabled && !studio_editable(s) { return }
             remember(mut s)
             unlink_local(mut s.desk, selector.clone())
             queue(mut s, UiCommand.Unlink { selector })
@@ -2665,16 +2982,30 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             let _ = s.scene_name.apply_change(change)
         }
         .SaveScene => {
+            if !can_edit_scenes(mut s) { return }
             let name: str = s.scene_name.value.trim().clone()
             if name.is_empty() {
-                set_toast(mut s, "Name the cue first", .Warn)
+                set_toast(mut s, if s.studio.enabled { "Name the scene first" } else { "Name the cue first" }, .Warn)
                 return
             }
+            if s.studio.enabled {
+                if gaffer.core.text.validate_scene_name(name) is .Err(reason) {
+                    set_toast(mut s, reason, .Warn)
+                    return
+                }
+                for existing in s.desk.scenes {
+                    if std.text.eq_ignore_ascii_case(existing, name) {
+                        set_toast(mut s, "Name already in use. Update the current scene in Changes.", .Warn)
+                        return
+                    }
+                }
+            }
             save_cue_named(mut s, name.clone(), true)
-            set_toast(mut s, "Saved cue \"${name}\"", .Ok)
+            if !(s.mode is .Live) { set_toast(mut s, "Saved scene \"${name}\"", .Ok) }
         }
         .UpdateActiveCue => {
-            let name: str = s.active_scene.clone()
+            if !can_edit_scenes(mut s) { return }
+            let name: str = if s.studio.enabled { studio_cue(s) } else { s.active_scene.clone() }
             if name.is_empty() {
                 for i in 0..s.desk.scene_previews.len() {
                     if s.desk.scene_previews[i].active {
@@ -2688,6 +3019,11 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             save_cue_named(mut s, name.clone(), false)
         }
         .ApplyScene { name } => {
+            if !can_edit_scenes(mut s) { return }
+            if s.studio.enabled {
+                s.studio.page = .Mixer
+                s.open_panel = .None
+            }
             if s.mode is .Demo {
                 let found: Option<u64> = .None
                 for i in 0..s.scene_snaps.len() {
@@ -2698,17 +3034,30 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
                 match found {
                     .Some(ix) => {
                         remember(mut s)
-                        s.desk = s.scene_snaps[ix].desk.clone()
+                        if s.studio.enabled {
+                            let saved = s.scene_snaps[ix].desk.clone()
+                            s.desk.links = saved.links.clone()
+                            for i in 0..s.desk.lights.len() {
+                                if find_light_index(saved, s.desk.lights[i].id) is .Some(j) {
+                                    if s.desk.lights[i].online {
+                                        s.desk.lights[i].state = saved.lights[j].state
+                                    }
+                                    s.desk.lights[i].gang = saved.lights[j].gang.clone()
+                                }
+                            }
+                        } else {
+                            s.desk = s.scene_snaps[ix].desk.clone()
+                            s.blackout_active = false
+                            s.blackout_ids.clear()
+                        }
                         refresh_desk(mut s.desk)
                         s.active_scene = name.clone()
                         s.scene_drifted = false
-                        s.blackout_active = false
-                        s.blackout_ids.clear()
                         sync_demo_scene_names(mut s)
                     }
                     .None => {}
                 }
-            } else {
+            } else if !s.studio.enabled {
                 for i in 0..s.desk.scene_previews.len() {
                     s.desk.scene_previews[i].active = s.desk.scene_previews[i].name == name
                     if s.desk.scene_previews[i].name == name {
@@ -2718,9 +3067,32 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
             s.selected_row = std.num.min(s.selected_row, instrument_row_count(s.desk))
             sync_inspector_selection(mut s)
-            queue(mut s, UiCommand.ApplyScene { name })
+            if s.studio.enabled && s.mode is .Live {
+                queue(mut s, .ApplySceneOnline { name })
+            } else {
+                queue(mut s, .ApplyScene { name })
+            }
+        }
+        .AskDelete { name } => {
+            if !vec_contains(s.desk.scenes, name) || !can_edit_scenes(mut s) { return }
+            s.delete_name = name
+            s.delete_origin = s.open_panel
+            s.open_panel = .ConfirmDelete
+        }
+        .ConfirmDelete => {
+            if !(s.open_panel is .ConfirmDelete) || s.delete_name.is_empty() { return }
+            let name = s.delete_name.clone()
+            reduce(mut s, .ClosePanel)
+            if vec_contains(s.desk.scenes, name) && can_edit_scenes(mut s) {
+                reduce(mut s, .DeleteScene { name })
+            }
         }
         .DeleteScene { name } => {
+            if s.studio.enabled && !studio_editable(s) { return }
+            if s.studio.enabled && s.mode is .Live {
+                queue(mut s, .DeleteScene { name })
+                return
+            }
             remember(mut s)
             vec_remove_str(mut s.desk.scenes, name.clone())
             let pi: u64 = 0u64
@@ -2750,14 +3122,18 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             set_toast(mut s, "Deleted cue \"${name}\"", .Info)
         }
         .SetHandOption { name, on } => {
-            let ok: bool = s.desk.options.set(name, on)
-            if ok {
+            if s.studio.enabled && s.mode is .Offline { return }
+            let options = s.desk.options
+            if options.set(name, on) && options != s.desk.options {
                 remember(mut s)
+                s.desk.options = options
                 queue(mut s, UiCommand.SetOption { name: name.clone(), on })
             }
         }
         .Back => {
-            if s.mode is .Demo {
+            if s.studio.enabled {
+                studio_travel(mut s, false)
+            } else if s.mode is .Demo {
                 match s.last_desk.clone() {
                     .Some(prev) => {
                         s.desk = prev
@@ -2794,11 +3170,14 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             } else if !s.renaming_id.is_empty() {
                 s.renaming_id.clear()
             } else if !(s.open_panel is .None) {
-                s.open_panel = .None
+                reduce(mut s, .ClosePanel)
             } else if s.is_inspector_open() {
                 s.inspector_open = false
                 s.inspector_pinned = false
                 s.inspector_id.clear()
+            } else if s.studio.enabled && !s.studio.solo.is_empty() {
+                let scale = s.studio.scale
+                studio_set_output(mut s, scale, "", true)
             }
         }
         .Tick => {
@@ -2816,7 +3195,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
                 }
             }
         }
-        .DaemonReadable => {}
+        .FocusPanel | .SheetWrap { .. } | .DaemonReadable => {}
         .DismissToast => {
             s.toast.clear()
             s.toast_ttl = 0u64
@@ -2826,7 +3205,29 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
 
 /// `ui.app.Runner` update callback (`mut ui.Cmds<Msg>` parameter, no return).
 pub fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .SheetWrap { panel, reverse } {
+        cmds.focus(sheet_edge(s, panel, reverse))
+        return
+    }
+    let panel = s.open_panel
+    if panel is .None {
+        s.panel_opener = match msg {
+            .StudioPanel { opener, .. } => opener
+            .StudioColor { opener, .. } => opener
+            _ => ui.Id.none()
+        }
+    }
+    if msg is .StartEditReadout { field, .. } { cmds.focus(field) }
+    if msg is .StartRename { .. } && s.studio.enabled {
+        cmds.focus(ui.key("root").child("studio").child("inspector").child("head").child("rename_field"))
+    }
+    let focus_requested = msg is .FocusPanel
     reduce(mut s, move msg)
+    if panel != s.open_panel || focus_requested {
+        let focus = panel_focus(s)
+        if !focus.is_none() { cmds.focus(focus) }
+        if s.open_panel is .None { s.panel_opener = ui.Id.none() }
+    }
     if s.want_quit {
         cmds.quit()
     }
@@ -2834,7 +3235,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 
 /// `ui.Scene.input_with` / `dispatch_with` callback that returns the command sink.
 priv fn step_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    reduce(mut s, move msg)
+    update(mut s, move msg, mut cmds)
     move cmds
 }
 
@@ -2848,7 +3249,14 @@ pub fn menu_status_summary(s: AppState) -> str {
     if s.blackout_active {
         return "${prefix}Blackout"
     }
-    let lit: str = rig_lit_text(s.desk)
+    if !s.studio.solo.is_empty() {
+        return "${prefix}Solo · ${studio_short(light_name(s.desk, s.studio.solo))} · Master ${s.studio.scale}%"
+    }
+    if s.studio.scale != 100u8 {
+        return "${prefix}Master ${s.studio.scale}%"
+    }
+    let lit: str = rig_lit_text(s)
+    if s.mode is .Offline { return lit }
     let gst = s.desk.group.state
     if s.desk.online_count == 0u32 {
         "${prefix}${lit}"
@@ -2901,6 +3309,7 @@ pub fn menu_sync_flags(s: AppState) -> i32 {
     if s.pro_mode { f = f | 16i32 }
     if s.show_menubar_extra { f = f | 32i32 }
     f = f | ((s.login_item_state & 3i32) << 6i32)
+    if s.studio.enabled { f = f | 256i32 }
     f
 }
 
@@ -2925,6 +3334,11 @@ pub fn apply_login_result(mut s: AppState, want: bool, res: i32) {
 
 /// Apply a queued native macOS menu / Menu Bar Extra action code to `AppState`.
 pub fn apply_menu_action(mut s: AppState, act: i32) -> bool {
+    if s.open_panel is .ConfirmDelete || (s.studio.enabled &&
+        (!(s.open_panel is .None) || !s.edit_readout_key.is_empty() || !s.renaming_id.is_empty())) {
+        // Keep blackout, window management and quit available while editing.
+        if act == 1i32 || (act >= 3i32 && act <= 12i32 && act != 8i32) || act >= 100i32 { return false }
+    }
     if act == 1i32 {
         reduce(mut s, .Back)
         return true

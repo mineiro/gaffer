@@ -89,6 +89,7 @@ pub enum Command {
     Scene { pub action: SceneAction },
     Back,
     Blackout,
+    Output { pub reset: bool },
     Option { pub name: Option<str>, pub state: Option<bool>, pub json: bool },
     Rescan,
     Refresh { pub selector: str },
@@ -804,6 +805,12 @@ pub fn parse_args(args: [str]) -> Parsed fails { CliError } {
                 fail err("`blackout` takes no arguments")
             }
             Command.Blackout
+        },
+        "output" => {
+            if rest.len() > 1 || (rest.len() == 1 && rest[0] != "reset") {
+                fail err("usage: gaffer output [reset]")
+            }
+            Command.Output { reset: !rest.is_empty() }
         },
         "option" => parse_option(rest)?,
         "rescan" => {

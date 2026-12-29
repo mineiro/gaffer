@@ -1,0 +1,201 @@
+namespace gaffer.tui
+
+/// Only navigation belongs to the comparison. Both sides of the table come
+/// from the same current snapshot, even when another client edits the desk.
+pub struct Comparison {
+    pub scene: str = "",
+    pub light: str = "",
+    pub wipe: bool = false,
+    pub split: u16 = 50,
+    pub return_scene: Option<str> = .None,
+    pub updated: bool = false
+}
+
+struct CompareRow {
+    id: str,
+    name: str,
+    mix: Option<gaffer.core.state.LightState> = .None,
+    saved: Option<gaffer.core.state.LightState> = .None,
+    reported: Option<gaffer.core.state.LightState> = .None,
+    online: bool = false,
+    mix_peers: Vec<str> = [],
+    saved_peers: Vec<str> = []
+}
+
+fn CompareRow.differs(row: CompareRow) -> bool {
+    let .Some(mix) = row.mix else { return false }
+    let .Some(saved) = row.saved else { return false }
+    row.online && (!gaffer.core.hand.same_setting(mix, saved) || row.mix_peers != row.saved_peers)
+}
+
+fn scene_index(desk: gaffer.ipc.DeskSnapshot, name: str) -> Option<u64> {
+    for i in 0..desk.scenes.len() {
+        if desk.scenes[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+fn preview_index(desk: gaffer.ipc.DeskSnapshot, name: str) -> Option<u64> {
+    for i in 0..desk.scene_previews.len() {
+        if desk.scene_previews[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn saved_setting(sw: gaffer.ipc.SceneSwatch) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState {
+        on: sw.on, brightness: sw.brightness, color_mode: sw.color_mode,
+        kelvin: sw.kelvin, hue: sw.hue, saturation: sw.saturation
+    }
+}
+
+fn projected(state: AppState, id: str, st: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
+    let scale = if state.blackout_active { 0u8 } else { state.desk.master_scale }
+    gaffer.core.state.output_state(st, id, scale, state.desk.solo_id)
+}
+
+/// Compare the full rig, independent of the desk filter. Keep unmatched
+/// swatches visible: a saved light may be hidden or absent on this desk.
+fn compare_rows(desk: gaffer.ipc.DeskSnapshot, preview: gaffer.ipc.ScenePreview) -> Vec<CompareRow> {
+    let rows: Vec<CompareRow> = []
+    let by_id: Map<str, u64> = Map.new()
+    for i in visible_display_indices(desk.lights, "") {
+        let lamp = desk.lights[i]
+        if lamp.is_group { continue }
+        let peers: Vec<str> = []
+        if lamp.gang is .Some(gang) {
+            for member in gang.members {
+                if member.id != lamp.id { peers.push(member.id.clone()) }
+            }
+            peers.sort()
+        }
+        by_id.insert(lamp.id.clone(), rows.len())
+        rows.push(CompareRow {
+            id: lamp.id.clone(), name: lamp.name.clone(), mix: .Some(lamp.state),
+            online: lamp.online, reported: lamp.reported, mix_peers: peers
+        })
+    }
+    for sw in preview.swatches {
+        let index = by_id.get_cloned_str(sw.id) ?? rows.len()
+        if index == rows.len() {
+            by_id.insert(sw.id.clone(), index)
+            rows.push(CompareRow { id: sw.id.clone(), name: sw.id.clone() })
+        }
+        rows[index].saved = .Some(saved_setting(sw))
+        // Ordinals only have meaning within this preview. Compare membership
+        // by ID; the saved mode and original offsets aren't in the snapshot.
+        if sw.gang_group >= 0 {
+            let peers: Vec<str> = []
+            for other in preview.swatches {
+                if other.gang_group == sw.gang_group && other.id != sw.id {
+                    peers.push(other.id.clone())
+                }
+            }
+            peers.sort()
+            rows[index].saved_peers = peers
+        }
+    }
+    rows
+}
+
+fn compare_focus(rows: [CompareRow], id: str) -> u64 {
+    for i in 0..rows.len() {
+        if rows[i].id == id { return i }
+    }
+    0
+}
+
+fn open_compare(mut state: AppState) -> tui.Action {
+    let review = Comparison { light: state.selected_id.clone() }
+    if state.desk.scenes.len() > 0 {
+        let index = 0u64
+        if state.modal is .Scenes {
+            index = state.modal_cursor
+            review.return_scene = .Some(state.desk.scenes[index].clone())
+        } else {
+            for preview in state.desk.scene_previews {
+                if preview.active {
+                    index = scene_index(state.desk, preview.name) ?? 0u64
+                    break
+                }
+            }
+        }
+        review.scene = state.desk.scenes[index].clone()
+    }
+    state.comparison = review
+    state.modal = .Compare
+    .Redraw
+}
+
+fn close_compare(mut state: AppState) -> tui.Action {
+    state.modal = .None
+    if state.comparison.return_scene is .Some(name) {
+        // Never put a different scene under the manager's live Enter key.
+        if scene_index(state.desk, name) is .Some(index) {
+            state.modal_cursor = index
+            state.modal = .Scenes
+        }
+    }
+    state.comparison = Comparison {}
+    .Redraw
+}
+
+fn compare_snapshot(mut state: AppState, next: gaffer.ipc.DeskSnapshot) {
+    let name = state.comparison.scene.clone()
+    if name.is_empty() && next.scenes.len() > 0 {
+        state.comparison.scene = next.scenes[0].clone()
+        return
+    }
+    let before = preview_index(state.desk, name)
+    let after = preview_index(next, name)
+    if before is .Some(a) && after is .Some(b) {
+        if state.desk.scene_previews[a].swatches != next.scene_previews[b].swatches {
+            state.comparison.updated = true
+        }
+    } else if before != after {
+        state.comparison.updated = true
+    }
+}
+
+fn step_scene(mut state: AppState, delta: i64) -> tui.Action {
+    let count = state.desk.scenes.len().to_i64()
+    if count == 0 { return .None }
+    let index = match scene_index(state.desk, state.comparison.scene) {
+        .Some(i) => (i.to_i64() + count + delta) % count,
+        .None => if delta < 0 { count - 1 } else { 0 }
+    }
+    state.comparison.scene = state.desk.scenes[index.to_u64()].clone()
+    state.comparison.updated = false
+    .Redraw
+}
+
+fn compare_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE { return close_compare(mut state) }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
+    if code == 'q' || code == 'Q' {
+        state.quit = true
+        return .Quit
+    }
+    if code == terminal.KEY_LEFT || code == 'h' { return step_scene(mut state, -1) }
+    if code == terminal.KEY_RIGHT || code == 'l' { return step_scene(mut state, 1) }
+    if state.cell_preview && preview_index(state.desk, state.comparison.scene).is_some() {
+        if code == 'w' {
+            state.comparison.wipe = !state.comparison.wipe
+            return .Redraw
+        }
+        if state.comparison.wipe && (code == ',' || code == '.') {
+            let delta = if code == ',' { -5i32 } else { 5i32 }
+            state.comparison.split = std.num.clamp(state.comparison.split.to_i32() + delta, 5, 95).to_u16()
+            return .Redraw
+        }
+    }
+    let up = code == terminal.KEY_UP || code == 'k'
+    if !up && code != terminal.KEY_DOWN && code != 'j' { return .None }
+    let .Some(i) = preview_index(state.desk, state.comparison.scene) else { return .None }
+    let rows = compare_rows(state.desk, state.desk.scene_previews[i])
+    if rows.len() == 0 { return .None }
+    let pos = compare_focus(rows.view_of(), state.comparison.light)
+    let next = if up { (pos + rows.len() - 1) % rows.len() } else { (pos + 1) % rows.len() }
+    state.comparison.light = rows[next].id.clone()
+    .Redraw
+}

@@ -579,6 +579,34 @@ test "solo_trim_alt_arrows_and_a_mode_trim_alone" {
     assert state.desk.lights[1].state.brightness == 64u8
 }
 
+test "live output follows daemon snapshots, skips stale replies and resets without changing faders" {
+    let state = AppState.live("")
+    let app = tui.TestApp.new<Msg>(120, 36)
+    let desk = demo_desk()
+    desk.protocol_version = 2
+    desk.master_scale = 50
+    desk.solo_id = desk.lights[0].id.clone()
+    desk.blackout = true
+    desk.revision = 42
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let stale = desk.clone()
+    stale.revision = 41
+    stale.blackout = false
+    let _ = reduce(mut state, .DeskSnapshot { desk: stale })
+    let _ = redraw(mut app, state)
+    assert app.contains("BLACKOUT") && app.contains("Master 50%") && app.contains("SOLO")
+    assert app.contains("X reset output")
+    let _ = press_key(mut app, mut state, 'B', 0)
+    assert last_req(state) is .SetBlackout { on: false }
+    let _ = press_key(mut app, mut state, 'X', 0)
+    assert last_req(state) is .ResetOutput
+    assert state.pending_cmds.len() == 2 && state.desk == desk
+    let _ = reduce(mut state, .Disconnected { reason: "offline" })
+    let _ = press_key(mut app, mut state, 'B', 0)
+    let _ = press_key(mut app, mut state, 'X', 0)
+    assert state.pending_cmds.len() == 2
+}
+
 test "blackout_is_reversible_and_restores_only_lit_lamps" {
     let state = demo()
     let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
@@ -692,6 +720,287 @@ test "name_anchored_selection_survives_snapshot_reorder" {
 
 // ---------------------------------------------------------------------------
 // Modals
+
+test "compare stays read-only through keys, stale widgets, resize and cancel" {
+    let state = AppState.empty(demo_desk(), .Connected)
+    state.filter = "Rim"
+    clamp_selection(mut state)
+    state.solo_trim = true
+    let origin = state.selected_id.clone()
+    let desk = state.desk.clone()
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = redraw(mut app, state)
+    assert app.contains("[v] Compare")
+    let _ = press_key(mut app, mut state, 'v', 0)
+    assert state.modal is .Compare
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("READ ONLY")
+    assert app.contains("0 changed · 4 same · 1 offline")
+    assert app.contains("Key Light")
+    assert !app.contains("Apply")
+    assert click_msg(mut app, mut state, .CompareScene { delta: 1 })
+    let _ = redraw(mut app, state)
+    assert app.contains("Product Shot")
+    assert app.contains("4 changed · 0 same · 1 offline")
+    assert app.contains("H217 S76")
+    assert app.contains("Off 40% 3000K")
+    assert app.contains("Off → 60%")
+    assert click_msg(mut app, mut state, .CompareLight { id: desk.lights[0].id.clone() })
+    let _ = redraw(mut app, state)
+    assert app.contains("Saved links  Fill Light")
+    let _ = press_key(mut app, mut state, 'j', 0)
+    assert state.comparison.light == desk.lights[1].id
+    let small = tui.TestApp.new<Msg>(52, 10)
+    let _ = redraw(mut small, state)
+    assert small.contains("READ ONLY")
+    for code in [terminal.KEY_F1, terminal.KEY_ENTER, terminal.KEY_ENTER, 32u32, 'B', 'X', 'u', 'i', 's', '[', '1'] {
+        let _ = press_key(mut small, mut state, code, 0)
+    }
+    let _ = press_key(mut small, mut state, 's', terminal.MOD_CTRL)
+    let _ = press_key(mut small, mut state, 'x', terminal.MOD_CTRL)
+    let stale: Vec<Msg> = [.SceneApply, .CueApply { index: 1 }, .SceneDelete, .TogglePower,
+        .ToggleBlackout, .AdjustBrightness { delta: 5 }, .OpenScenes, .SelectRow { row: 0 }]
+    for msg in stale { let _ = reduce(mut state, msg.clone()) }
+    assert state.modal is .Compare
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, .CloseModal)
+    assert state.modal is .None
+    assert state.selected_id == origin
+    assert state.filter == "Rim" && state.solo_trim
+    assert state.desk == desk
+    assert state.pending_cmds.len() == 0
+}
+
+test "compare uses IDs, hardware rounding, reported feedback and output masks" {
+    let state = AppState.empty(demo_desk(), .Connected)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = reduce(mut state, .OpenCompare)
+    let desk = state.desk.clone()
+    desk.master_scale = 50
+    desk.lights[0].state = gaffer.core.state.LightState.cct(true, 60, 4202)
+    desk.lights[0].reported = .Some(gaffer.core.state.LightState.cct(true, 27, 4100))
+    desk.scene_previews[0].swatches[0].brightness = 65
+    desk.scene_previews[0].swatches[0].hue = 42
+    desk.revision = 3
+    desk.scenes = ["Product Shot", "Interview"]
+    let key = desk.lights[0].clone()
+    let _ = desk.lights.try_remove(0)
+    desk.lights.push(key)
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let _ = reduce(mut state, .DeskSnapshot { desk: demo_desk() })
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("SCENE 2/2") && app.contains("Interview")
+    assert app.contains("Updated") && app.contains("1 changed")
+    assert app.contains("30% → 33%") && app.contains("Reported: 27% 4100K")
+    desk.lights[4].state.brightness = 65
+    desk.solo_id = desk.lights[1].id.clone()
+    desk.revision += 1
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let _ = redraw(mut app, state)
+    assert app.contains("0 changed") && app.contains("Off → Off")
+    assert app.contains("Solo: Rim Strip")
+    desk.blackout = true
+    desk.revision += 1
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk })
+    let _ = reduce(mut state, .Disconnected { reason: "Lost daemon" })
+    let _ = redraw(mut app, state)
+    assert app.contains("BLACKOUT") && app.contains("last snapshot")
+    assert !app.contains("43% → 43%")
+    assert state.pending_cmds.len() == 0
+}
+
+test "compare keeps scene manager input and handles missing previews and scene removal" {
+    let state = demo()
+    let app = tui.TestApp.new<Msg>(120, 36)
+    let _ = reduce(mut state, .OpenScenes)
+    let _ = press_key(mut app, mut state, 'v', 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, .OpenCompare)
+    assert state.comparison.scene == "Product Shot"
+    let _ = press_key(mut app, mut state, terminal.KEY_LEFT, 0)
+    assert state.comparison.scene == "Interview"
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .Scenes && state.modal_cursor == 1
+    assert state.scene_input.text() == "v"
+    let _ = redraw(mut app, state)
+    let _ = press_key(mut app, mut state, terminal.KEY_TAB, 0)
+    assert state.modal is .Compare
+    let desk = demo_desk()
+    desk.scene_previews.clear()
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let _ = redraw(mut app, state)
+    assert app.contains("Saved values unavailable")
+    desk.scenes = ["Interview"]
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk })
+    let _ = redraw(mut app, state)
+    assert app.contains("Scene removed")
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .None
+    assert state.pending_cmds.len() == 0
+}
+
+test "compare counts missing, unsaved and regrouped lights and scrolls long names" {
+    let state = demo()
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = reduce(mut state, .OpenCompare)
+    state.desk.scene_previews[0].swatches[0].gang_group = -1
+    state.desk.scene_previews[0].swatches[2].id = "absent"
+    for i in 0..16 {
+        let extra = state.desk.lights[0].clone()
+        extra.id = "extra${i}"
+        extra.name = "長い名前の照明器具 · Additional fixture ${i}"
+        extra.gang = .None
+        state.desk.lights.push(extra)
+    }
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("2 changed") && app.contains("1 missing") && app.contains("17 unsaved")
+    assert app.contains("Saved links  independent")
+    let _ = press_key(mut app, mut state, 'k', 0)
+    let _ = redraw(mut app, state)
+    assert app.contains("22/22") && app.contains("absent") && app.contains("Missing")
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert state.pending_cmds.len() == 0
+}
+
+// Exercise the real input stream (including compaction), not just a
+// pre-parsed reply. APC payloads can contain live shortcut characters.
+priv fn feed_reports(mut app: tui.TestApp<Msg>, mut p: Pictures, mut state: AppState, wire: [u8], time: u64) {
+    let events: Vec<terminal.Event> = []
+    for i in 0..wire.len() {
+        events.clear()
+        app.rt.step_bytes(wire[i..i+1], time + i, mut events)
+        for ev in events {
+            assert event_to_msg(ev).is_none()
+            let _ = p.hear(ev, app.rt.rx.view_of(), time + i, mut state)
+        }
+    }
+}
+
+test "pixel negotiation accepts only our timely reply and isolates errors and pasted keys" {
+    let state = demo()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let p = Pictures { id: 41 }
+    let bytes = std.bytes.Bytes.new()
+    let reply = b"\x1b_Gi=41;OK\x1b\\"
+    p.probe(mut bytes, 1)
+    assert (bytes.to_str() ?? "").contains("a=q,i=41,t=d,f=24,s=1,v=1;AAAA")
+    feed_reports(mut app, mut p, mut state, b"\x1b[200~Bq i\x1b_Gi=41;OK\x1b\\\x1b[201~", 1000)
+    feed_reports(mut app, mut p, mut state, b"\x1b_Gi=42;OK\x1b\\\x1b[?62;52;c", 2000)
+    feed_reports(mut app, mut p, mut state, reply, 3000)
+    assert !state.pixels
+    p.probe(mut bytes, 4000)
+    feed_reports(mut app, mut p, mut state, reply, 1_000_005_000)
+    assert !state.pixels
+    p.probe(mut bytes, 1_000_006_000)
+    feed_reports(mut app, mut p, mut state, reply, 1_000_007_000)
+    assert state.pixels
+    feed_reports(mut app, mut p, mut state, b"\x1b_Gi=40;ENOENT: missing\x1b\\", 1_000_008_000)
+    assert state.pixels
+    feed_reports(mut app, mut p, mut state, b"\x1b_Gi=43,p=1;ENOENT: image not found\x1b\\", 1_000_009_000)
+    assert !state.pixels && state.cell_preview
+    assert parse_args(["--demo", "--no-images"]).no_images
+}
+
+test "pixel placements follow layout, cache uploads and release only owned images" {
+    let state = demo()
+    state.pixels = true
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let p = Pictures { id: 20 }
+    let bytes = std.bytes.Bytes.new()
+    app.rt.note_host_size(terminal.Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 480, ws_ypixel: 288 })
+    let _ = redraw(mut app, state)
+    assert app.contains("Simulated mix")
+    assert_layout_clean(app)
+    p.frame(mut bytes, app.rt, state)
+    assert (bytes.to_str() ?? "").contains("i=21,p=1,C=1,s=180,v=60,c=30,r=5")
+    bytes.clear()
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = redraw(mut app, state)
+    p.frame(mut bytes, app.rt, state)
+    let wire = bytes.to_str() ?? ""
+    assert wire.contains("i=21,p=1,C=1,s=228,v=72") && wire.contains("i=22,p=1,C=1,s=228,v=72")
+    assert wire.contains("m=1;") && wire.contains("m=0;")
+    for chunk in wire.split("\x1b_G") {
+        if chunk.contains("m=") {
+            let start = chunk.find("m=")?
+            let end = chunk.find("\x1b\\")?
+            assert end > start + 4 && end - start - 4 <= 4096
+        }
+    }
+    assert p.mix.rgba == p.scene.rgba
+    bytes.clear()
+    let _ = press_key(mut app, mut state, 'j', 0)
+    let _ = redraw(mut app, state)
+    p.frame(mut bytes, app.rt, state)
+    assert bytes.len() == 0
+    let _ = press_key(mut app, mut state, 'l', 0)
+    let _ = redraw(mut app, state)
+    p.frame(mut bytes, app.rt, state)
+    let changed = bytes.to_str() ?? ""
+    assert changed.contains("i=22,p=1") && !changed.contains("i=21,p=1")
+    assert p.mix.rgba != p.scene.rgba
+    let keys: Vec<u32> = ['w', '.', ',', 'w']
+    for key in keys {
+        bytes.clear()
+        let _ = press_key(mut app, mut state, key, 0)
+        let _ = redraw(mut app, state)
+        p.frame(mut bytes, app.rt, state)
+        let crop = bytes.to_str() ?? ""
+        assert crop.contains("a=p,i=21") && crop.contains("a=p,i=22")
+        assert !crop.contains("a=T") && !crop.contains("a=d")
+        if key == '.' {
+            assert app.contains("55% split")
+            assert crop.contains("c=21,r=6,x=0,y=0,w=126,h=72")
+            assert crop.contains("c=17,r=6,x=126,y=0,w=102,h=72")
+        }
+    }
+    assert !state.comparison.wipe
+    bytes.clear()
+    let small = tui.TestApp.new<Msg>(52, 10)
+    let _ = redraw(mut small, state)
+    p.frame(mut bytes, small.rt, state)
+    assert (bytes.to_str() ?? "") == "\x1b_Ga=d,d=I,i=21,q=2\x1b\\\x1b_Ga=d,d=I,i=22,q=2\x1b\\"
+    bytes.clear()
+    p.clear(mut bytes)
+    assert bytes.len() == 0 && state.pending_cmds.len() == 0
+}
+
+test "pixel and cell studies use online masked levels and never substitute a hardware report" {
+    let state = demo()
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = step_scene(mut state, 1)
+    state.desk.master_scale = 50
+    state.desk.solo_id = state.desk.lights[0].id.clone()
+    state.desk.lights[0].reported = .Some(gaffer.core.state.LightState.cct(false, 15, 5200))
+    assert preview_mix(state, false).peak == 0.39f32
+    assert preview_mix(state, true).peak == 0.46f32
+    let _ = state.desk.scene_previews[1].swatches.try_remove(0)
+    assert preview_mix(state, true).peak == 0.39f32
+    state.blackout_active = true
+    assert preview_mix(state, true).peak == 0.0
+    state.blackout_active = false
+    state.desk.lights[0].online = false
+    assert preview_mix(state, false).peak == 0.0
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = redraw(mut app, state)
+    assert app.contains("▀") && app.contains("Simulated scene")
+    let _ = press_key(mut app, mut state, 'w', 0)
+    let _ = redraw(mut app, state)
+    assert app.contains("▀") && app.contains("50% split")
+    assert_layout_clean(app)
+    state.cell_preview = false
+    let _ = redraw(mut app, state)
+    assert !app.contains("▀") && !app.contains("Simulated scene")
+    assert app.contains("READ ONLY") && app.contains("Not saved")
+}
 
 test "scenes_modal_apply_save_delete_and_close" {
     let state = demo()
@@ -1184,10 +1493,11 @@ test "help_overlay_opens_and_closes_and_quit_keys_work" {
     let act3: tui.Action = reduce(mut state3, Msg.Key { code: 3, mods: 0 })
     assert act3 is .Quit
 
-    // The event-to-message adapter used by tui.run also turns q into Quit.
+    // The live loop routes keys and widget activations through the same callback.
     let state4 = demo()
     let ev: terminal.Event = terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }
-    let act4: tui.Action = on_event_demo(mut state4, ev)
+    let .Some(msg) = event_to_msg(ev) else { assert false; return }
+    let act4: tui.Action = on_msg_demo(mut state4, move msg)
     assert act4 is .Quit
     assert state4.quit
 }

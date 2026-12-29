@@ -1,0 +1,414 @@
+namespace gaffer.gui
+
+// The Linux text host has one fixed fallback (usually DejaVu Sans). Select
+// an installed pan-CJK face for these labels. If unavailable, the unbound
+// slot uses the system sans. CoreText already handles fallback on macOS.
+const CJK_FAMILY: str = "Noto Sans CJK JP"
+
+fn label_face(text: str, face: u8) -> u8 {
+    if std.os.macos() { return face }
+    for ch: u32 in text.chars() {
+        if (ch >= 0x1100 && ch <= 0x11ff) || (ch >= 0x3000 && ch <= 0x31ff) ||
+            (ch >= 0x3400 && ch <= 0x9fff) || (ch >= 0xa960 && ch <= 0xa97f) ||
+            (ch >= 0xac00 && ch <= 0xd7af) || (ch >= 0xf900 && ch <= 0xfaff) ||
+            (ch >= 0xff01 && ch <= 0xffef) || (ch >= 0x20000 && ch <= 0x323af) {
+            return ui.FACE_USER
+        }
+    }
+    face
+}
+
+fn label_font(text: str, pt: f32, face: u8) -> ui.Font {
+    ui.Font.sized(pt, label_face(text, face))
+}
+
+test "scene and device labels use a CJK font slot on Linux only when needed" {
+    assert label_face("Café • Key 1", ui.FACE_SEMIBOLD) == ui.FACE_SEMIBOLD
+    for text in ["東京スタジオ", "Key 左", "데스크", "キーライト", "ㄅㄆㄇ", "Ａ１"] {
+        let expected = if std.os.macos() { ui.FACE_MEDIUM } else { ui.FACE_USER }
+        assert label_face(text, ui.FACE_MEDIUM) == expected
+    }
+}
+
+// D7 Anomaly studio palette: native OS-accent Look with garnet or live OS accent overrides.
+
+priv fn studio_luma(c: ui.Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn studio_contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let la: f32 = studio_luma(a)
+    let lb: f32 = studio_luma(b)
+    let hi: f32 = if la > lb { la } else { lb }
+    let lo: f32 = if la > lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn studio_ink_on(bg: ui.Color) -> ui.Color {
+    let white = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let dark = ui.Color.from_rgb(0x120D05u32, 1.0)
+    if studio_contrast(white, bg) >= 4.5 {
+        white
+    } else if studio_contrast(dark, bg) >= 4.5 {
+        dark
+    } else {
+        ui.Color.from_rgb(0x000000u32, 1.0)
+    }
+}
+
+// Keep the original status colors for dots and fills. Text needs enough
+// contrast against its actual surface, including the tint behind a badge.
+fn readable_ink(c: ui.Color, bg: ui.Color) -> ui.Color {
+    if studio_contrast(c, bg) >= 4.5 { return c }
+    let toward = studio_ink_on(bg)
+    let out = c
+    for _ in 0..12u64 {
+        out = ui.Color.mix_srgb(out, toward, 0.12)
+        if studio_contrast(out, bg) >= 4.5 { return out }
+    }
+    toward
+}
+
+pub fn studio_look(s: AppState) -> Look {
+    let base: Look = Look.from_system(s.theme_dark, s.accent_rgb)
+    let garnet: bool = s.studio.garnet
+    let accent: ui.Color = if garnet {
+        if s.theme_dark {
+            ui.Color.from_rgb(0xCE4559u32, 1.0)
+        } else {
+            ui.Color.from_rgb(0xBA2A42u32, 1.0)
+        }
+    } else {
+        base.accent
+    }
+    let accent_ink: ui.Color = if garnet {
+        if s.theme_dark {
+            ui.Color.from_rgb(0xFF929Eu32, 1.0)
+        } else {
+            ui.Color.from_rgb(0xA81E36u32, 1.0)
+        }
+    } else {
+        readable_ink(base.accent_ink, ui.Color.from_rgb(if s.theme_dark { 0x212121u32 } else { 0xE5E5E9u32 }, 1.0))
+    }
+    let black = ui.Color.from_rgb(0x000000u32, 1.0)
+    let white = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let on_accent = studio_ink_on(accent)
+    let toward = if studio_luma(on_accent) > 0.5 { black } else { white }
+    let accent_hover = ui.Color.mix_srgb(accent, toward, 0.10)
+    let accent_press = ui.Color.mix_srgb(accent, toward, 0.20)
+    let selected: u32 = if garnet {
+        if s.theme_dark { 0x271C1Fu32 } else { 0xE8E0E3u32 }
+    } else if s.theme_dark {
+        0x212121u32
+    } else {
+        0xE5E5E9u32
+    }
+    let soft: u32 = if garnet {
+        if s.theme_dark { 0x362227u32 } else { 0xF4E6EAu32 }
+    } else if s.theme_dark {
+        0x2A2A2Cu32
+    } else {
+        0xECEEF4u32
+    }
+    if s.theme_dark {
+        let danger = ui.Color.from_rgb(0xEC8680u32, 1.0)
+        Look {
+            dark: true
+            canvas: ui.Color.from_rgb(0x080808u32, 1.0)
+            deck: ui.Color.from_rgb(0x161616u32, 1.0)
+            card: ui.Color.from_rgb(0x1C1C1Cu32, 1.0)
+            master_card: ui.Color.from_rgb(0x161616u32, 1.0)
+            selected_card: ui.Color.from_rgb(selected, 1.0)
+            elevated: ui.Color.from_rgb(0x282828u32, 1.0)
+            well: ui.Color.from_rgb(0x111111u32, 1.0)
+            slider_well: ui.Color.from_rgb(0x101010u32, 1.0)
+            hairline: ui.Color.from_rgb(0x282828u32, 1.0)
+            ink: ui.Color.from_rgb(0xF0F0F0u32, 1.0)
+            muted: ui.Color.from_rgb(0xA6A6A6u32, 1.0)
+            tick: ui.Color.from_rgb(0x949494u32, 1.0)
+            accent: accent
+            accent_hover: accent_hover
+            accent_press: accent_press
+            on_accent: on_accent
+            accent_ink: accent_ink
+            accent_soft: ui.Color.from_rgb(soft, 1.0)
+            online: ui.Color.from_rgb(0x34D36Au32, 1.0)
+            daylight: base.daylight
+            warn: ui.Color.from_rgb(0xF5AD3Bu32, 1.0)
+            danger: danger
+            on_danger: studio_ink_on(danger)
+            shadow: black
+        }
+    } else {
+        let danger = ui.Color.from_rgb(0xBB322Cu32, 1.0)
+        Look {
+            dark: false
+            canvas: ui.Color.from_rgb(0xF3F3F5u32, 1.0)
+            deck: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            card: ui.Color.from_rgb(0xFAFAFBu32, 1.0)
+            master_card: ui.Color.from_rgb(0xF3F3F5u32, 1.0)
+            selected_card: ui.Color.from_rgb(selected, 1.0)
+            elevated: ui.Color.from_rgb(0xF2F2F6u32, 1.0)
+            well: ui.Color.from_rgb(0xEEEEF1u32, 1.0)
+            slider_well: ui.Color.from_rgb(0x101010u32, 1.0)
+            hairline: ui.Color.from_rgb(0xE2E2E6u32, 1.0)
+            ink: ui.Color.from_rgb(0x141416u32, 1.0)
+            muted: ui.Color.from_rgb(0x5C5C64u32, 1.0)
+            tick: ui.Color.from_rgb(0x686873u32, 1.0)
+            accent: accent
+            accent_hover: accent_hover
+            accent_press: accent_press
+            on_accent: on_accent
+            accent_ink: accent_ink
+            accent_soft: ui.Color.from_rgb(soft, 1.0)
+            online: ui.Color.from_rgb(0x189E3Eu32, 1.0)
+            daylight: base.daylight
+            warn: ui.Color.from_rgb(0x955800u32, 1.0)
+            danger: danger
+            on_danger: studio_ink_on(danger)
+            shadow: black
+        }
+    }
+}
+
+test "studio palette matches D7 surfaces and switches garnet to OS accent" {
+    let s = AppState.for_demo(false)
+    s.theme_dark = true
+    s.studio.garnet = true
+    let dark = studio_look(s)
+    assert dark.dark
+    assert dark.canvas == ui.Color.from_rgb(0x080808u32, 1.0)
+    assert dark.deck == ui.Color.from_rgb(0x161616u32, 1.0)
+    assert dark.card == ui.Color.from_rgb(0x1C1C1Cu32, 1.0)
+    assert dark.master_card == ui.Color.from_rgb(0x161616u32, 1.0)
+    assert dark.well == ui.Color.from_rgb(0x111111u32, 1.0)
+    assert dark.selected_card == ui.Color.from_rgb(0x271C1Fu32, 1.0)
+    assert dark.hairline == ui.Color.from_rgb(0x282828u32, 1.0)
+    assert dark.ink == ui.Color.from_rgb(0xF0F0F0u32, 1.0)
+    assert dark.muted == ui.Color.from_rgb(0xA6A6A6u32, 1.0)
+    assert dark.tick == ui.Color.from_rgb(0x949494u32, 1.0)
+    assert dark.accent_ink == ui.Color.from_rgb(0xFF929Eu32, 1.0)
+    assert dark.accent_soft == ui.Color.from_rgb(0x362227u32, 1.0)
+    assert dark.online == ui.Color.from_rgb(0x34D36Au32, 1.0)
+    assert dark.warn == ui.Color.from_rgb(0xF5AD3Bu32, 1.0)
+    assert dark.danger == ui.Color.from_rgb(0xEC8680u32, 1.0)
+
+    s.studio.garnet = false
+    s.accent_rgb = .Some(0x007AFFu32)
+    let os = studio_look(s)
+    assert os.card == dark.card
+    assert os.accent == Look.from_system(true, .Some(0x007AFFu32)).accent
+    assert os.accent_ink != dark.accent_ink
+    assert os.selected_card == ui.Color.from_rgb(0x212121u32, 1.0)
+    assert os.accent_soft == ui.Color.from_rgb(0x2A2A2Cu32, 1.0)
+
+    s.theme_dark = false
+    s.studio.garnet = true
+    let light = studio_look(s)
+    assert !light.dark
+    assert light.canvas == ui.Color.from_rgb(0xF3F3F5u32, 1.0)
+    assert light.deck == ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    assert light.card == ui.Color.from_rgb(0xFAFAFBu32, 1.0)
+    assert light.master_card == ui.Color.from_rgb(0xF3F3F5u32, 1.0)
+    assert light.selected_card == ui.Color.from_rgb(0xE8E0E3u32, 1.0)
+    assert light.hairline == ui.Color.from_rgb(0xE2E2E6u32, 1.0)
+    assert light.ink == ui.Color.from_rgb(0x141416u32, 1.0)
+    assert light.muted == ui.Color.from_rgb(0x5C5C64u32, 1.0)
+    assert light.tick == ui.Color.from_rgb(0x686873u32, 1.0)
+    assert light.accent_ink == ui.Color.from_rgb(0xA81E36u32, 1.0)
+    assert light.accent_soft == ui.Color.from_rgb(0xF4E6EAu32, 1.0)
+    assert light.online == ui.Color.from_rgb(0x189E3Eu32, 1.0)
+    assert light.warn == ui.Color.from_rgb(0x955800u32, 1.0)
+    assert light.danger == ui.Color.from_rgb(0xBB322Cu32, 1.0)
+
+    s.studio.garnet = false
+    let os_light = studio_look(s)
+    assert os_light.accent_ink != light.accent_ink
+    assert os_light.selected_card == ui.Color.from_rgb(0xE5E5E9u32, 1.0)
+    assert os_light.accent_soft == ui.Color.from_rgb(0xECEEF4u32, 1.0)
+}
+
+test "studio palette ink and accent ink keep 4.5 contrast in both themes" {
+    let s = AppState.for_demo(false)
+    s.accent_rgb = .Some(0x007AFFu32)
+    for i in 0..2 {
+        s.theme_dark = i == 0u64
+        for j in 0..2 {
+            s.studio.garnet = j == 0u64
+            let p = studio_look(s)
+            let surfaces: [ui.Color; 6] = [p.canvas, p.deck, p.card, p.master_card, p.selected_card, p.well]
+            for k in 0..6 {
+                assert studio_contrast(p.ink, surfaces[k]) >= 4.5
+                assert studio_contrast(p.accent_ink, surfaces[k]) >= 4.5
+            }
+            assert studio_contrast(p.on_accent, p.accent) >= 4.5
+            assert studio_contrast(p.on_accent, p.accent_hover) >= 4.5
+            assert studio_contrast(p.on_danger, p.danger) >= 4.5
+            for ink in [p.online, p.warn, p.danger] {
+                for bg in [p.card, p.well, tint_over(p.well, ink, 0.10), tint_over(p.master_card, ink, 0.15)] {
+                    assert studio_contrast(readable_ink(ink, bg), bg) >= 4.5
+                }
+            }
+        }
+    }
+}
+
+fn studio_clip(text: str, count: u64) -> str {
+    if count == 0u64 {
+        return ""
+    }
+    if std.text.char_count(text) <= count {
+        return text.clone()
+    }
+    let keep: u64 = count - 1u64
+    let out: str = ""
+    let taken: u64 = 0u64
+    for c: u32 in text.chars() {
+        if taken >= keep {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        taken += 1u64
+    }
+    out.push("…")
+    out
+}
+
+priv fn studio_rebased(name: str, prefix: str, short: str) -> Option<str> {
+    if !name.starts_with(prefix) {
+        return .None
+    }
+    let at: u64 = prefix.len()
+    if name.len() > at && name.byte(at) != ' ' {
+        return .None
+    }
+    let out: str = short.clone()
+    if name.len() > at {
+        out.push(name[at..].clone())
+    }
+    .Some(out)
+}
+
+priv fn studio_known_short(name: str) -> Option<str> {
+    if studio_rebased(name, "Key Light Mini", "Mini") is .Some(v) {
+        return .Some(v)
+    }
+    if studio_rebased(name, "Key Light Neo", "Neo") is .Some(v) {
+        return .Some(v)
+    }
+    if studio_rebased(name, "Key Light Air", "Air") is .Some(v) {
+        return .Some(v)
+    }
+    if studio_rebased(name, "Key Light", "Key") is .Some(v) {
+        return .Some(v)
+    }
+    if studio_rebased(name, "Light Strip Pro", "Strip Pro") is .Some(v) {
+        return .Some(v)
+    }
+    if studio_rebased(name, "Light Strip", "Strip") is .Some(v) {
+        return .Some(v)
+    }
+    if studio_rebased(name, "Ring Light Air", "Ring Air") is .Some(v) {
+        return .Some(v)
+    }
+    if studio_rebased(name, "Ring Light", "Ring") is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+fn studio_short(name: str) -> str {
+    if studio_known_short(name) is .Some(v) {
+        return v
+    }
+    if name.starts_with("Elgato ") {
+        if studio_known_short(name[7u64..]) is .Some(v) {
+            return v
+        }
+    }
+    name.clone()
+}
+
+fn studio_color_text(st: gaffer.core.state.LightState, technical: bool) -> str {
+    match st.color_mode {
+        .Cct => {
+            let k: u16 = gaffer.core.color.clamp_kelvin(st.kelvin)
+            if technical {
+                "${gaffer.core.color.kelvin_to_mired(k)} mired"
+            } else {
+                "${k} K"
+            }
+        }
+        .Hsv => {
+            if technical {
+                let rgb = gaffer.core.color.hsv_to_rgb(st.hue, st.saturation, 100u8)
+                std.text.ascii_upper_str(gaffer.core.color.format_hex_rgb(rgb))
+            } else {
+                "${gaffer.core.color.clamp_hue(st.hue)}° ${gaffer.core.color.clamp_saturation(st.saturation)}%"
+            }
+        }
+    }
+}
+
+test "studio_clip keeps short text and truncates with ellipsis" {
+    assert studio_clip("Key Left", 8u64) == "Key Left"
+    assert studio_clip("Key Left", 64u64) == "Key Left"
+    assert studio_clip("Key Left", 0u64) == ""
+    assert studio_clip("Key Left", 1u64) == "…"
+    assert studio_clip("Key Left", 4u64) == "Key…"
+    assert studio_clip("Key Left", 3u64) == "Ke…"
+    assert std.text.char_count(studio_clip("Key Left", 3u64)) == 3u64
+}
+
+test "studio_clip counts UTF-8 scalars without splitting them" {
+    let clipped = studio_clip("Éclair Studio", 4u64)
+    assert clipped == "Écl…"
+    assert std.text.char_count(clipped) == 4u64
+    assert studio_clip("日本語デスク", 4u64) == "日本語…"
+    assert studio_clip("日本語", 3u64) == "日本語"
+    assert std.text.char_count(studio_clip("日本語デスク", 4u64)) == 4u64
+}
+
+test "studio_short shortens common model prefixes" {
+    assert studio_short("Key Light Left") == "Key Left"
+    assert studio_short("Key Light Right") == "Key Right"
+    assert studio_short("Key Light Mini") == "Mini"
+    assert studio_short("Key Light Neo") == "Neo"
+    assert studio_short("Key Light Air") == "Air"
+    assert studio_short("Light Strip Pro") == "Strip Pro"
+    assert studio_short("Light Strip") == "Strip"
+    assert studio_short("Elgato Key Light Left") == "Key Left"
+    assert studio_short("Key Light Mini Fill") == "Mini Fill"
+}
+
+test "studio_short preserves custom names and word boundaries" {
+    assert studio_short("Desk Key") == "Desk Key"
+    assert studio_short("Left Booth") == "Left Booth"
+    assert studio_short("Studio Fill") == "Studio Fill"
+    assert studio_short("Key Lighting") == "Key Lighting"
+    assert studio_short("Elgato Custom") == "Elgato Custom"
+    assert studio_short("Key Light") == "Key"
+    assert studio_short("") == ""
+}
+
+test "studio_color_text formats CCT as kelvin or mired" {
+    let cct = gaffer.core.state.LightState.cct(true, 60u8, 4300u16)
+    assert studio_color_text(cct, false) == "4300 K"
+    assert studio_color_text(cct, true) == "233 mired"
+    let warm = gaffer.core.state.LightState.cct(true, 60u8, 2000u16)
+    assert studio_color_text(warm, false) == "2900 K"
+    assert studio_color_text(warm, true) == "344 mired"
+}
+
+test "studio_color_text formats HSV as degrees and percent or uppercase hex" {
+    let red = gaffer.core.state.LightState.hsv(true, 50u8, 0u16, 100u8)
+    assert studio_color_text(red, false) == "0° 100%"
+    assert studio_color_text(red, true) == "#FF0000"
+    let green = gaffer.core.state.LightState.hsv(true, 50u8, 120u16, 100u8)
+    assert studio_color_text(green, true) == "#00FF00"
+    let amber = gaffer.core.state.LightState.hsv(true, 50u8, 24u16, 100u8)
+    assert studio_color_text(amber, false) == "24° 100%"
+    assert studio_color_text(amber, true) == "#FF6600"
+    let white = gaffer.core.state.LightState.hsv(true, 50u8, 200u16, 0u8)
+    assert studio_color_text(white, true) == "#FFFFFF"
+}

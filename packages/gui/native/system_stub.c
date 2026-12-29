@@ -26,4 +26,5 @@ int32_t gaffer_sys_take_prefs_dirty(void) { return 0; }
 int32_t gaffer_sys_login_state(void) { return 0; }
 int32_t gaffer_sys_login_set(int32_t on) { (void)on; return 0; }
 void gaffer_sys_show_about(void) {}
+void gaffer_sys_show_main(void) {}
 void gaffer_sys_menu_teardown(void) {}

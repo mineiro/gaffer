@@ -1,0 +1,363 @@
+namespace gaffer.gui
+
+priv fn gear_heading(mut v: ui.View<Msg>, p: Look, key: str, label: str) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 11.0, right: 2.0, bottom: 0.0 } })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Hug }, |mut v| {
+        studio_text(mut v, "title", label, 12.5, ui.FACE_SEMIBOLD, p.ink)
+    })
+}
+
+priv fn gear_group(mut v: ui.View<Msg>, p: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.card), border_w: 0.75, border: .Some(p.hairline), corners: .Squircle, radius: 10.0
+    })
+    v.col(key, ui.Box { style: st, w: .Fill, h: .Hug, gap: 0.0 }, |mut v| { body(mut v) })
+}
+
+priv fn gear_row_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 14.0, top: 11.0, right: 14.0, bottom: 11.0 }
+    })
+}
+
+priv fn gear_copy(mut v: ui.View<Msg>, p: Look, title: str, sub: str) {
+    v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        studio_text(mut v, "title", title, 12.2, ui.FACE_MEDIUM, p.ink)
+        studio_text(mut v, "sub", sub, 10.4, ui.FACE_REGULAR, p.muted)
+    })
+}
+
+priv fn gear_toggle_row(mut v: ui.View<Msg>, p: Look, key: str, title: str, sub: str, on: bool, move msg: Msg) {
+    let row_st = gear_row_style(mut v)
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        gear_copy(mut v, p, title, sub)
+        v.stack("toggle", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 } }, |mut v| {
+            v.canvas_static("paint", ui.Size { w: 40.0, h: 22.0 }, |mut c| { paint_power_toggle(mut c, 40.0, 22.0, on, p.accent, p) })
+            let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            v.button_box("hit", "", .Fill, .Fill, hit, move msg)
+            v.describe_switch(on)
+            v.describe_click_label(title)
+        })
+    })
+}
+
+priv fn gear_action_row(mut v: ui.View<Msg>, p: Look, key: str, title: str, sub: str, active: bool, action: str, move msg: Msg) {
+    let row_st = gear_row_style(mut v)
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        gear_copy(mut v, p, title, sub)
+        studio_button(mut v, p, "action", action, active, move msg)
+    })
+}
+
+priv fn gear_seg_btn(mut v: ui.View<Msg>, p: Look, key: str, label: str, active: bool, move msg: Msg) {
+    let fill: ui.Color = if active { p.selected_card } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+        bg: .Some(fill), hover_bg: .Some(if active { tint_over(fill, p.ink, 0.06) } else { tint_over(p.well, p.ink, 0.07) }), pressed_bg: .Some(tint_over(p.well, p.ink, 0.14))
+        color: .Some(if active { p.ink } else { p.muted }), border_w: 0.0, border: .Some(ui.Color.clear()), corners: .Squircle, radius: 5.0, pad: ui.Insets.xy(4.0, 0.0)
+        shadow_blur: if active { 2.0 } else { 0.0 }, shadow_dy: if active { 0.5 } else { 0.0 }, shadow_alpha: if active { 0.18 } else { 0.0 }
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+priv fn gear_theme(mut v: ui.View<Msg>, p: Look, pref: ThemePref) {
+    let wrap = v.style(ui.Style {
+        bg: .Some(p.well), corners: .Squircle, radius: 7.0, pad: ui.Insets.all(2.0)
+    })
+    v.row("theme_seg", ui.Box { style: wrap, w: .Fixed { pt: 186.0 }, h: .Fixed { pt: 30.0 }, gap: 2.0, align: .Center }, |mut v| {
+        gear_seg_btn(mut v, p, "system", "System", pref is .Auto, .SetThemePref { pref: .Auto })
+        gear_seg_btn(mut v, p, "light", "Light", pref is .Light, .SetThemePref { pref: .Light })
+        gear_seg_btn(mut v, p, "dark", "Dark", pref is .Dark, .SetThemePref { pref: .Dark })
+    })
+}
+
+fn studio_settings(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32) {
+    let scroll_st = v.style(ui.Style { bg: .Some(p.deck) })
+    v.scroll("settings_scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill }, |mut v| {
+        let gutter: f32 = if width < 460.0 { 12.0 } else { 20.0 }
+        let body_w: f32 = std.num.max<f32>(240.0, std.num.min(width - gutter * 2.0, 680.0))
+        let frame = v.style(ui.Style { pad: ui.Insets { left: gutter, top: 12.0, right: gutter, bottom: 24.0 } })
+        v.row("settings_frame", ui.Box { style: frame, w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+            v.col("settings_body", ui.Box { w: .Fixed { pt: body_w }, h: .Hug, gap: 7.0 }, |mut v| {
+                gear_heading(mut v, p, "appearance_title", "Appearance")
+                gear_group(mut v, p, "appearance", |mut v| {
+                    let rs = gear_row_style(mut v)
+                    v.row("theme", ui.Box { style: rs, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                        studio_text(mut v, "label", "Theme", 12.2, ui.FACE_MEDIUM, p.ink)
+                        v.space()
+                        gear_theme(mut v, p, s.theme_pref)
+                    })
+                    studio_rule(mut v, p, "appearance_rule")
+                    gear_toggle_row(mut v, p, "garnet", "Garnet accent", "Selection and saved-level markers.", s.studio.garnet, .StudioAccent)
+                })
+                gear_heading(mut v, p, "mixer_title", "Mixer")
+                gear_group(mut v, p, "mixer", |mut v| {
+                    gear_toggle_row(mut v, p, "preview", "Show preview", "Reference spheres. Camera and sensors stay off.", s.studio.preview, .StudioPreview)
+                    studio_rule(mut v, p, "mixer_rule1")
+                    gear_toggle_row(mut v, p, "pro", "Technical readouts", "Mireds or hex and effective output.", s.pro_mode, .ToggleProMode)
+                    studio_rule(mut v, p, "mixer_rule2")
+                    gear_action_row(mut v, p, "hand", "The Hand", "Warm-up, fade, soft switch, in turn, nod.", false, "Curves…", .ToggleHandCurves)
+                    studio_rule(mut v, p, "mixer_rule3")
+                    gear_action_row(mut v, p, "classic", "Classic layout", "Horizontal faders and gang controls.", false, "Use Classic", .StudioClassic)
+                })
+                gear_heading(mut v, p, "application_title", "Application")
+                gear_group(mut v, p, "application", |mut v| {
+                    let demo: bool = s.mode is .Demo
+                    let demo_sub: str = if demo { "Exit to reconnect to gafferd." } else { "Simulated five-fixture studio." }
+                    let demo_action: str = if demo { "Exit Demo" } else { "Open Demo" }
+                    let demo_msg: Msg = if demo { .ExitDemo } else { .EnterDemo }
+                    gear_action_row(mut v, p, "demo", "Demo studio", demo_sub, demo, demo_action, demo_msg)
+                    if std.os.macos() {
+                        studio_rule(mut v, p, "app_rule1")
+                        gear_toggle_row(mut v, p, "menubar", "Menu Bar extra", "Rig status and scenes in macOS menu bar.", s.show_menubar_extra, .ToggleMenuBarExtra)
+                        studio_rule(mut v, p, "app_rule2")
+                        gear_toggle_row(mut v, p, "hotkeys", "Global hotkeys", "⌥⇧⌘G Mini · ⌥⇧⌘B Blackout", s.global_hotkeys, .ToggleGlobalHotkeys)
+                        if s.login_item_state != 0i32 {
+                            studio_rule(mut v, p, "app_rule3")
+                            let login_sub: str = if s.login_item_state == 3i32 { "Approve in System Settings → Login Items." } else { "Launch Gaffer when you sign in." }
+                            gear_toggle_row(mut v, p, "login", "Open at Login", login_sub, s.login_item_state == 2i32, .ToggleLoginItem)
+                        }
+                        studio_rule(mut v, p, "app_rule4")
+                    } else {
+                        studio_rule(mut v, p, "app_rule_linux")
+                    }
+                    gear_action_row(mut v, p, "about", "About Gaffer", "Version ${gaffer.core.VERSION}", false, "About…", .ShowAbout)
+                })
+            })
+        })
+    })
+}
+
+priv fn review_state(sw: gaffer.ipc.SceneSwatch) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState {
+        on: sw.on
+        brightness: sw.brightness
+        kelvin: sw.kelvin
+        color_mode: sw.color_mode
+        hue: sw.hue
+        saturation: sw.saturation
+    }
+}
+
+priv fn review_chip(
+    mut v: ui.View<Msg>,
+    p: Look,
+    key: str,
+    text: str,
+    ink: ui.Color,
+) {
+    let bg = tint_over(p.well, ink, 0.10)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: .Squircle
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+        studio_text(mut v, "v", text, 11.2, ui.FACE_TABULAR_MONO, readable_ink(ink, bg))
+    })
+}
+
+priv fn review_diff(
+    mut v: ui.View<Msg>,
+    p: Look,
+    label: str,
+    before_text: str,
+    after_text: str,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.well)
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    v.row(label, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+        let label_st = v.style(ui.Style {
+            font: ui.Font.sized(11.2, ui.FACE_TABULAR_MONO)
+            color: .Some(p.ink)
+        })
+        v.text_box("label", label, .Fill, .Hug, label_st)
+        review_chip(mut v, p, "old", "− ${before_text}", p.danger)
+        review_chip(mut v, p, "new", "+ ${after_text}", p.online)
+    })
+}
+
+priv fn review_actions(
+    mut v: ui.View<Msg>,
+    p: Look,
+    cue: str,
+    changed: u64,
+    editable: bool,
+) {
+    if !editable {
+        return
+    }
+    v.row("review_actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        if !cue.is_empty() && changed > 0u64 {
+            let name: str = cue.clone()
+            studio_button(mut v, p, "revert", "Revert", false, .ApplyScene { name: name })
+            studio_button(mut v, p, "update", "Update scene", true, .UpdateActiveCue)
+        }
+        studio_button(mut v, p, "save_new", "Save new", false, .ToggleSaveScene)
+    })
+}
+
+priv fn review_card_body(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    p: Look,
+    changed: u64,
+    tech: bool,
+) {
+    let any: bool = false
+    if changed == 0u64 {
+        let note_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+        v.col("review_clean", ui.Box { style: note_st, w: .Fill, h: .Hug }, |mut v| {
+            let msg_st = v.style(ui.Style {
+                font: ui.Font.sized(11.8, ui.FACE_REGULAR)
+                color: .Some(p.muted)
+            })
+            v.text_box("msg", "All online lights match the scene.", .Fill, .Hug, msg_st)
+        })
+        any = true
+    }
+    for li in 0..s.desk.lights.len() {
+        let light = s.desk.lights[li]
+        if !light.online || light.hidden {
+            continue
+        }
+        let lid: str = light.id.clone()
+        match studio_saved(s, lid) {
+            .Some(saved) => {
+                let cur = light.state
+                if studio_changed(cur, saved) {
+                    if any {
+                        studio_rule(mut v, p, "review_rule_${li}")
+                    }
+                    any = true
+                    let name: str = light.name.clone()
+                    let file_st = v.style(ui.Style {
+                        pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 }
+                    })
+                    v.row("file_${li}", ui.Box { style: file_st, w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }, |mut v| {
+                        desk_icon(mut v, "ico", .Bulb, 14.0, 11.0, 2u8, p.muted)
+                        studio_line(mut v, "name", name, 12.2, ui.FACE_SEMIBOLD, p.ink)
+                    })
+                    if saved.on != cur.on {
+                        let old_power: str = if saved.on { "On" } else { "Off" }
+                        let new_power: str = if cur.on { "On" } else { "Off" }
+                        review_diff(mut v, p, "Power", old_power, new_power)
+                    }
+                    if saved.brightness != cur.brightness {
+                        review_diff(mut v, p, "Level", "${saved.brightness}%", "${cur.brightness}%")
+                    }
+                    let color_diff: bool = if cur.color_mode != saved.color_mode {
+                        true
+                    } else {
+                        match cur.color_mode {
+                            .Cct => !gaffer.core.color.same_mired(cur.kelvin, saved.kelvin),
+                            .Hsv => cur.hue != saved.hue || cur.saturation != saved.saturation,
+                        }
+                    }
+                    if color_diff {
+                        let old_color: str = studio_color_text(review_state(saved), tech)
+                        let new_color: str = studio_color_text(cur, tech)
+                        review_diff(mut v, p, "Color", old_color, new_color)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    for li in 0..s.desk.lights.len() {
+        let light = s.desk.lights[li]
+        if light.online || light.hidden {
+            continue
+        }
+        if any {
+            studio_rule(mut v, p, "skip_rule_${li}")
+        }
+        any = true
+        let name: str = light.name.clone()
+        let skip_st = v.style(ui.Style {
+            pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 }
+        })
+        v.row("skip_${li}", ui.Box { style: skip_st, w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center }, |mut v| {
+            desk_icon(mut v, "warn", .BulbOff, 14.0, 11.0, 2u8, p.warn)
+            studio_line(mut v, "msg", name, 11.4, ui.FACE_MEDIUM, p.warn)
+            studio_text(mut v, "reason", "Skipped offline", 11.4, ui.FACE_MEDIUM, p.warn)
+        })
+    }
+}
+
+fn studio_review(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32) {
+    let offline: bool = s.mode is .Offline
+    let cue: str = studio_cue(s)
+    let editable: bool = studio_editable(s)
+    let changed: u64 = studio_changes(s)
+    let no_lights: bool = s.desk.lights.is_empty()
+    let tech: bool = s.pro_mode
+    let title: str = if offline {
+        "Offline"
+    } else if no_lights {
+        "No lights found"
+    } else if cue.is_empty() {
+        "No scene selected"
+    } else {
+        "${cue} · ${changed} changed"
+    }
+    let show_diff: bool = !offline && !no_lights && !cue.is_empty()
+    let pad_x: f32 = if width >= 560.0 { 20.0 } else { 12.0 }
+    let wide: bool = width >= 460.0
+    let scroll_st = v.style(ui.Style { bg: .Some(p.deck) })
+    v.scroll("review_scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill }, |mut v| {
+        v.row("review_center", ui.Box { w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+            let content_st = v.style(ui.Style {
+                pad: ui.Insets { left: pad_x, top: 16.0, right: pad_x, bottom: 16.0 }
+            })
+            v.col("review_content", ui.Box { style: content_st, w: .Fill, max_w: 680.0, h: .Hug, gap: 12.0 }, |mut v| {
+                let title_st = v.style(ui.Style {
+                    font: label_font(title, 13.5, ui.FACE_SEMIBOLD)
+                    color: .Some(p.ink)
+                })
+                if wide {
+                    v.row("review_head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+                        v.text_box("review_title", title.clone(), .Fill, .Hug, title_st)
+                        review_actions(mut v, p, cue.clone(), changed, editable)
+                    })
+                } else {
+                    v.col("review_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        v.text_box("review_title", title.clone(), .Fill, .Hug, title_st)
+                        review_actions(mut v, p, cue.clone(), changed, editable)
+                    })
+                }
+                if offline {
+                    let offline_st = v.style(ui.Style {
+                        bg: .Some(p.card)
+                        border_w: 0.75
+                        border: .Some(p.hairline)
+                        corners: .Squircle
+                        radius: 10.0
+                        pad: ui.Insets.all(16.0)
+                    })
+                    v.col("review_offline", ui.Box { style: offline_st, w: .Fill, h: .Hug }, |mut v| {
+                        let msg_st = v.style(ui.Style {
+                            font: ui.Font.sized(11.8, ui.FACE_REGULAR)
+                            color: .Some(p.muted)
+                        })
+                        v.text_box("msg", "Reconnect to compare levels.", .Fill, .Hug, msg_st)
+                    })
+                } else if show_diff {
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(p.card)
+                        border_w: 0.75
+                        border: .Some(p.hairline)
+                        corners: .Squircle
+                        radius: 10.0
+                    })
+                    v.col("review_diffs", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                        review_card_body(s, mut v, p, changed, tech)
+                    })
+                }
+            })
+        })
+    })
+}

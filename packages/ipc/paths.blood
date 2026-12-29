@@ -1,7 +1,7 @@
 namespace gaffer.ipc
 
 /// Wire protocol revision carried by every DeskSnapshot and Version reply.
-pub const PROTOCOL_VERSION: u32 = 1
+pub const PROTOCOL_VERSION: u32 = 2
 
 /// Hard ceiling for one NDJSON line (4 MiB), newline excluded.
 pub const MAX_FRAME_BYTES: u64 = 4_194_304

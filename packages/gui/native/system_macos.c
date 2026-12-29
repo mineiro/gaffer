@@ -107,6 +107,8 @@ static uint32_t g_act_head = 0;
 static uint32_t g_act_tail = 0;
 
 static id g_bridge = nil;
+static id g_host_delegate = nil;
+static id g_quit_item = nil;
 static int g_menus_installed = 0;
 static _Atomic int32_t g_prefs_dirty = 0;
 static id g_desk_menu = nil;
@@ -250,6 +252,64 @@ void gaffer_sys_show_about(void) {
     objc_autoreleasePoolPop(pool);
 }
 
+void gaffer_sys_show_main(void) {
+    void *pool = objc_autoreleasePoolPush();
+    id app = shared_app();
+    id windows = ((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+    uint64_t count = ((uint64_t(*)(id, SEL))objc_msgSend)(windows, sel_registerName("count"));
+    for (uint64_t i = 0; i < count; i++) {
+        id win = ((id(*)(id, SEL, uint64_t))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i);
+        id title = ((id(*)(id, SEL))objc_msgSend)(win, sel_registerName("title"));
+        if (!((BOOL(*)(id, SEL, id))objc_msgSend)(title, sel_registerName("isEqualToString:"), nsstr("Gaffer"))) continue;
+        if (((BOOL(*)(id, SEL))objc_msgSend)(win, sel_registerName("isMiniaturized"))) {
+            ((void(*)(id, SEL, id))objc_msgSend)(win, sel_registerName("deminiaturize:"), nil);
+        }
+        // Hidden or missing windows are revealed by Runner after it has drawn the desk.
+        if (((BOOL(*)(id, SEL))objc_msgSend)(win, sel_registerName("isVisible"))) {
+            ((void(*)(id, SEL, id))objc_msgSend)(win, sel_registerName("makeKeyAndOrderFront:"), nil);
+        }
+        break;
+    }
+    ((void(*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
+    objc_autoreleasePoolPop(pool);
+}
+
+// ui.app 0.0.25 discards the distinction between application quit and
+// window close, and doesn't dispatch reopen. Keep NSWindow delegates intact
+// and send the application-level requests through the menu queue instead.
+static BOOL bridge_reopen(id self, SEL cmd, id app, BOOL visible) {
+    (void)self; (void)cmd; (void)app; (void)visible;
+    push_action(ACT_SHOW_MAIN);
+    return NO;
+}
+
+static uint64_t bridge_terminate(id self, SEL cmd, id app) {
+    (void)self; (void)cmd; (void)app;
+    push_action(ACT_QUIT);
+    return 0; // NSTerminateCancel: the Blood loop owns teardown.
+}
+
+static void bridge_quit(id self, SEL cmd, id sender) {
+    (void)self; (void)cmd; (void)sender;
+    push_action(ACT_QUIT);
+}
+
+static void bridge_quit_event(id self, SEL cmd, id event, id reply) {
+    (void)reply;
+    bridge_quit(self, cmd, event);
+}
+
+static void set_lifecycle_delegate(id app, id delegate) {
+    ((void(*)(id, SEL, id))objc_msgSend)(app, sel_registerName("setDelegate:"), delegate);
+    ((void(*)(id, SEL, id))objc_msgSend)(g_quit_item, sel_registerName("setTarget:"), delegate);
+    id manager = ((id(*)(id, SEL))objc_msgSend)((id)objc_getClass("NSAppleEventManager"),
+                                                sel_registerName("sharedAppleEventManager"));
+    ((void(*)(id, SEL, id, SEL, uint32_t, uint32_t))objc_msgSend)(
+        manager, sel_registerName("setEventHandler:andSelector:forEventClass:andEventID:"),
+        delegate, sel_registerName("handleQuitAppleEvent:withReplyEvent:"),
+        0x61657674u, 0x71756974u); // kCoreEventClass, kAEQuitApplication
+}
+
 static void bridge_on_menu_item(id self, SEL _cmd, id sender) {
     (void)self;
     (void)_cmd;
@@ -258,12 +318,6 @@ static void bridge_on_menu_item(id self, SEL _cmd, id sender) {
     if (tag == ACT_ABOUT) {
         gaffer_sys_show_about();
         return;
-    }
-    if (tag == ACT_SHOW_MAIN) {
-        id app = shared_app();
-        if (app) {
-            ((void(*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
-        }
     }
     push_action((int32_t)tag);
 }
@@ -286,6 +340,11 @@ static id ensure_bridge(void) {
         if (!cls) return nil;
         class_addMethod(cls, sel_registerName("onMenuItem:"), (IMP)bridge_on_menu_item, "v@:@");
         class_addMethod(cls, sel_registerName("onPrefsChanged:"), (IMP)bridge_on_prefs_changed, "v@:@");
+        class_addMethod(cls, sel_registerName("applicationShouldHandleReopen:hasVisibleWindows:"),
+                        (IMP)bridge_reopen, OBJC_BOOL_IS_BOOL ? "B@:@B" : "c@:@c");
+        class_addMethod(cls, sel_registerName("applicationShouldTerminate:"), (IMP)bridge_terminate, "Q@:@");
+        class_addMethod(cls, sel_registerName("cmdQuit:"), (IMP)bridge_quit, "v@:@");
+        class_addMethod(cls, sel_registerName("handleQuitAppleEvent:withReplyEvent:"), (IMP)bridge_quit_event, "v@:@@");
         objc_registerClassPair(cls);
     }
     id inst = ((id(*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
@@ -440,6 +499,19 @@ void gaffer_sys_menu_install(void) {
         if (app_sub) {
             Class mi_cls = objc_getClass("NSMenuItem");
             id bridge = ensure_bridge();
+            id host = ((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("delegate"));
+            int64_t n = ((int64_t(*)(id, SEL))objc_msgSend)(app_sub, sel_registerName("numberOfItems"));
+            for (int64_t i = 0; i < n && host && bridge; i++) {
+                id item = ((id(*)(id, SEL, int64_t))objc_msgSend)(app_sub, sel_registerName("itemAtIndex:"), i);
+                SEL action = ((SEL(*)(id, SEL))objc_msgSend)(item, sel_registerName("action"));
+                if (action == sel_registerName("cmdQuit:") &&
+                    ((id(*)(id, SEL))objc_msgSend)(item, sel_registerName("target")) == host) {
+                    g_host_delegate = ((id(*)(id, SEL))objc_msgSend)(host, sel_registerName("retain"));
+                    g_quit_item = item;
+                    set_lifecycle_delegate(app, bridge);
+                    break;
+                }
+            }
             id about = ((id(*)(id, SEL))objc_msgSend)((id)mi_cls, sel_registerName("alloc"));
             about = ((id(*)(id, SEL, id, SEL, id))objc_msgSend)(
                 about,
@@ -573,6 +645,7 @@ void gaffer_sys_menu_sync(
     int insp_open    = (flags & 8) != 0;
     int pro_mode     = (flags & 16) != 0;
     int menubar_on   = (flags & 32) != 0;
+    int studio       = (flags & 256) != 0;
 
     set_item_title(g_desk_blackout_item, blackout ? "Restore Lights" : "Blackout");
     set_item_title(g_desk_demo_item, demo ? "Exit Demo Studio" : "Try Demo Studio");
@@ -583,8 +656,9 @@ void gaffer_sys_menu_sync(
 
     // Rebuild Cue submenu dynamically so ⌘1..⌘9 always match saved cues.
     if (g_cue_menu) {
+        set_item_title(g_cue_menu, studio ? "Scene" : "Cue");
         ((void(*)(id, SEL))objc_msgSend)(g_cue_menu, sel_registerName("removeAllItems"));
-        add_item(g_cue_menu, nsstr("Save Cue…"), "s", MOD_CMD, ACT_SAVE_CUE, 1);
+        add_item(g_cue_menu, nsstr(studio ? "Save Scene…" : "Save Cue…"), "s", MOD_CMD, ACT_SAVE_CUE, 1);
         if (cues_nl_utf8 && cues_len > 0) {
             add_sep(g_cue_menu);
             populate_cue_items(g_cue_menu, cues_nl_utf8, cues_len, active_cue_idx, 1);
@@ -645,6 +719,12 @@ int32_t gaffer_sys_take_prefs_dirty(void) {
 
 void gaffer_sys_menu_teardown(void) {
     void *pool = objc_autoreleasePoolPush();
+    if (g_host_delegate) {
+        set_lifecycle_delegate(shared_app(), g_host_delegate);
+        ((void(*)(id, SEL))objc_msgSend)(g_host_delegate, sel_registerName("release"));
+        g_host_delegate = nil;
+        g_quit_item = nil;
+    }
     if (g_bridge) {
         Class dnc_cls = objc_getClass("NSDistributedNotificationCenter");
         if (dnc_cls) {

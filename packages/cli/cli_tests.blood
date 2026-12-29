@@ -135,6 +135,28 @@ priv fn sample_desk() -> gaffer.ipc.DeskSnapshot {
     }
 }
 
+test "shared output remains distinct from fader levels in human, JSON and status bar formats" {
+    assert parse_args(["output"])?.command is .Output { reset: false }
+    assert parse_args(["output", "reset"])?.command is .Output { reset: true }
+    assert !parse_err(["output", "off"]).is_empty()
+    assert !parse_err(["output", "reset", "now"]).is_empty()
+    assert parse_args(["blackout"])?.command is .Blackout
+    let desk = sample_desk()
+    assert !lights_json_compact(desk).contains("masterScale")
+    desk.master_scale = 50
+    desk.solo_id = desk.lights[0].id.clone()
+    assert table(desk).contains("Master 50% · Solo: Desk Left")
+    assert line(desk).contains("Master 50%") && line(desk).contains("42%")
+    assert json_str_field(waybar(desk), "text") == "Solo 21%"
+    assert json_u64_field(sketchybar(desk), "percentage") == 21
+    desk.blackout = true
+    let text = lights_json_compact(desk)
+    assert valid_json(text) && text.contains("\"blackout\":true") && text.contains("\"masterScale\":50")
+    assert text.contains("\"brightness\":42") && text.contains("\"soloId\":\"11:22:33:44:55:66\"")
+    assert json_str_field(sketchybar(desk), "label") == "Blackout"
+    assert json_u64_field(waybar(desk), "percentage") == 0
+}
+
 priv fn sample_version() -> gaffer.ipc.VersionInfo {
     gaffer.ipc.VersionInfo {
         version: "0.1.0",

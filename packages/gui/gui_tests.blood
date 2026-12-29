@@ -36,7 +36,7 @@ test "demo desk models five lamps, previews, battery source, HSV strip and plura
     assert s.desk.scene_previews[1u64].name == "Product Shot"
     assert !s.desk.scene_previews[1u64].active
     assert status_text(s) == "Demo · Connect…"
-    assert rig_lit_text(s.desk) == "4 of 5 lit"
+    assert rig_lit_text(s) == "4 of 5 lit"
     assert plural_count(1u64, "gang", "gangs") == "1 gang"
     assert plural_count(2u64, "gang", "gangs") == "2 gangs"
     assert plural_count(5u64, "light", "lights") == "5 lights"
@@ -76,7 +76,7 @@ test "master fans out, partial status never says OFF, and master power clears an
         assert s.desk.lights[i].state.brightness == 64u8
     }
     assert last_is_patch(s)
-    assert rig_lit_text(s.desk) == "4 of 5 lit"
+    assert rig_lit_text(s) == "4 of 5 lit"
     reduce(mut s, .SetMasterBrightness { value: 250.0 })
     assert s.desk.group.state.brightness == 100u8
     reduce(mut s, .SetMasterBrightness { value: -10.0 })
@@ -94,10 +94,12 @@ test "master fans out, partial status never says OFF, and master power clears an
 
     reduce(mut s, .ToggleMasterPower)
     assert lit_count(s.desk) == 0u32
-    assert rig_lit_text(s.desk) == "All off"
+    assert rig_lit_text(s) == "All off"
     reduce(mut s, .ToggleMasterPower)
     assert lit_count(s.desk) == 5u32
-    assert rig_lit_text(s.desk) == "All lit"
+    assert rig_lit_text(s) == "0% out"
+    reduce(mut s, .SetMasterBrightness { value: 50.0 })
+    assert rig_lit_text(s) == "All lit"
 }
 
 test "blackout cuts lit lamps, remembers exact lit IDs, and restores only those lamps" {
@@ -788,11 +790,11 @@ test "Hybrid v4 ergonomics: grab offset, Shift fine, Kelvin 4250/4300K, single-d
 
     // 7. Dynamic battery symbols reflect real charge percentage and Studio AC power.
     let b_ac = gaffer.core.settings.BatteryInfo { power_source: 1u8, level_hundredths: 5000u16 }
-    assert battery_symbol_name(b_ac) == "bolt.fill"
+    assert battery_icon(b_ac) == .AC && battery_icon(b_ac).symbol() == "bolt.fill"
     let b_full = gaffer.core.settings.BatteryInfo { power_source: 2u8, level_hundredths: 9500u16 }
-    assert battery_symbol_name(b_full) == "battery.100percent"
+    assert battery_icon(b_full) == .Full && battery_icon(b_full).symbol() == "battery.100percent"
     let b_low = gaffer.core.settings.BatteryInfo { power_source: 2u8, level_hundredths: 2000u16 }
-    assert battery_symbol_name(b_low) == "battery.25percent"
+    assert battery_icon(b_low) == .Quarter && battery_icon(b_low).symbol() == "battery.25percent"
 }
 
 test "Demo Studio ignores daemon payloads, events, and pending IPC commands" {
@@ -1239,7 +1241,8 @@ test "Pass 3: multi-window Pop-Out Mini Desk FloatingPanel opens, drags sliders,
         r.set_idle_wait_ms(0u64)
 
         let st = AppState.for_demo(false)
-        assert r.next(mut st, shell, draw_win, update)
+        let cache = StudyCache {}
+        assert next_gui(mut r, mut st, mut cache)
         if !std.os.macos() && r.open_count() == 0u64 && r.has_open_error(DeskWin.Main) {
             return
         }
@@ -1250,13 +1253,19 @@ test "Pass 3: multi-window Pop-Out Mini Desk FloatingPanel opens, drags sliders,
 
         // Toggle Mini Desk via Shift+Cmd+M (MOD_CMD | MOD_SHIFT = 3u64, 'm' = 109).
         let _ = ui.WindowHost.post_event(main_h, ui.engine.EV_KEY.to_u64(), 3u64, 109i64, 0i64)
-        assert r.next(mut st, shell, draw_win, update)
+        assert next_gui(mut r, mut st, mut cache)
         assert st.show_mini
         // Next turn reconciles shell and opens the newly declared FloatingPanel Mini Desk.
-        assert r.next(mut st, shell, draw_win, update)
+        assert next_gui(mut r, mut st, mut cache)
         assert r.open_count() == 2u64
         let mini_h: u64 = r.window_handle(DeskWin.Mini)
         assert mini_h != 0u64
+        if std.os.macos() {
+            assert mini_window_spec(st).kind is .FloatingPanel { visible: false, .. }
+            assert next_gui(mut r, mut st, mut cache)
+            assert mini_window_spec(st).kind is .FloatingPanel { visible: true, .. }
+            assert r.window_handle(DeskWin.Mini) == mini_h
+        }
 
         // Drag Master fader directly inside the FloatingPanel Mini Desk!
         let mini_shell = ui.key("mini_root").child("mini_shell")
@@ -1266,7 +1275,7 @@ test "Pass 3: multi-window Pop-Out Mini Desk FloatingPanel opens, drags sliders,
         let _ = ui.WindowHost.post_event(mini_h, ui.engine.EV_DOWN.to_u64(), 0u64, ((mfr.x + 2.0) * 16.0).to_i64(), (mfy * 16.0).to_i64())
         let _ = ui.WindowHost.post_event(mini_h, ui.engine.EV_MOVE.to_u64(), 0u64, ((mfr.x + mfr.w * 0.25) * 16.0).to_i64(), (mfy * 16.0).to_i64())
         let _ = ui.WindowHost.post_event(mini_h, ui.engine.EV_UP.to_u64(), 0u64, ((mfr.x + mfr.w * 0.25) * 16.0).to_i64(), (mfy * 16.0).to_i64())
-        assert r.next(mut st, shell, draw_win, update)
+        assert next_gui(mut r, mut st, mut cache)
         assert st.desk.group.state.brightness <= 30u8
         // Still preserves Mini off and Strip HSV mode!
         assert !st.desk.lights[2u64].state.on
@@ -1274,7 +1283,7 @@ test "Pass 3: multi-window Pop-Out Mini Desk FloatingPanel opens, drags sliders,
 
         // Closing Main keeps FloatingPanel Mini Desk alive!
         assert r.send(mut st, DeskWin.Main, .CloseMain, update)
-        assert r.next(mut st, shell, draw_win, update)
+        assert next_gui(mut r, mut st, mut cache)
         assert !st.show_main && st.show_mini
         assert r.open_count() == 1u64
         assert r.window_handle(DeskWin.Main) == 0u64
@@ -1282,19 +1291,19 @@ test "Pass 3: multi-window Pop-Out Mini Desk FloatingPanel opens, drags sliders,
 
         // Clicking Full Desk in Mini reopens Main!
         assert r.send(mut st, DeskWin.Mini, .ShowMainDesk, update)
-        assert r.next(mut st, shell, draw_win, update)
+        assert next_gui(mut r, mut st, mut cache)
         assert st.show_main && st.show_mini
         assert r.open_count() == 2u64
         assert r.window_handle(DeskWin.Main) != 0u64
 
         // Closing Mini drops back to Main alone.
         assert r.send(mut st, DeskWin.Mini, .CloseMiniDesk, update)
-        assert r.next(mut st, shell, draw_win, update)
+        assert next_gui(mut r, mut st, mut cache)
         assert st.show_main && !st.show_mini
         assert r.open_count() == 1u64
 
         r.request_quit()
-        assert !r.next(mut st, shell, draw_win, update)
+        assert !next_gui(mut r, mut st, mut cache)
     }
 }
 

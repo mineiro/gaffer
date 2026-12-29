@@ -1,0 +1,313 @@
+namespace gaffer.gui
+
+test "studio_command resolves one-based channels into level, kelvin and power patches" {
+    let desk = AppState.for_demo(false).desk
+    let .Some(mix) = studio_command(desk, "1 60% 3200K") else { assert false; return }
+    assert mix.id == desk.lights[0u64].id && !mix.label.is_empty()
+    assert mix.label.contains("60%") && mix.label.contains("3200 K")
+    assert mix.patch.brightness == .Some(.Set { value: 60 }) && mix.patch.kelvin == .Some(.Set { value: 3200 })
+    let mixed = mix.patch.apply(desk.lights[0u64].state)
+    assert mixed.brightness == 60u8 && mixed.kelvin == 3200u16 && mixed.on == desk.lights[0u64].state.on
+    let .Some(level) = studio_command(desk, "1 40%") else { assert false; return }
+    assert level.id == desk.lights[0u64].id && level.patch.kelvin.is_none() && level.patch.power.is_none()
+    assert level.patch.apply(desk.lights[0u64].state).brightness == 40u8
+
+    let .Some(kelvin) = studio_command(desk, "2 5600k") else { assert false; return }
+    assert kelvin.id == desk.lights[1u64].id && kelvin.patch.kelvin == .Some(.Set { value: 5600 })
+    assert kelvin.patch.brightness.is_none() && kelvin.patch.apply(desk.lights[1u64].state).kelvin == 5600u16
+    let .Some(off) = studio_command(desk, "3 off") else { assert false; return }
+    assert off.id == desk.lights[2u64].id && off.patch.power == .Some(.Off)
+    let dark = off.patch.apply(gaffer.core.state.LightState.cct(true, 35u8, 3600u16))
+    assert !dark.on && dark.brightness == 35u8
+
+    let .Some(on) = studio_command(desk, "4 on") else { assert false; return }
+    assert on.id == desk.lights[3u64].id && on.patch.power == .Some(.On)
+    let lit = on.patch.apply(gaffer.core.state.LightState.hsv(false, 70u8, 24u16, 100u8))
+    assert lit.on && lit.color_mode is .Hsv && lit.hue == 24u16 && lit.saturation == 100u8
+}
+
+test "studio_command rejects invalid commands, numbers, units, ranges and selectors" {
+    let desk = AppState.for_demo(false).desk
+    let bad: [str; 19] = [
+        "", " ", "1", "1 40", "1 1500", "1 60% 3200", "1 60% 3200K extra",
+        "1 101%", "1 -1%", "1 +10%", "1 60% +100K", "1 2899K", "1 7001K",
+        "1 60% 2899K", "1 60% 7001K", "1 60% 60%", "1 on 50%", "0 40%", "x 40%"
+    ]
+    for raw in bad {
+        assert studio_command(desk, raw) is .None
+    }
+    let high: str = "${desk.lights.len() + 1u64} 40%"
+    assert studio_command(desk, high) is .None
+    assert studio_command(desk, "-1 40%") is .None
+    assert studio_command(desk, "4 3200K") is .None
+    assert studio_command(desk, "4 60% 3200K") is .None
+    assert studio_command(desk, "1 60% 3200K") is .Some(_)
+    assert studio_command(desk, "1 0%") is .Some(_)
+    assert studio_command(desk, "1 100%") is .Some(_)
+    assert studio_command(desk, "1 2900K") is .Some(_)
+    assert studio_command(desk, "1 7000K") is .Some(_)
+    assert studio_command(desk, "  1   40%  ") is .Some(_)
+    let offline = AppState.for_demo(false).desk
+    offline.lights[0u64].online = false
+    assert studio_command(offline, "1 40%") is .None
+}
+
+// Focused reducer coverage for D7 studio selection, output overlay, balance and quick commands.
+
+test "StudioSelect tracks a light and returns to master" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    reduce(mut s, .StudioSelect { id: "AA:BB:CC:DD:00:05" })
+    assert s.studio.selected == "AA:BB:CC:DD:00:05"
+    reduce(mut s, .StudioSelect { id: "" })
+    assert s.studio.selected.is_empty()
+}
+
+test "StudioScale and StudioSolo mask studio_output while keeping raw caps" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let key_id: str = "AA:BB:CC:DD:00:01"
+    let fill_id: str = "AA:BB:CC:DD:00:02"
+    assert studio_output(s, s.desk.lights[0u64]) == 78u8
+    assert studio_output(s, s.desk.lights[2u64]) == 0u8
+    reduce(mut s, .StudioScale { value: 50u8 })
+    assert s.studio.scale == 50u8
+    assert studio_output(s, s.desk.lights[0u64]) == 39u8
+    assert studio_output(s, s.desk.lights[1u64]) == 28u8
+    assert studio_output(s, s.desk.lights[3u64]) == 35u8
+    assert studio_output(s, s.desk.lights[4u64]) == 23u8
+    assert s.desk.lights[0u64].state.brightness == 78u8
+    assert s.desk.lights[1u64].state.brightness == 55u8
+    assert s.desk.lights[3u64].state.brightness == 70u8
+    assert s.desk.lights[4u64].state.brightness == 45u8
+
+    reduce(mut s, .StudioSolo { id: key_id.clone() })
+    assert s.studio.solo == key_id
+    assert studio_output(s, s.desk.lights[0u64]) == 39u8
+    assert studio_output(s, s.desk.lights[1u64]) == 0u8
+    reduce(mut s, .StudioSolo { id: key_id.clone() })
+    assert s.studio.solo.is_empty()
+    assert studio_output(s, s.desk.lights[1u64]) == 28u8
+
+    reduce(mut s, .StudioSolo { id: fill_id.clone() })
+    assert s.studio.solo == fill_id
+    reduce(mut s, .Escape)
+    assert s.studio.solo.is_empty()
+    assert studio_output(s, s.desk.lights[1u64]) == 28u8
+    assert s.desk.lights[0u64].state.brightness == 78u8
+    assert s.desk.lights[1u64].state.brightness == 55u8
+
+    reduce(mut s, .ToggleBlackout)
+    assert studio_output(s, s.desk.lights[0u64]) == 0u8
+    s.desk.lights[4u64].online = false
+    assert studio_output(s, s.desk.lights[4u64]) == 0u8
+}
+
+test "StudioRatio, StudioPropose and StudioApplyBalance move only fill in its link" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    reduce(mut s, .StudioRatio { tenths: 10u8 })
+    assert s.studio.balance == 10u8
+    reduce(mut s, .StudioRatio { tenths: 20u8 })
+    assert s.studio.balance == 20u8
+    reduce(mut s, .StudioPropose { on: false })
+    assert !s.studio.proposed
+    reduce(mut s, .StudioPropose { on: true })
+    assert s.studio.proposed
+    assert studio_fill(s) == .Some(39u8)
+    assert s.desk.lights[1u64].state.brightness == 55u8
+
+    reduce(mut s, .StudioApplyBalance)
+    assert s.desk.lights[0u64].state.brightness == 78u8
+    assert s.desk.lights[1u64].state.brightness == 39u8
+    assert s.desk.links[0u64].mode == "offset"
+    assert gaffer.ipc.GangView.offset_of(s.desk.links[0u64], "AA:BB:CC:DD:00:02") == -39i32
+    assert s.desk.lights[0u64].state.kelvin == 4300u16
+    assert s.desk.lights[1u64].state.kelvin == 4300u16
+}
+
+test "StudioCommandRun applies parsed studio_command id and patch across an offset link" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let parsed = studio_command(s.desk, "1 60% 3200K")
+    let .Some(cmd) = parsed else {
+        assert false
+        return
+    }
+    assert cmd.id == "AA:BB:CC:DD:00:01"
+    assert cmd.patch.brightness == .Some(gaffer.core.state.Adjust.Set { value: 60i32 })
+    assert cmd.patch.kelvin == .Some(gaffer.core.state.Adjust.Set { value: 3200i32 })
+    reduce(mut s, .StudioCommandRun { id: cmd.id.clone(), patch: cmd.patch })
+    assert s.desk.lights[0u64].state.brightness == 60u8
+    assert s.desk.lights[1u64].state.brightness == 37u8
+    assert s.desk.lights[0u64].state.kelvin == 3200u16
+    assert s.desk.lights[1u64].state.kelvin == 3200u16
+    assert gaffer.ipc.GangView.offset_of(s.desk.links[0u64], "AA:BB:CC:DD:00:02") == -23i32
+}
+
+priv fn studio_sync_desk(scale: u8, solo: str) -> gaffer.ipc.DeskSnapshot {
+    let desk = gaffer.ipc.DeskSnapshot.empty()
+    desk.master_scale = scale
+    desk.solo_id = solo.clone()
+    desk
+}
+
+test "live studio syncs master scale and solo, then EnterDemo resets and ignores payloads" {
+    let s = AppState.offline(false)
+    s.mode = .Live
+    s.studio.enabled = true
+    handle_payload(mut s, gaffer.ipc.ResponsePayload.Desk { desk: studio_sync_desk(64u8, "lamp-a") })
+    assert s.studio.scale == 64u8
+    assert s.studio.solo == "lamp-a"
+    apply_event(mut s, gaffer.ipc.Event.Snapshot { desk: studio_sync_desk(35u8, "lamp-b") })
+    assert s.studio.scale == 35u8
+    assert s.studio.solo == "lamp-b"
+
+    reduce(mut s, .EnterDemo)
+    assert s.mode is .Demo
+    assert s.studio.scale == 100u8
+    assert s.studio.solo.is_empty()
+    assert s.pending_cmds.is_empty()
+
+    handle_payload(mut s, gaffer.ipc.ResponsePayload.Desk { desk: studio_sync_desk(12u8, "lamp-c") })
+    apply_event(mut s, gaffer.ipc.Event.Snapshot { desk: studio_sync_desk(23u8, "lamp-d") })
+    assert s.mode is .Demo
+    assert s.desk.lights.len() == 5u64
+    assert s.studio.scale == 100u8
+    assert s.studio.solo.is_empty()
+}
+
+test "StudioScale and StudioSolo queue Output only live" {
+    let off = AppState.offline(false)
+    off.studio.enabled = true
+    reduce(mut off, .StudioScale { value: 40u8 })
+    reduce(mut off, .StudioSolo { id: "lamp-z" })
+    assert off.pending_cmds.is_empty()
+
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.mode = .Live
+    reduce(mut s, .StudioScale { value: 55u8 })
+    assert s.studio.scale == 55u8
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0u64] is .Output { scale, solo } && scale == 55u8 && solo == ""
+
+    let id = s.desk.lights[0u64].id.clone()
+    reduce(mut s, .StudioSolo { id: id.clone() })
+    assert s.studio.solo == id
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0u64] is .Output { scale: level, solo: focus } && level == 55u8 && focus == id
+
+    reduce(mut s, .StudioSolo { id })
+    assert s.studio.solo.is_empty()
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0u64] is .Output { solo: restored, .. } && restored == ""
+}
+
+test "Option trim and Shift fine adjust a single member without moving its partner" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let id = s.desk.lights[1u64].id.clone()
+    let x = SLIDER_THUMB_R + 3.0 + 110.0
+    let width = (SLIDER_THUMB_R + 3.0) * 2.0 + 200.0
+    reduce(mut s, .SliderDown { target: fader_target(id, true), x, width, current_ratio: 0.55, shift: false, row: .None })
+    assert s.studio.trim && s.studio.past.is_empty()
+    reduce(mut s, .SliderMove { target: fader_target(id, true), x: x - 40.0, width, shift: true })
+    assert s.desk.lights[1u64].state.brightness == 50u8
+    reduce(mut s, .SliderMove { target: fader_target(id, true), x: x - 60.0, width, shift: false })
+    reduce(mut s, .SliderUp)
+    assert s.desk.lights[1u64].state.brightness == 40u8 && s.desk.lights[0u64].state.brightness == 78u8
+    assert !s.studio.trim && s.studio.past.len() == 1u64
+    reduce(mut s, .Back)
+    assert s.desk.lights[1u64].state.brightness == 55u8
+}
+
+test "linked channel inspectors follow individual lights until pinned and close on loss" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let left = s.desk.lights[0u64].id.clone()
+    let right = s.desk.lights[1u64].id.clone()
+    reduce(mut s, .ToggleInspectorFor { id: right.clone() })
+    assert s.inspector_id == right && s.studio.selected == right
+    studio_layout_clean(s, 640.0, 480.0)
+    reduce(mut s, .StudioSelect { id: left.clone() })
+    assert s.inspector_id == left
+    reduce(mut s, .ToggleInspectorPin)
+    reduce(mut s, .StudioSelect { id: right.clone() })
+    assert s.inspector_id == left
+    reduce(mut s, .ToggleInspectorPin)
+    assert s.inspector_id == right
+    s.mode = .Live
+    let desk = s.desk.clone()
+    desk.revision = 42u64
+    desk.lights[1u64].online = false
+    desk.master_scale = 80u8
+    let stale = s.desk.clone()
+    stale.revision = 41u64
+    studio_accept(mut s, move desk)
+    studio_accept(mut s, move stale)
+    assert !s.is_inspector_open() && s.studio.scale == 80u8
+    reduce(mut s, .StudioColor { id: right.clone() })
+    reduce(mut s, .SetBrightness { id: right, value: 25.0 })
+    assert s.open_panel is .None && s.pending_cmds.is_empty()
+}
+
+test "Studio scene update, restore and undo retain the output and scene library" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    reduce(mut s, .StudioScale { value: 65u8 })
+    reduce(mut s, .ToggleBlackout)
+    reduce(mut s, .StudioApplyBalance)
+    assert studio_changes(s) == 0u64
+    reduce(mut s, .SetBrightness { id: "AA:BB:CC:DD:00:05", value: 33.0 })
+    assert studio_changes(s) == 1u64
+    s.scene_name.set("interview")
+    reduce(mut s, .SaveScene)
+    assert s.desk.scenes.len() == 2u64 && studio_changes(s) == 1u64
+    reduce(mut s, .UpdateActiveCue)
+    assert studio_changes(s) == 0u64
+    reduce(mut s, .Back)
+    assert studio_changes(s) == 1u64
+    reduce(mut s, .StudioRedo)
+    reduce(mut s, .ApplyScene { name: "Product Shot" })
+    reduce(mut s, .ApplyScene { name: "Interview" })
+    assert s.desk.lights[4u64].state.brightness == 33u8
+    assert s.studio.scale == 65u8 && s.blackout_active
+    assert s.desk.scenes.len() == 2u64 && studio_changes(s) == 0u64
+}
+
+test "Studio sends separate create and update commands and waits for the live scene library" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.mode = .Live
+    s.scene_name.set("New scene")
+    reduce(mut s, .SaveScene)
+    assert s.desk.scenes.len() == 2u64
+    assert s.pending_cmds[0u64] == UiCommand.SaveSceneOnline { name: "New scene", update: false }
+    reduce(mut s, .UpdateActiveCue)
+    assert s.pending_cmds[1u64] == UiCommand.SaveSceneOnline { name: "Interview", update: true }
+    reduce(mut s, .DeleteScene { name: "Interview" })
+    assert s.pending_cmds[2u64] == UiCommand.DeleteScene { name: "Interview" }
+    assert studio_cue(s) == "Interview" && s.desk.scenes.len() == 2u64
+}
+
+test "a fine drag keeps its undo checkpoint through sub-percent movement and invalid entry" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let pad = SLIDER_THUMB_R + 3.0
+    let width = 2.0 * pad + 200.0
+    reduce(mut s, .SliderDown { target: .StudioMaster, x: pad + 200.0, width, current_ratio: 1.0, shift: true, row: .None })
+    reduce(mut s, .SliderMove { target: .StudioMaster, x: pad + 199.0, width, shift: true })
+    assert s.studio.past.is_empty()
+    reduce(mut s, .SliderMove { target: .StudioMaster, x: pad + 160.0, width, shift: true })
+    reduce(mut s, .SliderUp)
+    assert s.studio.scale == 95u8 && s.studio.past.len() == 1u64
+    for input in ["-20", "101%", "2.5", "60K"] {
+        s.edit_readout_key = "scale"
+        s.edit_readout_field.set(input)
+        reduce(mut s, .CommitEditReadout)
+        assert s.studio.scale == 95u8 && s.studio.past.len() == 1u64
+    }
+    reduce(mut s, .Back)
+    assert s.studio.scale == 100u8
+}

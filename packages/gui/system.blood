@@ -13,6 +13,7 @@ pub extern service SystemSys {
     priv fn login_state() -> i32 = "gaffer_sys_login_state";
     priv fn login_set(on: i32) -> i32 = "gaffer_sys_login_set";
     priv fn show_about() -> () = "gaffer_sys_show_about";
+    priv fn show_main() -> () = "gaffer_sys_show_main";
     priv fn menu_teardown() -> () = "gaffer_sys_menu_teardown";
 }
 
@@ -54,6 +55,8 @@ pub fn system_login_set(on: bool) -> i32 needs { SystemSys } {
 
 /// Open macOS's standard About Gaffer panel (no-op on Linux, which shows an in-app About sheet).
 pub fn system_show_about() needs { SystemSys } { SystemSys.show_about() }
+
+fn system_show_main() needs { SystemSys } { SystemSys.show_main() }
 
 /// Cleanly remove the NSStatusBar Menu Bar Extra before process exit.
 pub fn system_menu_teardown() needs { SystemSys } { SystemSys.menu_teardown() }

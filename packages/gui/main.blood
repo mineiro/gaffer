@@ -8,8 +8,11 @@ usage: gaffer-gui [options]
 
   --socket PATH   connect to gafferd at PATH
   --demo          run with a five-accessory demo studio desk
+  --classic       use the horizontal desk for this launch
+  --studio        use the Studio mixer for this launch
   --light         start in the light theme
   --accent HEX    override the OS accent colour (RRGGBB)
+  --snapshot-dir PATH  render demo screenshots in an existing directory
   --help          show this help
   --version       show version
 "
@@ -17,6 +20,7 @@ usage: gaffer-gui [options]
 struct Config {
     socket: str = ""
     demo: bool = false
+    layout: Option<bool> = .None
     light: bool = false
     accent: Option<u32> = .None
     snapshot_dir: str = ""
@@ -40,6 +44,9 @@ fn parse_args(args: Vec<str>) -> Config {
         let a: str = args[i].clone()
         if a == "--demo" {
             cfg.demo = true
+            i += 1u64
+        } else if a == "--classic" || a == "--studio" {
+            cfg.layout = .Some(a == "--studio")
             i += 1u64
         } else if a == "--light" {
             cfg.light = true
@@ -210,10 +217,10 @@ fn handle_payload(mut state: AppState, move payload: gaffer.ipc.ResponsePayload)
         return
     }
     match payload {
-        .Desk { desk } => state.desk = desk,
-        .Matched { desk, .. } => state.desk = desk,
-        .BackResult { desk, .. } => state.desk = desk,
-        .Subscribed { desk } => state.desk = desk,
+        .Desk { desk } => studio_accept(mut state, move desk),
+        .Matched { desk, .. } => studio_accept(mut state, move desk),
+        .BackResult { desk, .. } => studio_accept(mut state, move desk),
+        .Subscribed { desk } => studio_accept(mut state, move desk),
         .Settings { id, settings } => {
             match find_light_index(state.desk, id) {
                 .Some(ix) => state.desk.lights[ix].settings = .Some(settings),
@@ -234,7 +241,7 @@ fn apply_event(mut state: AppState, move ev: gaffer.ipc.Event) {
     }
     match ev {
         .Snapshot { desk } => {
-            state.desk = desk
+            studio_accept(mut state, move desk)
             if state.mode is .Offline {
                 state.mode = .Live
             }
@@ -242,6 +249,7 @@ fn apply_event(mut state: AppState, move ev: gaffer.ipc.Event) {
         .Error { message } => set_toast(mut state, "Daemon: ${message}", .Danger),
         .Shutdown => {
             state.mode = .Offline
+            studio_disconnected(mut state)
             state.sub_fd = .None
             state.want_connect = false
             state.auto_reconnect = false
@@ -255,6 +263,7 @@ fn disconnect(mut session: Session, mut state: AppState, reason: str) needs { st
     close_client_field(mut session)
     if state.mode is .Live {
         state.mode = .Offline
+        studio_disconnected(mut state)
     }
     state.sub_fd = .None
     state.want_connect = false
@@ -266,18 +275,26 @@ fn disconnect(mut session: Session, mut state: AppState, reason: str) needs { st
 }
 
 fn execute_command(mut session: Session, mut state: AppState, move cmd: UiCommand) needs { std.sys.Net } {
+    let saved = cmd is .SaveScene { .. } || cmd is .SaveSceneOnline { .. }
+    let refresh = saved || cmd is .DeleteScene { .. }
     let req: gaffer.ipc.Request = match cmd {
         .Patch { selector, patch } => gaffer.ipc.Request.ApplyPatch { selector, patch }
         .BrightnessAlone { id, brightness } => gaffer.ipc.Request.SetBrightnessAlone { id, brightness }
         .Identify { selector } => gaffer.ipc.Request.Identify { selector }
         .Rescan => gaffer.ipc.Request.Rescan
         .Back => gaffer.ipc.Request.Back
+        .Redo => gaffer.ipc.Request.Redo
+        .Output { scale, solo } => gaffer.ipc.Request.SetOutput { scale, solo }
+        .ResetOutput => .ResetOutput
+        .Blackout { on } => gaffer.ipc.Request.SetBlackout { on }
         .Link { selectors, mirror } => gaffer.ipc.Request.Link { selectors, mirror }
         .Unlink { selector } => gaffer.ipc.Request.Unlink { selector }
         .SetLinkMode { selector, mode } => gaffer.ipc.Request.SetLinkMode { selector, mode }
         .SetLinkLevel { selector, level } => gaffer.ipc.Request.SetLinkLevel { selector, level }
         .SaveScene { name } => gaffer.ipc.Request.SaveScene { name }
-        .ApplyScene { name } => gaffer.ipc.Request.ApplyScene { name }
+        .SaveSceneOnline { name, update } => .SaveSceneOnline { name, update }
+        .ApplyScene { name } => .ApplyScene { name }
+        .ApplySceneOnline { name } => .ApplySceneOnline { name }
         .DeleteScene { name } => gaffer.ipc.Request.DeleteScene { name }
         .SetOption { name, on } => gaffer.ipc.Request.SetOption { name, on }
         .UpdateSettings { selector, patch } => gaffer.ipc.Request.UpdateSettings { selector, patch }
@@ -293,7 +310,10 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
         .None => {}
         .Some(client) => {
             let res: Result<gaffer.ipc.ResponsePayload, gaffer.ipc.IpcError> = try {
-                gaffer.ipc.Client.call(mut client, move req)?
+                let reply = gaffer.ipc.Client.call(mut client, move req)?
+                if refresh {
+                    .Desk { desk: gaffer.ipc.Client.get_desk(mut client, true)? }
+                } else { reply }
             }
             match move res {
                 .Ok(payload) => {
@@ -303,6 +323,24 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
                         .None => {}
                     }
                     handle_payload(mut state, move payload)
+                    if saved { set_toast(mut state, "Scene saved", .Ok) }
+                    else if refresh { set_toast(mut state, "Scene deleted", .Info) }
+                }
+                .Err(gaffer.ipc.IpcError.Remote { msg }) => {
+                    // A rejected command leaves the transport intact. Reconcile
+                    // optimistic controls, even if the revision did not change.
+                    match try gaffer.ipc.Client.get_desk(mut client, true) {
+                        .Ok(desk) => {
+                            studio_accept(mut state, move desk)
+                            let prior = std.mem.replace(mut session.client, Option<gaffer.ipc.Client>.Some(move client))
+                            if move prior is .Some(c) { gaffer.ipc.Client.close(move c) }
+                            set_toast(mut state, msg, .Danger)
+                        }
+                        .Err(_) => {
+                            gaffer.ipc.Client.close(move client)
+                            disconnect(mut session, mut state, msg)
+                        }
+                    }
                 }
                 .Err(err) => {
                     gaffer.ipc.Client.close(move client)
@@ -369,6 +407,7 @@ fn drain_subscription(mut session: Session, mut state: AppState) -> bool needs {
                 state.sub_fd = .None
                 if state.mode is .Live {
                     state.mode = .Offline
+                    studio_disconnected(mut state)
                 }
                 state.want_connect = false
                 dirty = true
@@ -422,7 +461,7 @@ fn pump_external(mut session: Session, mut state: AppState, sock: str) -> bool n
                     .None => {}
                 }
                 session.sub_fd = .Some(sub_fd)
-                state.desk = desk
+                studio_accept(mut state, move desk)
                 state.mode = .Live
                 state.sub_fd = .Some(sub_fd)
                 state.want_connect = false
@@ -487,6 +526,28 @@ pub fn sync_global_hotkeys(current_host: u64, want_host: u64) -> u64 needs { ui.
     want_host
 }
 
+fn next_gui(
+    mut r: ui.app.Runner<DeskWin, Msg>, mut state: AppState, mut cache: StudyCache
+) -> bool needs { ui.WindowHost } {
+    // On macOS create the panel hidden for one turn. Configure its backing
+    // before the first reveal; the host tracks subsequent theme changes.
+    state.preparing_mini = std.os.macos() && !r.is_open(DeskWin.Mini)
+    if !r.next(mut state, shell, |win, s, mut v| {
+        draw_with_study(win, s, mut v, mut cache)
+    }, update) { return false }
+    if state.preparing_mini && state.show_mini {
+        let _ = r.with_window(DeskWin.Mini, |mut sh| {
+            let _ = sh.set_glass(mini_backing(state.theme_dark))
+        })
+        if r.has_open_error(DeskWin.Mini) {
+            state.show_mini = false
+            set_toast(mut state, "Could not open Mini Desk", .Warn)
+            r.invalidate(DeskWin.Main)
+        }
+    }
+    true
+}
+
 fn run_gui(cfg: Config) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -502,6 +563,9 @@ fn run_gui(cfg: Config) -> u8 needs {
     } else {
         AppState.offline(cfg.light)
     }
+    let prefs = layout_directory()
+    state.studio.enabled = cfg.layout ?? (cfg.demo || load_layout(prefs))
+    state.studio.garnet = cfg.accent.is_none()
     apply_system(mut state, cfg.accent)
     let session: Session = new_session()
     defer close_session(move session)
@@ -523,7 +587,7 @@ fn run_gui(cfg: Config) -> u8 needs {
                 }
                 session.sub_fd = .Some(sub_fd)
                 state.mode = .Live
-                state.desk = desk
+                studio_accept(mut state, move desk)
                 state.sub_fd = .Some(sub_fd)
             }
             .None => {
@@ -536,6 +600,7 @@ fn run_gui(cfg: Config) -> u8 needs {
 
     let r = ui.app.Runner.open<DeskWin, Msg>()
     defer r.close()
+    if !std.os.macos() { r.font(ui.FACE_USER, CJK_FAMILY) }
     defer system_menu_teardown()
     let rc: u8 = 0u8
     let checked_open = false
@@ -545,7 +610,9 @@ fn run_gui(cfg: Config) -> u8 needs {
     let last_menu_active: i32 = -2i32
     let last_menu_flags: i32 = -1i32
     let hotkey_host: u64 = 0u64
-    while r.next(mut state, shell, draw_win, update) {
+    let cache = StudyCache {}
+    let focus_menu_panel = false
+    while next_gui(mut r, mut state, mut cache) {
         if !checked_open {
             checked_open = true
             if r.open_count() == 0u64 && r.has_open_error(DeskWin.Main) {
@@ -566,7 +633,16 @@ fn run_gui(cfg: Config) -> u8 needs {
         let acted: bool = false
         let act: i32 = system_poll_menu_action()
         while act != 0i32 {
+            let before = state.open_panel
             if apply_menu_action(mut state, act) {
+                if act == 3i32 || act == 4i32 || act == 6i32 ||
+                    act == 7i32 || act == 10i32 || act == 11i32 {
+                    state.pending_show_main = true
+                }
+                if before != state.open_panel {
+                    state.panel_opener = ui.Id.none()
+                    focus_menu_panel = !(state.open_panel is .None)
+                }
                 acted = true
             }
             act = system_poll_menu_action()
@@ -574,6 +650,21 @@ fn run_gui(cfg: Config) -> u8 needs {
         if state.want_quit {
             r.request_quit()
             break
+        }
+        if state.pending_show_main {
+            state.pending_show_main = false
+            if state.show_main { system_show_main() }
+        }
+        if focus_menu_panel && r.is_open(DeskWin.Main) {
+            let _ = r.send(mut state, DeskWin.Main, .FocusPanel, update)
+            focus_menu_panel = false
+        }
+        if state.pending_layout is .Some(studio) {
+            state.pending_layout = .None
+            if !(state.mode is .Demo) && !store_layout(prefs, studio) {
+                set_toast(mut state, "Couldn’t save the desk layout for next launch", .Warn)
+                acted = true
+            }
         }
         if state.pending_mini_delta is .Some((dx, dy)) {
             state.pending_mini_delta = .None
@@ -614,6 +705,15 @@ fn run_gui(cfg: Config) -> u8 needs {
             }
         }
         let dirty: bool = pump_external(mut session, mut state, cfg.socket)
+        if state.studio.enabled && state.show_main && r.window(DeskWin.Main) is .Some(info) {
+            let refreshed = false
+            let _ = r.with_window(DeskWin.Main, |mut sh| {
+                refreshed = sync_study(mut cache, mut sh, mut state, info.w, info.h)
+            })
+            if refreshed { r.invalidate(DeskWin.Main) }
+        } else if !r.is_open(DeskWin.Main) {
+            cache.host = 0u64
+        }
         if acted || dirty {
             r.invalidate_all()
         }
@@ -623,7 +723,7 @@ fn run_gui(cfg: Config) -> u8 needs {
             let ma: i32 = active_cue_index(state)
             let mf: i32 = menu_sync_flags(state)
             if ms != last_menu_status || mc != last_menu_cues || ma != last_menu_active || mf != last_menu_flags {
-                system_menu_sync(ms.clone(), mc.clone(), ma, mf)
+                system_menu_sync(ms, mc, ma, mf)
                 last_menu_status = ms
                 last_menu_cues = mc
                 last_menu_active = ma
@@ -657,8 +757,14 @@ fn capture_with(
     defer sh.close()
     let scene = ui.Scene.open<Msg>(4096u64, w_pt, h_pt)
     scene.prefer(.Instant)
-    // Real CoreText host measurement, matching the live window's layout pass.
-    let kind = scene.step_host_with(state, mut sh, draw_fn)
+    // Use the same font slots and text measurement as the live windows.
+    if !std.os.macos() { let _ = sh.font(ui.FACE_USER, CJK_FAMILY, 0u8) }
+    let frame = state.clone()
+    if frame.studio.enabled {
+        let cache = StudyCache {}
+        let _ = sync_study(mut cache, mut sh, mut frame, w_pt, h_pt)
+    }
+    let kind = scene.step_host_with(frame, mut sh, draw_fn)
     let _ = sh.present_offscreen(mut scene, kind, false)
     sh.screenshot(out_path)
 }
@@ -686,6 +792,60 @@ fn snapshot_state(dark: bool, cfg: Config) -> AppState needs { SystemSys } {
 fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     let ok = true
     let dir: str = cfg.snapshot_dir.clone()
+
+    let studio = snapshot_state(true, cfg)
+    studio.studio.enabled = true
+    studio.studio.garnet = cfg.accent.is_none()
+    if !capture_one(studio, 1100.0, 760.0, "${dir}/studio_dark.png") { ok = false }
+    if !capture_one(studio, 640.0, 480.0, "${dir}/studio_small.png") { ok = false }
+    let detail = studio.clone()
+    let fill = detail.desk.lights[1u64].id.clone()
+    reduce(mut detail, .ToggleInspectorFor { id: fill })
+    if !capture_one(detail, 1100.0, 760.0, "${dir}/studio_inspector.png") { ok = false }
+    if !capture_one(detail, 640.0, 480.0, "${dir}/studio_inspector_small.png") { ok = false }
+    reduce(mut detail, .CloseInspector)
+    reduce(mut detail, .StudioScale { value: 50u8 })
+    if !capture_mini(detail, "${dir}/studio_mini.png") { ok = false }
+    reduce(mut detail, .StudioColor { id: detail.desk.lights[3u64].id.clone() })
+    if !capture_one(detail, 940.0, 630.0, "${dir}/studio_color.png") { ok = false }
+    studio.open_panel = .QuickFind
+    if !capture_one(studio, 960.0, 670.0, "${dir}/studio_find.png") { ok = false }
+    studio.open_panel = .PreviewInfo
+    if !capture_one(studio, 640.0, 480.0, "${dir}/studio_preview_info.png") { ok = false }
+    studio.open_panel = .Links
+    if !capture_one(studio, 640.0, 480.0, "${dir}/studio_links.png") { ok = false }
+    studio.open_panel = .Shortcuts
+    if !capture_one(studio, 640.0, 480.0, "${dir}/studio_shortcuts.png") { ok = false }
+    studio.open_panel = .AddDevice
+    if !capture_one(studio, 960.0, 670.0, "${dir}/studio_add.png") { ok = false }
+    studio.open_panel = .CreateGang
+    if !capture_one(studio, 640.0, 480.0, "${dir}/studio_gang.png") { ok = false }
+    studio.open_panel = .SaveCue
+    if !capture_one(studio, 960.0, 670.0, "${dir}/studio_save.png") { ok = false }
+    studio.open_panel = .None
+    reduce(mut studio, .SetTheme { dark: false })
+    if !capture_one(studio, 1100.0, 760.0, "${dir}/studio_light.png") { ok = false }
+    if !capture_mini(studio, "${dir}/studio_mini_light.png") { ok = false }
+    let inspect = studio.clone()
+    reduce(mut inspect, .ToggleInspectorFor { id: inspect.desk.lights[3].id.clone() })
+    if !capture_one(inspect, 640.0, 480.0, "${dir}/studio_inspector_light.png") { ok = false }
+    studio.open_panel = .HandCurves
+    if !capture_one(studio, 640.0, 480.0, "${dir}/studio_hand.png") { ok = false }
+    studio.open_panel = .MoreCues
+    if !capture_one(studio, 960.0, 670.0, "${dir}/studio_scenes.png") { ok = false }
+    reduce(mut studio, .AskDelete { name: "Interview" })
+    if !capture_one(studio, 960.0, 670.0, "${dir}/studio_delete.png") { ok = false }
+    reduce(mut studio, .ClosePanel)
+    studio.open_panel = .Balance
+    if !capture_one(studio, 960.0, 670.0, "${dir}/studio_balance.png") { ok = false }
+    studio.open_panel = .None
+    reduce(mut studio, .StudioApplyBalance)
+    studio.studio.page = .Changes
+    if !capture_one(studio, 1220.0, 780.0, "${dir}/studio_changes.png") { ok = false }
+    studio.studio.page = .Devices
+    if !capture_one(studio, 920.0, 580.0, "${dir}/studio_devices.png") { ok = false }
+    studio.studio.page = .Settings
+    if !capture_one(studio, 920.0, 580.0, "${dir}/studio_settings.png") { ok = false }
 
     let s_dark = snapshot_state(true, cfg)
     s_dark.selected_row = 1u64
@@ -728,6 +888,20 @@ fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     let s_min = snapshot_state(true, cfg)
     s_min.selected_row = 1u64
     if !capture_one(s_min, 820.0, 520.0, "${dir}/gui_v3_min_width.png") { ok = false }
+    let shared = s_min.clone()
+    shared.mode = .Live
+    let mix = shared.desk.clone()
+    mix.master_scale = 50u8
+    mix.solo_id = mix.lights[0].id.clone()
+    mix.blackout = true
+    studio_accept(mut shared, move mix)
+    if !capture_one(shared, 820.0, 520.0, "${dir}/classic_output.png") { ok = false }
+    if !capture_mini(shared, "${dir}/classic_mini_output.png") { ok = false }
+    shared.show_main = false
+    shared.desk.scenes = ["Interview with a warm key", "Product Shot with rim light", "東京スタジオ • 夜の照明"]
+    shared.desk.scene_previews[0].name = shared.desk.scenes[0].clone()
+    shared.desk.scene_previews[0].drifted = true
+    if !capture_with(shared, 320.0, mini_window_height(shared), "${dir}/mini_long_scenes.png", draw_mini_snapshot_view) { ok = false }
 
     let s_min_insp = snapshot_state(true, cfg)
     if s_min_insp.desk.lights.len() > 2u64 {

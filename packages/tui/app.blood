@@ -1,10 +1,10 @@
 namespace gaffer.tui
 
 // Live plumbing: command draining, terminal-event translation, background
-// subscription/command workers, and the scoped `tui.run` loop.
+// subscription/command workers, and the scoped terminal loop.
 
 // ---------------------------------------------------------------------------
-// Callback adapters for `tui.run` and `tui.TestApp`
+// Callback adapters for `run_desk` and `tui.TestApp`
 
 /// Drain queued requests into the command channel without blocking the UI.
 pub fn flush_pending(mut state: AppState, cmd_sink: std.sync.Sink<gaffer.ipc.Request>) {
@@ -43,39 +43,11 @@ pub fn event_to_msg(ev: terminal.Event) -> Option<Msg> {
     }
 }
 
-/// Key fallback for events that activated no widget.
-pub fn on_event(
-    mut state: AppState,
-    ev: terminal.Event,
-    cmd_sink: std.sync.Sink<gaffer.ipc.Request>,
-) -> tui.Action {
-    match event_to_msg(ev) {
-        .Some(msg) => {
-            let action: tui.Action = reduce(mut state, move msg)
-            flush_pending(mut state, cmd_sink)
-            action
-        },
-        .None => tui.Action.None
-    }
-}
-
 /// Demo-mode message handler: optimistic local updates, no outbound traffic.
 pub fn on_msg_demo(mut state: AppState, move msg: Msg) -> tui.Action {
     let action: tui.Action = reduce(mut state, move msg)
     state.pending_cmds.clear()
     action
-}
-
-/// Demo-mode key fallback.
-pub fn on_event_demo(mut state: AppState, ev: terminal.Event) -> tui.Action {
-    match event_to_msg(ev) {
-        .Some(msg) => {
-            let action: tui.Action = reduce(mut state, move msg)
-            state.pending_cmds.clear()
-            action
-        },
-        .None => tui.Action.None
-    }
 }
 
 // ---------------------------------------------------------------------------

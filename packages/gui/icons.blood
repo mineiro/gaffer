@@ -1,0 +1,390 @@
+namespace gaffer.gui
+
+// Both renderers must cover every control. Keep the slot, tint and hit target
+// independent of the platform's font coverage and symbol metrics.
+@derive(Copy, Eq)
+enum DeskIcon {
+    Power
+    More
+    Search
+    Undo
+    Redo
+    Reset
+    Rescan
+    Preview
+    Contrast
+    Info
+    Mini
+    EnterMini
+    ExitMini
+    Navigation
+    Inspector
+    Mixer
+    Devices
+    Changes
+    Scenes
+    Shortcuts
+    Settings
+    Close
+    Check
+    Plus
+    PlusCircle
+    Minus
+    Left
+    Right
+    Down
+    Link
+    Curve
+    Identify
+    Edit
+    Pin
+    Pinned
+    Bulb
+    BulbOff
+    Blackout
+    Demo
+    Discovery
+    Warning
+    Disconnected
+    AC
+    Empty
+    Quarter
+    Half
+    ThreeQuarters
+    Full
+}
+
+fn DeskIcon.symbol(icon: DeskIcon) -> str {
+    match icon {
+        .Power => "power"
+        .More => "ellipsis"
+        .Search => "magnifyingglass"
+        .Undo => "arrow.uturn.backward"
+        .Redo => "arrow.uturn.forward"
+        .Reset => "arrow.counterclockwise"
+        .Rescan => "arrow.clockwise"
+        .Preview => "eye"
+        .Contrast => "circle.lefthalf.filled"
+        .Info => "info.circle"
+        .Mini => "pip"
+        .EnterMini => "pip.enter"
+        .ExitMini => "pip.exit"
+        .Navigation => "sidebar.left"
+        .Inspector => "sidebar.right"
+        .Mixer => "slider.horizontal.3"
+        .Devices => "desktopcomputer"
+        .Changes => "arrow.left.arrow.right"
+        .Scenes => "rectangle.stack"
+        .Shortcuts => "keyboard"
+        .Settings => "gearshape"
+        .Close => "xmark"
+        .Check => "checkmark"
+        .Plus => "plus"
+        .PlusCircle => "plus.circle"
+        .Minus => "minus"
+        .Left => "chevron.left"
+        .Right => "chevron.right"
+        .Down => "chevron.down"
+        .Link => "link"
+        .Curve => "point.topleft.down.to.point.bottomright.curvepath"
+        .Identify => "light.beacon.max"
+        .Edit => "pencil"
+        .Pin => "pin"
+        .Pinned => "pin.fill"
+        .Bulb => "lightbulb"
+        .BulbOff => "lightbulb.slash"
+        .Blackout => "lightbulb.slash.fill"
+        .Demo => "sparkles"
+        .Discovery => "antenna.radiowaves.left.and.right"
+        .Warning => "exclamationmark.triangle"
+        .Disconnected => "bolt.horizontal.circle"
+        .AC => "bolt.fill"
+        .Empty => "battery.0percent"
+        .Quarter => "battery.25percent"
+        .Half => "battery.50percent"
+        .ThreeQuarters => "battery.75percent"
+        .Full => "battery.100percent"
+    }
+}
+
+fn desk_icon(mut v: ui.View<Msg>, key: str, icon: DeskIcon, slot: f32, pt: f32, weight: u8, ink: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, icon.symbol(), slot, pt, weight, .Color { color: ink })
+    } else {
+        v.canvas_static(key, ui.Size { w: slot, h: slot }, |mut c| {
+            paint_icon(mut c, icon, slot, pt, weight, ink)
+        })
+    }
+}
+
+// Linux: draw in a 16-unit square. All strokes share the same optical weight,
+// with a minimum width for the small 1x status and disclosure icons.
+priv struct Pen {
+    inset: f32
+    scale: f32
+    stroke: ui.canvas.StrokeStyle
+}
+
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(p.inset + x * p.scale, p.inset + y * p.scale)
+}
+
+priv fn Pen.line(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, u: f32, v: f32) {
+    c.line(p.at(x, y), p.at(u, v), p.stroke)
+}
+
+priv fn Pen.dot(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, radius: f32) {
+    let st = ui.canvas.StrokeStyle { width: radius * 2.0 * p.scale, ..p.stroke }
+    c.line(p.at(x - 0.02, y), p.at(x + 0.02, y), st)
+}
+
+priv fn Pen.arc(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, start: f32, end: f32) {
+    let rad: f32 = 0.017453293
+    c.arc(p.at(x, y), r * p.scale, start * rad, end * rad, p.stroke)
+}
+
+priv fn Pen.bend(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, cx: f32, cy: f32, u: f32, v: f32) {
+    c.quad_bezier(p.at(x, y), p.at(cx, cy), p.at(u, v), p.stroke)
+}
+
+priv fn Pen.frame(p: Pen, mut c: ui.canvas.Ctx, l: f32, t: f32, r: f32, b: f32) {
+    let d: f32 = 1.6
+    p.line(mut c, l + d, t, r - d, t)
+    p.bend(mut c, r - d, t, r, t, r, t + d)
+    p.line(mut c, r, t + d, r, b - d)
+    p.bend(mut c, r, b - d, r, b, r - d, b)
+    p.line(mut c, r - d, b, l + d, b)
+    p.bend(mut c, l + d, b, l, b, l, b - d)
+    p.line(mut c, l, b - d, l, t + d)
+    p.bend(mut c, l, t + d, l, t, l + d, t)
+}
+
+fn paint_icon(mut c: ui.canvas.Ctx, icon: DeskIcon, slot: f32, pt: f32, weight: u8, ink: ui.Color) {
+    let size = std.num.min(slot, pt * 1.12)
+    let scale = size / 16.0
+    let width = std.num.max<f32>(1.15, scale * (if weight >= 3u8 { 2.0 } else if weight == 1u8 { 1.4 } else { 1.55 }))
+    let p = Pen {
+        inset: (slot - size) * 0.5, scale
+        stroke: ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    }
+    match icon {
+        .Power => {
+            p.arc(mut c, 8.0, 8.6, 5.9, -51.0, 231.0)
+            p.line(mut c, 8.0, 1.4, 8.0, 7.6)
+        }
+        .More => for x in [2.75f32, 8.0, 13.25] { p.dot(mut c, x, 8.0, 1.3) }
+        .Search => {
+            p.arc(mut c, 6.7, 6.7, 5.1, 0.0, 360.0)
+            p.line(mut c, 10.5, 10.5, 14.3, 14.3)
+        }
+        .Undo | .Redo => {
+            let d: f32 = if icon is .Undo { 1.0 } else { -1.0 }
+            let tip = 8.0 - d * 6.5
+            let tail = 8.0 + d * 1.5
+            p.line(mut c, tip + d * 3.6, 1.6, tip, 5.2)
+            p.line(mut c, tip, 5.2, tip + d * 3.6, 8.8)
+            p.line(mut c, tip, 5.2, tail, 5.2)
+            p.arc(mut c, tail, 9.5, 4.3, -90.0, -90.0 + d * 180.0)
+            p.line(mut c, tail, 13.8, 8.0 - d * 2.0, 13.8)
+        }
+        .Reset | .Rescan => {
+            let d: f32 = if icon is .Reset { 1.0 } else { -1.0 }
+            let tip = 8.0 - d * 5.9
+            p.arc(mut c, 8.0, 8.5, 5.9, 90.0 + d * 115.0, 90.0 + d * 422.0)
+            p.line(mut c, tip, 1.6, tip, 6.0)
+            p.line(mut c, tip, 6.0, tip + d * 4.4, 6.0)
+        }
+        .Preview => {
+            p.bend(mut c, 1.0, 8.0, 8.0, -1.8, 15.0, 8.0)
+            p.bend(mut c, 1.0, 8.0, 8.0, 17.8, 15.0, 8.0)
+            p.arc(mut c, 8.0, 8.0, 2.0, 0.0, 360.0)
+        }
+        .Contrast => {
+            p.arc(mut c, 8.0, 8.0, 6.5, 0.0, 360.0)
+            c.arc(p.at(8.0, 8.0), 3.25 * scale, 1.5707963, 4.712389,
+                ui.canvas.StrokeStyle { width: 6.5 * scale, ink })
+        }
+        .Info => {
+            p.arc(mut c, 8.0, 8.0, 6.6, 0.0, 360.0)
+            p.dot(mut c, 8.0, 4.9, 0.95)
+            p.line(mut c, 8.0, 7.6, 8.0, 11.3)
+        }
+        .Mini | .EnterMini | .ExitMini => {
+            p.frame(mut c, 1.3, 2.5, 14.7, 13.5)
+            if icon is .ExitMini {
+                p.line(mut c, 4.5, 5.5, 10.9, 10.3)
+                p.line(mut c, 4.5, 5.5, 8.1, 5.5)
+                p.line(mut c, 4.5, 5.5, 4.5, 8.8)
+            } else {
+                c.line(p.at(8.1, 9.6), p.at(11.9, 9.6),
+                    ui.canvas.StrokeStyle { width: 3.8 * scale, ink, caps: ui.CAP_ROUND })
+            }
+        }
+        .Navigation | .Inspector => {
+            p.frame(mut c, 1.3, 2.3, 14.7, 13.7)
+            let x: f32 = if icon is .Navigation { 5.6 } else { 10.4 }
+            p.line(mut c, x, 2.3, x, 13.7)
+        }
+        .Mixer => {
+            for i in 0..3u64 {
+                let y = 3.0 + i.to_f32() * 5.0
+                let x: f32 = if i == 1u64 { 10.8 } else { 5.2 }
+                p.line(mut c, 1.5, y, 14.5, y)
+                p.dot(mut c, x, y, 1.9)
+            }
+        }
+        .Devices => {
+            p.frame(mut c, 1.3, 2.0, 14.7, 10.8)
+            p.line(mut c, 8.0, 10.8, 8.0, 14.0)
+            p.line(mut c, 5.0, 14.0, 11.0, 14.0)
+        }
+        .Changes => {
+            for d in [-1.0f32, 1.0] {
+                let y = 8.0 - d * 3.0
+                let x = 8.0 - d * 6.3
+                p.line(mut c, 1.7, y, 14.3, y)
+                p.line(mut c, x, y, x + d * 3.1, y - 3.1)
+                p.line(mut c, x, y, x + d * 3.1, y + 3.1)
+            }
+        }
+        .Scenes => {
+            p.frame(mut c, 1.5, 6.9, 14.5, 14.3)
+            p.line(mut c, 3.0, 4.1, 13.0, 4.1)
+            p.line(mut c, 4.7, 1.4, 11.3, 1.4)
+        }
+        .Shortcuts => {
+            p.frame(mut c, 1.1, 3.0, 14.9, 13.0)
+            for x in [4.0f32, 6.7, 9.3, 12.0] { p.dot(mut c, x, 6.5, 0.85) }
+            p.line(mut c, 5.0, 9.6, 11.0, 9.6)
+        }
+        .Settings => {
+            p.arc(mut c, 8.0, 8.0, 5.1, 0.0, 360.0)
+            p.arc(mut c, 8.0, 8.0, 1.85, 0.0, 360.0)
+            for d in [-1.0f32, 1.0] {
+                p.line(mut c, 8.0, 8.0 + d * 5.1, 8.0, 8.0 + d * 6.9)
+                p.line(mut c, 8.0 + d * 5.1, 8.0, 8.0 + d * 6.9, 8.0)
+                for e in [-1.0f32, 1.0] {
+                    p.line(mut c, 8.0 + d * 3.6, 8.0 + e * 3.6, 8.0 + d * 4.9, 8.0 + e * 4.9)
+                }
+            }
+        }
+        .Close => {
+            p.line(mut c, 3.0, 3.0, 13.0, 13.0)
+            p.line(mut c, 3.0, 13.0, 13.0, 3.0)
+        }
+        .Check => {
+            p.line(mut c, 1.8, 8.2, 6.2, 12.4)
+            p.line(mut c, 6.2, 12.4, 14.2, 3.6)
+        }
+        .Plus | .Minus | .PlusCircle => {
+            let r: f32 = if icon is .PlusCircle { 3.0 } else { 5.8 }
+            if icon is .PlusCircle { p.arc(mut c, 8.0, 8.0, 6.6, 0.0, 360.0) }
+            p.line(mut c, 8.0 - r, 8.0, 8.0 + r, 8.0)
+            if !(icon is .Minus) { p.line(mut c, 8.0, 8.0 - r, 8.0, 8.0 + r) }
+        }
+        .Left | .Right => {
+            let x: f32 = if icon is .Left { 5.0 } else { 11.0 }
+            p.line(mut c, 16.0 - x, 2.0, x, 8.0)
+            p.line(mut c, x, 8.0, 16.0 - x, 14.0)
+        }
+        .Down => {
+            p.line(mut c, 2.0, 5.0, 8.0, 11.0)
+            p.line(mut c, 8.0, 11.0, 14.0, 5.0)
+        }
+        .Link => {
+            p.arc(mut c, 4.7, 11.3, 3.2, 45.0, 225.0)
+            p.arc(mut c, 11.3, 4.7, 3.2, 225.0, 405.0)
+            for d in [-2.26f32, 2.26] {
+                p.line(mut c, 4.7 + d, 11.3 + d, 7.1 + d, 8.9 + d)
+                p.line(mut c, 11.3 + d, 4.7 + d, 8.9 + d, 7.1 + d)
+            }
+            p.line(mut c, 5.6, 10.4, 10.4, 5.6)
+        }
+        .Curve => {
+            p.dot(mut c, 2.2, 2.2, 1.6)
+            p.bend(mut c, 2.2, 2.2, 2.2, 8.0, 8.0, 8.0)
+            p.bend(mut c, 8.0, 8.0, 13.8, 8.0, 13.8, 13.8)
+            p.dot(mut c, 13.8, 13.8, 1.6)
+        }
+        .Identify => {
+            p.arc(mut c, 8.0, 9.5, 3.8, 180.0, 360.0)
+            p.line(mut c, 4.2, 9.5, 4.2, 13.5)
+            p.line(mut c, 11.8, 9.5, 11.8, 13.5)
+            p.line(mut c, 2.2, 13.5, 13.8, 13.5)
+            p.line(mut c, 8.0, 1.0, 8.0, 2.6)
+            p.line(mut c, 1.6, 3.2, 3.0, 4.6)
+            p.line(mut c, 14.4, 3.2, 13.0, 4.6)
+        }
+        .Edit => {
+            p.line(mut c, 1.6, 14.4, 2.6, 10.3)
+            p.line(mut c, 2.6, 10.3, 11.3, 1.6)
+            p.line(mut c, 11.3, 1.6, 14.4, 4.7)
+            p.line(mut c, 14.4, 4.7, 5.7, 13.4)
+            p.line(mut c, 5.7, 13.4, 1.6, 14.4)
+            p.line(mut c, 9.2, 3.7, 12.3, 6.8)
+        }
+        .Pin | .Pinned => {
+            p.line(mut c, 4.1, 1.7, 11.9, 1.7)
+            p.line(mut c, 5.1, 1.7, 5.1, 6.6)
+            p.line(mut c, 10.9, 1.7, 10.9, 6.6)
+            p.line(mut c, 5.1, 6.6, 2.7, 9.6)
+            p.line(mut c, 10.9, 6.6, 13.3, 9.6)
+            p.line(mut c, 2.7, 9.6, 13.3, 9.6)
+            p.line(mut c, 8.0, 9.6, 8.0, 14.8)
+            if icon is .Pinned {
+                c.line(p.at(8.0, 1.7), p.at(8.0, 9.6), ui.canvas.StrokeStyle { width: 5.8 * scale, ink })
+            }
+        }
+        .Bulb | .BulbOff | .Blackout => {
+            p.arc(mut c, 8.0, 6.0, 4.7, 145.0, 395.0)
+            p.line(mut c, 4.15, 8.7, 6.0, 11.5)
+            p.line(mut c, 11.85, 8.7, 10.0, 11.5)
+            p.line(mut c, 6.0, 11.5, 10.0, 11.5)
+            p.line(mut c, 6.6, 14.3, 9.4, 14.3)
+            if icon is .Blackout { p.dot(mut c, 8.0, 6.0, 4.3) }
+            if !(icon is .Bulb) { p.line(mut c, 1.5, 1.5, 14.5, 14.5) }
+        }
+        .Demo => {
+            p.bend(mut c, 6.1, 3.0, 6.1, 9.0, 1.0, 9.0)
+            p.bend(mut c, 6.1, 3.0, 6.1, 9.0, 11.2, 9.0)
+            p.bend(mut c, 6.1, 15.0, 6.1, 9.0, 1.0, 9.0)
+            p.bend(mut c, 6.1, 15.0, 6.1, 9.0, 11.2, 9.0)
+            p.line(mut c, 12.4, 1.0, 12.4, 5.8)
+            p.line(mut c, 10.1, 3.4, 14.7, 3.4)
+        }
+        .Discovery => {
+            p.dot(mut c, 8.0, 7.0, 1.4)
+            p.line(mut c, 8.0, 7.0, 8.0, 14.9)
+            for r in [4.0f32, 7.0] {
+                p.arc(mut c, 8.0, 7.0, r, -49.0, 49.0)
+                p.arc(mut c, 8.0, 7.0, r, 131.0, 229.0)
+            }
+        }
+        .Warning => {
+            p.line(mut c, 8.0, 1.4, 1.0, 14.0)
+            p.line(mut c, 1.0, 14.0, 15.0, 14.0)
+            p.line(mut c, 15.0, 14.0, 8.0, 1.4)
+            p.line(mut c, 8.0, 6.3, 8.0, 8.9)
+            p.dot(mut c, 8.0, 11.5, 0.8)
+        }
+        .Disconnected => {
+            p.arc(mut c, 8.0, 8.0, 6.7, 0.0, 360.0)
+            p.line(mut c, 4.0, 9.5, 8.0, 5.5)
+            p.line(mut c, 8.0, 5.5, 8.0, 10.5)
+            p.line(mut c, 8.0, 10.5, 12.0, 6.5)
+        }
+        .AC => {
+            c.tri_solid(p.at(10.0, 0.6), p.at(2.0, 9.3), p.at(9.0, 9.3), ink, 0u32)
+            c.tri_solid(p.at(6.0, 15.4), p.at(14.0, 6.7), p.at(7.0, 6.7), ink, 0u32)
+        }
+        .Empty | .Quarter | .Half | .ThreeQuarters | .Full => {
+            p.frame(mut c, 1.0, 3.6, 12.8, 12.4)
+            p.line(mut c, 15.0, 6.8, 15.0, 9.2)
+            let level: f32 = if icon is .Full { 4.0 } else if icon is .ThreeQuarters { 3.0 }
+                else if icon is .Half { 2.0 } else if icon is .Quarter { 1.0 } else { 0.0 }
+            if level > 0.0 {
+                c.line(p.at(3.0, 8.0), p.at(3.0 + 1.95 * level, 8.0), ui.canvas.StrokeStyle { width: 4.8 * scale, ink })
+            }
+        }
+    }
+}

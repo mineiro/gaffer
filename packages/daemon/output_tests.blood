@@ -1,0 +1,310 @@
+namespace gafferd
+
+priv fn out_rec(id: str, brightness: u8) -> LightRecord {
+    let state = gaffer.core.state.LightState.cct(true, brightness, 4000u16)
+    let r = LightRecord.new(id, id, "Elgato Key Light MK.2", Endpoint.new("192.0.2.10", 9123))
+    r.desired = state
+    r.reported = .Some(state)
+    r
+}
+
+priv fn out_brightness(v: i32) -> gaffer.core.state.StatePatch {
+    gaffer.core.state.StatePatch {
+        brightness: .Some(.Set { value: v }),
+        ..gaffer.core.state.StatePatch.empty()
+    }
+}
+
+priv fn out_state(pushes: Vec<Push>, id: str) -> Option<gaffer.core.state.LightState> {
+    for p in pushes {
+        if p.id == id {
+            return .Some(p.state)
+        }
+    }
+    .None
+}
+
+test "live output undo is independent of scene capture and publishes a clean revision" {
+    let w = two_world()
+    w.save_scene("Start")
+    let before = w.capture_scene()
+    let rev = w.revision
+    assert w.set_output(72u8, "", 1u64)
+    assert w.set_output(50u8, "", 2u64)
+    assert w.revision > rev && w.last_scene_revision == w.revision
+    assert w.set_output(50u8, "a", 3u64)
+    w.set_blackout(true, 4u64)
+    assert w.capture_scene() == before
+    let muted = w.take_due(5u64, 0u64)
+    assert muted.len() == 2u64
+    for push in muted { assert !push.state.on }
+    assert w.back(6u64).is_some()
+    assert !w.blackout && w.master_scale == 50u8 && w.solo_id == "a"
+    assert w.back(7u64).is_some()
+    assert w.master_scale == 50u8 && w.solo_id.is_empty()
+    assert w.back(8u64).is_some()
+    assert w.master_scale == 100u8 && w.history.is_empty()
+    assert w.redo(9u64).is_some() && w.master_scale == 50u8
+    assert w.capture_scene() == before && w.last_scene_revision == w.revision
+    w.set_blackout(true, 10u64)
+    assert w.redo(11u64).is_none()
+}
+
+test "a newly discovered light supplies its original level before attenuation" {
+    let w = World.new()
+    assert w.set_output(50u8, "", 0u64)
+    let record = out_rec("new", 0u8)
+    record.reported = .None
+    w.insert(record)
+    let actual = ls(true, 86, 3500)
+    assert w.hear("new", actual, false, 1u64)
+    assert w.lights[0u64].desired == actual
+    let pushes = w.take_due(2u64, 0u64)
+    assert pushes.len() == 1u64 && pushes[0u64].state.brightness == 43u8
+    let _ = w.hear("new", pushes[0u64].state, false, 3u64)
+    assert w.lights[0u64].desired == actual
+}
+
+test "output scale rounds pushed brightness and keeps desired unscaled" {
+    let w = World.new()
+    w.insert(out_rec("a", 45u8))
+    w.insert(out_rec("b", 59u8))
+    assert w.set_output(50u8, "", 0u64)
+    assert w.master_scale == 50u8 && w.solo_id.is_empty()
+    let pushes = w.take_due(DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert out_state(pushes, "a") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 23u8, .. } }
+    assert out_state(pushes, "b") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 30u8, .. } }
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 45u8
+    assert w.lights[ib].desired.brightness == 59u8
+}
+
+test "zero master pushes every lamp off" {
+    let w = World.new()
+    w.insert(out_rec("a", 45u8))
+    w.insert(out_rec("b", 59u8))
+    assert w.set_output(0u8, "", 0u64)
+    let pushes = w.take_due(DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert pushes.len() == 2u64
+    for p in pushes { assert !p.state.on }
+    assert pushes[0u64].state.brightness == 45u8
+    assert pushes[1u64].state.brightness == 59u8
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.on && w.lights[ia].desired.brightness == 45u8
+}
+
+test "solo scales the chosen lamp mutes others and empty ends solo" {
+    let w = World.new()
+    w.insert(out_rec("a", 45u8))
+    w.insert(out_rec("b", 59u8))
+    assert w.set_output(50u8, "b", 0u64)
+    assert w.master_scale == 50u8 && w.solo_id == "b"
+    let pushes = w.take_due(DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert out_state(pushes, "a") is .Some { value: gaffer.core.state.LightState { on: false, .. } }
+    assert out_state(pushes, "b") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 30u8, .. } }
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.on && w.lights[ia].desired.brightness == 45u8
+    assert w.set_output(50u8, "", 100_000_000u64)
+    assert w.solo_id.is_empty()
+    let after = w.take_due(100_000_000u64 + DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert out_state(after, "a") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 23u8, .. } }
+    assert out_state(after, "b").is_none()
+}
+
+test "hearing scaled output keeps logical desired intact" {
+    let w = World.new()
+    w.insert(out_rec("a", 59u8))
+    assert w.set_output(50u8, "", 0u64)
+    let ia = w.find("a") ?? 0u64
+    let logical = w.lights[ia].desired
+    let pushes = w.take_due(DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    let .Some(said) = out_state(pushes, "a") else { assert false; return }
+    assert said.brightness == 30u8
+    let _ = w.hear("a", said, false, 100_000_000u64)
+    assert w.lights[ia].desired == logical
+    assert w.lights[ia].reported == .Some(said)
+    assert w.lights[ia].dirty_since_ns is .None
+}
+
+test "a light offline during restore recognizes its masked output without losing the mix" {
+    let w = two_world()
+    w.set_blackout(true, 0u64)
+    let off = w.take_due(1u64, 0u64)
+    for p in off { let _ = w.hear(p.id, p.state, false, 2u64) }
+    assert w.nod(["a", "b"], 3u64).is_empty()
+    for i in 0..3u64 {
+        w.on_refresh_error("a", "offline", i)
+        w.on_refresh_error("b", "offline", i)
+    }
+    w.set_blackout(false, 4u64)
+    assert w.take_due(5u64, 0u64).is_empty()
+    let .Some(masked) = out_state(off, "a") else { assert false; return }
+    assert w.hear("a", masked, false, 6u64)
+    assert w.hear("b", ls(true, 87, 5200), false, 6u64)
+    let restored = w.take_due(7u64, 0u64)
+    assert restored.len() == 1u64 && restored[0u64].id == "a"
+    assert restored[0u64].state.on && restored[0u64].state.brightness == 40u8
+    assert w.lights[1u64].desired == ls(true, 87, 5200)
+}
+
+test "confirmations publish a new snapshot without changing history or drifting the scene" {
+    let w = two_world()
+    w.save_scene("Before")
+    assert w.set_output(50u8, "", 0u64)
+    let pushes = w.take_due(1u64, 0u64)
+    let rev = w.revision
+    for p in pushes { let _ = w.hear(p.id, p.state, false, 2u64) }
+    assert w.revision > rev && w.last_scene_revision == w.revision
+    assert w.history.len() == 1u64
+    let confirmed = w.lights[0u64].reported
+    let _ = w.hear("a", ls(true, 50, 4400), true, 3u64)
+    assert w.lights[0u64].reported == confirmed
+    assert !w.lights[0u64].busy()
+}
+
+test "strip hue alone participates in undo and redo" {
+    let w = World.new()
+    let strip = out_rec("strip", 70u8)
+    strip.desired = gaffer.core.state.LightState.hsv(true, 70u8, 24u16, 100u8)
+    strip.reported = .Some(strip.desired)
+    w.insert(strip)
+    let patch = gaffer.core.state.StatePatch.empty()
+    patch.hue = .Some(.Set { value: 210 })
+    let _ = w.apply(.Id { id: "strip" }, patch, 0u64)
+    assert w.lights[0u64].desired.hue == 210u16
+    assert w.back(1u64).is_some() && w.lights[0u64].desired.hue == 24u16
+    assert w.redo(2u64).is_some() && w.lights[0u64].desired.hue == 210u16
+}
+
+test "output scaling keeps gang offsets and restoring drives full levels" {
+    let w = World.new()
+    w.insert(out_rec("a", 40u8))
+    w.insert(out_rec("b", 60u8))
+    let _ = w.link(["a", "b"])
+    assert w.set_output(50u8, "", 0u64)
+    let _ = w.apply(Target.Id { id: "a" }, out_brightness(50), 0u64)
+    let ia = w.find("a") ?? 0u64
+    let ib = w.find("b") ?? 0u64
+    assert w.lights[ia].desired.brightness == 50u8
+    assert w.lights[ib].desired.brightness == 70u8
+    let link = w.link_of("a") ?? gaffer.core.link.Link.mirror([])
+    assert link.offset_of("b") == .Some(20)
+    let scaled = w.take_due(DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert out_state(scaled, "a") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 25u8, .. } }
+    assert out_state(scaled, "b") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 35u8, .. } }
+    assert w.set_output(100u8, "", 100_000_000u64)
+    assert w.master_scale == 100u8 && w.solo_id.is_empty()
+    let full = w.take_due(100_000_000u64 + DEBOUNCE_NS + 1_000_000u64, DEBOUNCE_NS)
+    assert out_state(full, "a") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 50u8, .. } }
+    assert out_state(full, "b") is .Some { value: gaffer.core.state.LightState { on: true, brightness: 70u8, .. } }
+    assert link.offset_of("b") == .Some(20)
+}
+
+test "invalid output scale or solo is rejected without touching overlay" {
+    let w = World.new()
+    w.insert(out_rec("a", 45u8))
+    assert w.set_output(50u8, "a", 0u64)
+    let ia = w.find("a") ?? 0u64
+    assert !w.set_output(101u8, "", 10u64)
+    assert w.master_scale == 50u8 && w.solo_id == "a"
+    assert !w.set_output(50u8, "missing", 10u64)
+    assert w.master_scale == 50u8 && w.solo_id == "a"
+    assert w.lights[ia].desired.brightness == 45u8
+    assert w.lights[ia].desired.on
+}
+
+test "redo replays the move back undid and is itself undoable" {
+    let w = two_world()
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    assert w.redo(10u64) is .None
+    let undone = w.back(10u64)
+    assert undone is .Some(_)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.brightness == 40u8
+    let redone = w.redo(20u64)
+    assert redone is .Some(_)
+    if redone is .Some(changes) {
+        assert changes.len() == 1u64
+    }
+    assert w.lights[ia].desired.brightness == 90u8
+    assert w.redo(30u64) is .None
+    let _ = w.back(40u64)
+    assert w.lights[ia].desired.brightness == 40u8
+}
+
+test "multiple undo and redo walk the same history" {
+    let w = two_world()
+    let ia = w.find("a") ?? 0u64
+    let _ = ask(mut w, "a", patch_brightness_set(70), 0u64)
+    let _ = ask(mut w, "a", patch_brightness_set(80), 2_000_000_000u64)
+    let _ = ask(mut w, "a", patch_brightness_set(90), 4_000_000_000u64)
+    assert w.lights[ia].desired.brightness == 90u8
+
+    assert w.back(5_000_000_000u64) is .Some(_)
+    assert w.lights[ia].desired.brightness == 80u8
+    assert w.back(6_000_000_000u64) is .Some(_)
+    assert w.lights[ia].desired.brightness == 70u8
+    assert w.back(7_000_000_000u64) is .Some(_)
+    assert w.lights[ia].desired.brightness == 40u8
+    assert w.back(8_000_000_000u64) is .None
+
+    assert w.redo(9_000_000_000u64) is .Some(_)
+    assert w.lights[ia].desired.brightness == 70u8
+    assert w.redo(10_000_000_000u64) is .Some(_)
+    assert w.lights[ia].desired.brightness == 80u8
+    assert w.redo(11_000_000_000u64) is .Some(_)
+    assert w.lights[ia].desired.brightness == 90u8
+    assert w.redo(12_000_000_000u64) is .None
+}
+
+test "a fresh edit after going back clears redo" {
+    let w = two_world()
+    let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
+    let _ = w.back(10u64)
+    let ia = w.find("a") ?? 0u64
+    assert w.lights[ia].desired.brightness == 40u8
+    let _ = ask(mut w, "a", patch_brightness_set(25), 20u64)
+    assert w.lights[ia].desired.brightness == 25u8
+    assert w.redo(30u64) is .None
+    let _ = w.back(40u64)
+    assert w.lights[ia].desired.brightness == 40u8
+}
+
+test "repeating a linked trim preserves the saved scene, spacing and redo" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    let _ = w.set_alone("b", 47u8, 1u64)
+    assert w.back(2u64).is_some()
+    w.save_scene("Linked")
+    let rev = w.revision
+    let before = w.links.clone()
+    let current = w.lights[1u64].desired.brightness
+    let _ = w.set_alone("b", current, 3u64)
+    assert w.revision == rev && w.links == before && w.history.is_empty()
+    assert w.redo(4u64).is_some() && w.lights[1u64].desired.brightness == 47u8
+}
+
+test "a scaled light recovers through a new scale without compounding attenuation" {
+    let w = World.new()
+    w.insert(out_rec("a", 79u8))
+    w.save_scene("Start")
+    assert w.set_output(50u8, "", 0u64)
+    let initial = w.take_due(1u64, 0u64)
+    let report = initial[0u64].state
+    assert report.brightness == 40u8
+    let _ = w.hear("a", report, false, 2u64)
+    for i in 3u64..6u64 { w.on_refresh_error("a", "offline", i) }
+    assert !w.lights[0u64].online()
+    assert w.set_output(75u8, "", 6u64)
+    assert w.take_due(7u64, 0u64).is_empty()
+    assert w.hear("a", report, false, 8u64)
+    let resized = w.take_due(9u64, 0u64)
+    assert resized.len() == 1u64 && resized[0u64].state.brightness == 59u8
+    let _ = w.hear("a", resized[0u64].state, false, 10u64)
+    assert w.lights[0u64].desired.brightness == 79u8
+    assert w.last_scene_revision == w.revision
+    assert w.set_output(100u8, "", 11u64)
+    let restored = w.take_due(12u64, 0u64)
+    assert restored.len() == 1u64 && restored[0u64].state.brightness == 79u8
+}

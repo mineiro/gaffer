@@ -173,11 +173,11 @@ priv fn tool_result_parts(resp: jsonrpc.Response) -> (bool, str) {
     parts
 }
 
-test "build_catalog validates all 22 strict tool schemas" {
+test "build_catalog validates all 23 strict tool schemas" {
     let catalog = build_catalog()?
     let tools = catalog.tools()
-    assert tools.len() == 22
-    let expected: [str; 22] = [
+    assert tools.len() == 23
+    let expected: [str; 23] = [
         "list_lights",
         "get_light_info",
         "set_light",
@@ -191,6 +191,7 @@ test "build_catalog validates all 22 strict tool schemas" {
         "save_scene",
         "apply_scene",
         "delete_scene",
+        "reset_output",
         "undo",
         "get_options",
         "set_option",
@@ -271,11 +272,11 @@ test "mcp.Session end-to-end over a mock gaffer.ipc server" {
         let init_ev = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
         assert init_ev is .Some(.Initialized { .. })
 
-        // tools/list exposes all 22 strict schemas.
+        // tools/list exposes all 23 strict schemas.
         assert session.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") is .None
         let list_val = take_one_response(mut session)?.decode_result<std.json.Value>()?
         let .Some(tools) = list_val.get_view("tools") else { assert false; return }
-        assert tools.len() == 22
+        assert tools.len() == 23
         for i in 0..tools.len() {
             let .Some(tool) = tools.at_view(i) else { assert false; return }
             let .Some(schema) = tool.get_view("inputSchema") else { assert false; return }
@@ -335,6 +336,18 @@ test "mcp.Session end-to-end over a mock gaffer.ipc server" {
         let (list_err, list_text) = tool_result_parts(take_one_response(mut session)?)
         assert !list_err
         assert list_text.contains("evening")
+        assert list_text.contains("master_scale") && list_text.contains("solo_id") && list_text.contains("blackout")
+
+        let ev_reset = session.feed(rpc_req("105", "tools/call", r#"{"name":"reset_output","arguments":{}}"#))
+        let .Some(.CallTool(call_reset)) = move ev_reset else { assert false; return }
+        assert mock_call(
+            mut session,
+            .CallTool(call_reset),
+            gaffer.ipc.ResponseEnvelope.ok(1, .Desk { desk: desk.clone() }),
+            .ResetOutput,
+        )
+        let (reset_err, reset_text) = tool_result_parts(take_one_response(mut session)?)
+        assert !reset_err && reset_text.contains("master_scale")
 
         // Live set_light builds CLI tokens and sends SetState.
         let ev_set = session.feed(rpc_req(

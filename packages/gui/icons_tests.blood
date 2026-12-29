@@ -1,0 +1,68 @@
+namespace gaffer.gui
+
+test "desk icons have distinct native symbols and bounded vector drawings" {
+    let icons: [DeskIcon; 48] = [
+        .Power, .More, .Search, .Undo, .Redo, .Reset, .Rescan, .Preview,
+        .Contrast, .Info, .Mini, .EnterMini, .ExitMini, .Navigation, .Inspector, .Mixer,
+        .Devices, .Changes, .Scenes, .Shortcuts, .Settings, .Close, .Check, .Plus,
+        .PlusCircle, .Minus, .Left, .Right, .Down, .Link, .Curve, .Identify,
+        .Edit, .Pin, .Pinned, .Bulb, .BulbOff, .Blackout, .Demo, .Discovery,
+        .Warning, .Disconnected, .AC, .Empty, .Quarter, .Half, .ThreeQuarters, .Full,
+    ]
+    let names: Vec<str> = []
+    for icon in icons {
+        let name = icon.symbol()
+        assert !name.is_empty() && !names.contains(name)
+        names.push(move name)
+        // Exercise the portable painter even on a Mac with SF Symbols.
+        for slot in [11.0f32, 16.0, 28.0, 34.0] {
+            let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, slot, slot), 0u64)
+            paint_icon(mut c, icon, slot, slot - 2.0, 2u8, ui.Color.from_rgb(0x123456u32, 1.0))
+            assert c.len() + c.tri_len() > 0u64 && c.dropped() == 0u64
+        }
+    }
+}
+
+test "power and search keep their slots and never fall back to font glyphs" {
+    let scene = ui.Scene.open<Msg>(32u64, 100.0, 36.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(false, mut sh, ui.OutlineText {}, |_state, mut v| {
+        let ink = ui.Color.from_rgb(0xffffffu32, 1.0)
+        v.row("bar", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            studio_symbol(mut v, "power", .Power, ink)
+            desk_icon(mut v, "find", .Search, 16.0, 12.0, 2u8, ink)
+        })
+    })
+    let bar = ui.key("bar")
+    assert scene.rect_of(bar.child("power")) is .Some(r) && r.w == 28.0 && r.h == 28.0
+    assert scene.rect_of(bar.child("find")) is .Some(r) && r.w == 16.0 && r.h == 16.0
+    assert sh.runs == 0u64
+    if !std.os.macos() { assert sh.strokes >= 4u64 }
+}
+
+test "clicking the compact power and search icons dispatches exactly one action each" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let desk = ui.key("root").child("studio").child("desk")
+    let neo = desk.child("bank").child("bank_body").child("lights_page")
+        .child("strip_4").child("strip_${s.desk.lights[4].id}")
+    let power = neo.child("deck").child("edits").child("power")
+    let search = desk.child("status").child("find")
+    for target in [power, search] {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let .Some(rect) = w.rect_of(target) else { assert false; return }
+        assert rect.w == 28.0 && rect.h == 28.0
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        w.input_with(mut s, .Down { x, y }, draw, step_msg)
+        w.input_with(mut s, .Up { x, y }, draw, step_msg)
+        assert !s.desk.lights[4].state.on && lit_count(s.desk) == 3
+        assert s.studio.past.len() == 1
+        if target == power { assert s.open_panel is .None }
+    }
+    assert s.open_panel is .QuickFind
+}

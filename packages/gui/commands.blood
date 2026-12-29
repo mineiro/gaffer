@@ -1,0 +1,216 @@
+namespace gaffer.gui
+
+// Quick find commands for the D7 studio: one-based index plus level, Kelvin or power.
+
+pub struct StudioCommand {
+    pub id: str
+    pub patch: gaffer.core.state.StatePatch
+    pub label: str
+}
+
+priv fn studio_words(raw: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let text: str = raw.trim()
+    let i: u64 = 0u64
+    while i < text.len() {
+        if std.text.is_ascii_space(text.byte(i)) {
+            i += 1u64
+        } else {
+            let start: u64 = i
+            while i < text.len() && !std.text.is_ascii_space(text.byte(i)) { i += 1u64 }
+            words.push(text[start..i].clone())
+        }
+    }
+    words
+}
+
+priv fn studio_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for c: u32 in text.chars() {
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn studio_percent(token: str) -> Option<i32> {
+    if token.len() < 2u64 || !token.ends_with("%") { return .None }
+    let .Ok(parsed) = try gaffer.core.units.parse_token(token) else { return .None }
+    match parsed {
+        .Brightness { adjust } => match adjust {
+            .Set { value } => .Some(value)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn studio_kelvin(token: str) -> Option<i32> {
+    if token.len() < 2u64 { return .None }
+    let last: u8 = token.byte(token.len() - 1u64)
+    if last != 'k' && last != 'K' { return .None }
+    let .Ok(parsed) = try gaffer.core.units.parse_token(token) else { return .None }
+    match parsed {
+        .Kelvin { adjust } => match adjust {
+            .Set { value } => .Some(value)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+fn studio_command(desk: gaffer.ipc.DeskSnapshot, raw: str) -> Option<StudioCommand> {
+    let words: Vec<str> = studio_words(raw)
+    if words.len() < 2u64 || words.len() > 3u64 { return .None }
+    if !studio_digits(words[0]) { return .None }
+    let .Some(ordinal) = parse_digits_u64(words[0]) else { return .None }
+    if ordinal == 0u64 || ordinal > desk.lights.len() { return .None }
+    let ix: u64 = ordinal - 1u64
+    if !desk.lights[ix].online { return .None }
+    let id: str = desk.lights[ix].id.clone()
+    let patch: gaffer.core.state.StatePatch = gaffer.core.state.StatePatch.empty()
+    let label: str = studio_short(light_name(desk, id))
+    if words.len() == 2u64 && std.text.eq_ignore_ascii_case(words[1], "on") {
+        patch.power = .Some(gaffer.core.state.Power.On)
+        label.push(" · on")
+    } else if words.len() == 2u64 && std.text.eq_ignore_ascii_case(words[1], "off") {
+        patch.power = .Some(gaffer.core.state.Power.Off)
+        label.push(" · off")
+    } else {
+        let level: Option<i32> = studio_percent(words[1])
+        let kelvin: Option<i32> = if words.len() == 3u64 {
+            if level.is_none() { return .None }
+            match studio_kelvin(words[2]) {
+                .Some(v) => .Some(v)
+                .None => return .None
+            }
+        } else if level.is_none() {
+            studio_kelvin(words[1])
+        } else {
+            .None
+        }
+        if level.is_none() && kelvin.is_none() { return .None }
+        if kelvin.is_some() && !(desk.lights[ix].state.color_mode is .Cct) { return .None }
+        if level is .Some(v) {
+            patch.brightness = .Some(gaffer.core.state.Adjust.Set { value: v })
+            label.push(" · ${v}%")
+        }
+        if kelvin is .Some(v) {
+            patch.kelvin = .Some(gaffer.core.state.Adjust.Set { value: v })
+            label.push(" · ${v} K")
+        }
+    }
+    if member_of_any_gang(desk, id) { label.push(" · linked") }
+    .Some(StudioCommand { id: id, patch: patch, label: label })
+}
+
+// Quick find entries: every result is a concrete action valid for the current desk.
+
+pub struct StudioResult {
+    pub title: str
+    pub detail: str
+    pub msg: Msg
+}
+
+priv fn studio_find_match(low_query: str, title: str, detail: str) -> bool {
+    if low_query.is_empty() {
+        return true
+    }
+    let hay: str = std.text.lower("${title} ${detail}")
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= low_query.len() {
+        let boundary: bool = if i == low_query.len() {
+            true
+        } else {
+            std.text.is_ascii_space(low_query.byte(i))
+        }
+        if boundary {
+            if i > start && !hay.contains(low_query[start..i].clone()) {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn studio_find_add(
+    mut out: Vec<StudioResult>,
+    low_query: str,
+    title: str,
+    detail: str,
+    move msg: Msg,
+) {
+    if studio_find_match(low_query, title, detail) {
+        out.push(StudioResult {
+            title: title.clone(),
+            detail: detail.clone(),
+            msg,
+        })
+    }
+}
+
+fn studio_results(s: AppState) -> Vec<StudioResult> {
+    let out: Vec<StudioResult> = []
+    let raw: str = s.studio.query.value.trim().clone()
+    let query: str = std.text.lower(raw)
+    let editable: bool = studio_editable(s)
+
+    if editable {
+        match studio_command(s.desk, raw) {
+            .Some(cmd) => {
+                out.push(StudioResult {
+                    title: cmd.label.clone(),
+                    detail: "Set",
+                    msg: .StudioCommandRun { id: cmd.id.clone(), patch: cmd.patch },
+                })
+            }
+            .None => {}
+        }
+        for i in 0..s.desk.scenes.len() {
+            let name: str = s.desk.scenes[i].clone()
+            studio_find_add(mut out, query, name, "Scene", .ApplyScene { name: name.clone() })
+        }
+    }
+
+    for i in 0..s.desk.lights.len() {
+        let light = s.desk.lights[i].clone()
+        let id: str = light.id.clone()
+        if editable && light.online {
+            studio_find_add(mut out, query, light.name, "Device", .ToggleInspectorFor { id: id.clone() })
+            let short: str = studio_short(light.name)
+            let kind: str = if light.capabilities.supports_color { "Color" } else { "Temperature" }
+            studio_find_add(
+                mut out,
+                query,
+                "${short} · ${kind}",
+                "Edit",
+                .StudioColor { id: id.clone() },
+            )
+        }
+    }
+
+    studio_find_add(mut out, query, "Mixer", "Go to", .StudioPageTo { page: .Mixer })
+    studio_find_add(mut out, query, "Devices", "Go to", .StudioPageTo { page: .Devices })
+    studio_find_add(mut out, query, "Changes", "Go to", .StudioPageTo { page: .Changes })
+    studio_find_add(mut out, query, "Settings", "Go to", .StudioPageTo { page: .Settings })
+
+    if s.mode is .Live && s.desk.protocol_version >= 2u32 && s.desk.output_active() {
+        studio_find_add(mut out, query, "Reset output", "May turn lights on", .ResetOutput)
+    }
+    if editable {
+        let blackout: str = if s.blackout_active { "Restore output" } else { "Blackout" }
+        studio_find_add(mut out, query, blackout, "Output", .ToggleBlackout)
+        studio_find_add(mut out, query, "Save new scene", "Scene", .ToggleSaveScene)
+        if studio_pair(s) is .Some(_) {
+            studio_find_add(mut out, query, "Balance key / fill", "Preview", .StudioPanel { panel: .Balance })
+        }
+        if s.desk.links.len() > 0u64 {
+            studio_find_add(mut out, query, "Linked lights", "Gang", .StudioPanel { panel: .Links })
+        }
+    }
+
+    studio_find_add(mut out, query, "Shortcuts", "Help", .StudioPanel { panel: .Shortcuts })
+    out
+}

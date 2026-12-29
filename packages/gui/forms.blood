@@ -1,0 +1,107 @@
+namespace gaffer.gui
+
+priv fn sheet_actions(mut v: ui.View<Msg>, p: Look, label: str, move msg: Msg) {
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+        studio_button(mut v, p, "cancel", "Cancel", false, .ClosePanel)
+        studio_button(mut v, p, "submit", label, true, move msg)
+    })
+}
+
+fn add_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    studio_sheet(mut v, p, "add_sheet", "Add light by IP", 400.0, |mut v| {
+        studio_text(mut v, "hint", "Enter the light’s IP address and HTTP port.", 12.0, ui.FACE_REGULAR, p.muted)
+        v.row("addr", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            v.col("ip_wrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                gaffer_field(mut v, p, "add_ip", "IP address", s.add_ip, 30.0, |move c| on_add_ip(move c))
+                v.on_key(.Enter, ui.Mods {}, .AddDeviceSubmit)
+            })
+            v.col("port_wrap", ui.Box { w: .Fixed { pt: 84.0 }, h: .Hug }, |mut v| {
+                gaffer_field(mut v, p, "add_port", "Port", s.add_port, 30.0, |move c| on_add_port(move c))
+                v.on_key(.Enter, ui.Mods {}, .AddDeviceSubmit)
+            })
+        })
+        gaffer_field(mut v, p, "add_name", "Name (optional)", s.add_name, 30.0, |move c| on_add_name(move c))
+        v.on_key(.Enter, ui.Mods {}, .AddDeviceSubmit)
+        sheet_actions(mut v, p, "Add Light", .AddDeviceSubmit)
+    })
+}
+
+fn save_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    studio_sheet(mut v, p, "save_sheet", "Save new scene", 400.0, |mut v| {
+        studio_text(mut v, "hint", "Save the levels and colors of online lights.", 12.0, ui.FACE_REGULAR, p.muted)
+        gaffer_field(mut v, p, "scene_name", "Scene name", s.scene_name, 30.0, |move c| on_scene_name(move c))
+        v.on_key(.Enter, ui.Mods {}, .SaveScene)
+        sheet_actions(mut v, p, "Save", .SaveScene)
+    })
+}
+
+fn gang_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    studio_sheet(mut v, p, "gang_sheet", "Create gang", 420.0, |mut v| {
+        studio_text(mut v, "hint", "Choose two or more lights. The first sets the reference.", 12.0, ui.FACE_REGULAR, p.muted)
+        let h = std.num.min<f32>(176.0, s.desk.lights.len().to_f32() * 34.0)
+        v.scroll("lights", ui.Box { w: .Fill, h: .Fixed { pt: h } }, |mut v| {
+            v.col("rows", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                for i in 0..s.desk.lights.len() {
+                    let l = s.desk.lights[i]
+                    let selected = vec_contains(s.gang_pick, l.id)
+                    let ref = selected && s.gang_pick[0] == l.id
+                    v.row("row_${i}", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0 }, |mut v| {
+                        studio_line(mut v, "name", l.name, 12.5, ui.FACE_MEDIUM, p.ink)
+                        if !l.online { studio_text(mut v, "offline", "Offline", 11.0, ui.FACE_MEDIUM, p.warn) }
+                        if l.online || selected {
+                            let label = if ref { "Reference" } else if selected { "Selected" } else { "Select" }
+                            studio_button(mut v, p, "pick", label, selected, .ToggleGangPick { id: l.id.clone() })
+                        }
+                    })
+                }
+            })
+        })
+        v.row("mode", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            studio_button(mut v, p, "offset", "Offset", !s.gang_mirror, .SetGangMode { mirror: false })
+            studio_button(mut v, p, "mirror", "Mirror", s.gang_mirror, .SetGangMode { mirror: true })
+            let desc = if s.gang_mirror { "Match the reference light" } else { "Keep brightness differences" }
+            studio_text(mut v, "desc", desc, 11.0, ui.FACE_REGULAR, p.muted)
+        })
+        sheet_actions(mut v, p, "Create Gang", .CreateGang)
+    })
+}
+
+fn scenes_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    studio_sheet(mut v, p, "scenes_sheet", "Saved scenes", 440.0, |mut v| {
+        if s.desk.scenes.is_empty() {
+            studio_text(mut v, "empty", "No scenes saved yet.", 12.0, ui.FACE_REGULAR, p.muted)
+        }
+        for i in 0..s.desk.scenes.len() {
+            let name = s.desk.scenes[i]
+            v.row("scene_${i}", ui.Box { h: .Hug, w: .Fill, gap: 10.0, align: .Center }, |mut v| {
+                for preview in s.desk.scene_previews {
+                    if preview.name == name {
+                        v.canvas_static("swatch", ui.Size { w: 42.0, h: 18.0 }, |mut c| {
+                            paint_swatch_bar(mut c, 42.0, 18.0, preview.swatches.clone(), p)
+                        })
+                        break
+                    }
+                }
+                let st = v.style(ui.Style { font: label_font(name, 12.5, ui.FACE_MEDIUM), color: .Some(p.ink) })
+                v.text_box("name", name, .Fill, .Hug, st)
+                studio_button(mut v, p, "delete", "Delete…", false, .AskDelete { name: name.clone() })
+                studio_button(mut v, p, "apply", "Apply", false, .ApplyScene { name: name.clone() })
+            })
+        }
+    })
+}
+
+fn delete_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    studio_sheet(mut v, p, "delete_sheet", "Delete scene?", 384.0, |mut v| {
+        let st = v.style(ui.Style { font: label_font(s.delete_name, 13.0, ui.FACE_MEDIUM), color: .Some(p.ink) })
+        v.text_box("name", "“${s.delete_name}”", .Fill, .Hug, st)
+        studio_text(mut v, "warning", "This permanently removes the saved scene.", 12.0, ui.FACE_REGULAR, p.muted)
+        let danger = p
+        danger.accent_ink = p.danger
+        danger.accent_soft = tint_over(p.deck, p.danger, 0.10)
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+            studio_button(mut v, p, "cancel", "Cancel", false, .ClosePanel)
+            studio_button(mut v, danger, "delete", "Delete Scene", true, .ConfirmDelete)
+        })
+    })
+}

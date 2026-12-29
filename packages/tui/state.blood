@@ -16,6 +16,7 @@ pub enum ConnStatus {
 pub enum Modal {
     None,
     Scenes,
+    Compare,
     Hand,
     Gang,
     AddDevice,
@@ -29,6 +30,7 @@ pub const HAND_TITLES: [str; 5] = ["Tungsten", "Fade", "Soft Switch", "In Turn",
 pub struct CliOptions {
     pub socket: Option<str> = .None,
     pub demo: bool = false,
+    pub no_images: bool = false,
     pub help: bool = false,
     pub version: bool = false,
     pub error: Option<str> = .None
@@ -52,6 +54,9 @@ pub struct AppState {
     pub filter_input: tui.TextInputState,
     pub modal: Modal,
     pub modal_cursor: u64,
+    pub comparison: Comparison = Comparison {},
+    pub pixels: bool = false,
+    pub cell_preview: bool = true,
     pub scene_input: tui.TextInputState,
     pub add_addr: tui.TextInputState,
     pub add_name: tui.TextInputState,
@@ -85,6 +90,9 @@ pub enum Msg {
     Unlink,
     ToggleStudio,
     OpenScenes,
+    OpenCompare,
+    CompareScene { pub delta: i64 },
+    CompareLight { pub id: str },
     OpenHand,
     OpenGang,
     OpenAddDevice,
@@ -144,7 +152,7 @@ pub fn AppState.empty(desk: gaffer.ipc.DeskSnapshot, status: ConnStatus) -> AppS
         selected_id: first_id,
         solo_trim: false,
         show_inspector: true,
-        blackout_active: false,
+        blackout_active: desk.blackout,
         blackout_ids: [],
         confirmed: confirmed,
         filter: "",
@@ -174,6 +182,8 @@ pub fn parse_args(args: Vec<str>) -> CliOptions {
         let a: str = args[i]
         if a == "--demo" {
             opts.demo = true
+        } else if a == "--no-images" {
+            opts.no_images = true
         } else if a == "--help" || a == "-h" {
             opts.help = true
         } else if a == "--version" || a == "-V" {
@@ -547,7 +557,8 @@ pub fn anchor_selection(mut state: AppState) {
     clamp_selection(mut state)
 }
 
-/// The last confirmed brightness for a light when local optimistic state differs.
+/// The daemon's last desired brightness before a local optimistic edit.
+/// Only LightView.reported contains hardware feedback.
 pub fn confirmed_brightness(state: AppState, id: str) -> Option<u8> {
     for i in 0..state.confirmed.len() {
         if state.confirmed[i].0 == id {
@@ -880,6 +891,11 @@ priv fn begin_set_kelvin(mut state: AppState, kelvin: u16) -> tui.Action {
 }
 
 priv fn begin_blackout(mut state: AppState) -> tui.Action {
+    if state.status is .Connected && state.desk.protocol_version >= 2u32 {
+        state.pending_cmds.push(.SetBlackout { on: !state.desk.blackout })
+        return .Redraw
+    }
+    if state.status is .Reconnecting { return .Redraw }
     if state.blackout_active {
         let saved: Vec<str> = state.blackout_ids.clone()
         for i in 0..state.desk.lights.len() {
@@ -1402,6 +1418,9 @@ priv fn handle_filter_key(mut state: AppState, code: u32, mods: u8) -> tui.Actio
 }
 
 priv fn handle_scenes_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_TAB {
+        return open_compare(mut state)
+    }
     if code == terminal.KEY_ESCAPE {
         state.modal = .None
         return .Redraw
@@ -1549,6 +1568,21 @@ priv fn handle_help_key(mut state: AppState, code: u32, mods: u8) -> tui.Action 
 
 /// Apply one message: updates local state optimistically and queues any outbound request.
 pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
+    // A previous frame can still deliver a widget activation. Only review
+    // controls and worker updates may pass while the desk is read-only.
+    if state.modal is .Compare {
+        match msg {
+            .Key { .. } | .DeskSnapshot { .. } | .Connected | .Disconnected { .. }
+                | .Toast { .. } | .CommandFailed { .. } => (),
+            .CompareScene { delta } => return step_scene(mut state, delta),
+            .CompareLight { id } => {
+                state.comparison.light = id.clone()
+                return .Redraw
+            },
+            .CloseModal => return close_compare(mut state),
+            _ => return .None
+        }
+    }
     state.toast_error = false
     match move msg {
         .Key { code, mods } => {
@@ -1558,6 +1592,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
                 return .Quit
             }
             match state.modal {
+                .Compare => return compare_key(mut state, code, m),
                 .Scenes => return handle_scenes_key(mut state, code, m),
                 .Hand => return handle_hand_key(mut state, code, m),
                 .Gang => return handle_gang_key(mut state, code, m),
@@ -1602,6 +1637,10 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
                 _ if c == 'i' || c == 'I' => begin_identify(mut state),
                 _ if c == 'u' || c == 'U' => begin_undo(mut state),
                 _ if c == 'B' => begin_blackout(mut state),
+                _ if c == 'X' && state.status is .Connected && state.desk.output_active() => {
+                    state.pending_cmds.push(.ResetOutput)
+                    .Redraw
+                },
                 _ if c == 'a' => begin_toggle_solo(mut state),
                 _ if c == 'A' => {
                     state.modal = .AddDevice
@@ -1611,6 +1650,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
                     .Redraw
                 },
                 _ if c == 'r' || c == 'R' => begin_rescan(mut state),
+                _ if c == 'v' || c == 'V' => open_compare(mut state),
                 _ if c == 'q' || c == 'Q' => {
                     state.quit = true
                     .Quit
@@ -1675,6 +1715,8 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         .ToggleLinkMode => begin_toggle_gang_mode(mut state),
         .Unlink => begin_unlink(mut state),
         .ToggleStudio => begin_toggle_studio(mut state),
+        .OpenCompare => open_compare(mut state),
+        .CompareScene { .. } | .CompareLight { .. } => .None,
         .OpenScenes => {
             state.modal = .Scenes
             state.modal_cursor = 0
@@ -1727,8 +1769,19 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         },
         .AddSubmit => begin_add_submit(mut state),
         .DeskSnapshot { desk } => {
+            // Command replies and subscription updates arrive on separate workers.
+            if state.status is .Connected && desk.pid == state.desk.pid && desk.revision < state.desk.revision {
+                return .None
+            }
+            if !(state.status is .Demo) && (desk.protocol_version >= 2u32 || desk.pid != state.desk.pid) {
+                state.blackout_active = desk.blackout
+                state.blackout_ids.clear()
+            }
             let had_lights: bool = state.desk.lights.len() > 0
             let incoming: u64 = desk.lights.len()
+            if state.modal is .Compare {
+                compare_snapshot(mut state, desk)
+            }
             state.desk = desk
             let confirmed: Vec<(str, gaffer.core.state.LightState)> = []
             for i in 0..state.desk.lights.len() {
