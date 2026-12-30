@@ -20,7 +20,7 @@ APPBUNDLE   ?= build/Gaffer.app
 
 BINS = gafferd gaffer gaffer-tui gaffer-gui gaffer-mcp gaffer-sim
 
-.PHONY: all build test check lint e2e hooks install uninstall \
+.PHONY: all build test test-drivers check lint e2e hooks install uninstall \
 	install-user uninstall-user macos-app install-macos uninstall-macos clean
 
 all: build
@@ -43,8 +43,11 @@ lint:
 test:
 	$(BLOOD) test
 
+test-drivers:
+	$(BLOOD) test packages/tools/new_driver_tests.blood packages/core/accessory_tests.blood packages/daemon/driver_tests.blood packages/daemon/*_driver_tests.blood
+
 e2e: build
-	python3 scripts/e2e.py $(ARTIFACTDIR)
+	$(BLOOD) run gaffer.tools.e2e.main -- "$(ARTIFACTDIR)"
 
 hooks:
 	git config core.hooksPath .githooks

@@ -1,0 +1,242 @@
+// Run against the packaged executables. Each phase owns its children, config
+// and Unix socket. Keep checks fallible so a failed check still runs defers.
+namespace gaffer.tools.e2e
+
+struct Failure { message: str }
+
+fn expect(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+fn passed(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("ok: $message\n")?
+}
+
+@derive(std.Json)
+struct Device {
+    name: str,
+    addr: str,
+    port: u16
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    devices: Vec<Device>
+}
+
+struct Rig {
+    bin: str,
+    home: str,
+    socket: str,
+    config: str,
+    devices: Vec<Device> = []
+}
+
+// No inherited service, configuration, terminal, or discovery settings.
+// If the daemon dies, clients must fail instead of launching another one.
+fn Rig.environment(r: Rig) -> Vec<(str, str)> {
+    [
+        ("HOME", r.home.clone()), ("GAFFER_SOCKET", r.socket.clone()),
+        ("GAFFER_CONFIG", r.config.clone()), ("GAFFER_NO_DBUS", "1"),
+        ("GAFFERD_BIN", "${r.home}/autostart-disabled")
+    ]
+}
+
+fn Rig.command(r: Rig, program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("${r.bin}/$program")
+    cmd.args = args.clone()
+    let env: Vec<str> = []
+    for pair in r.environment() { env.push("${pair.0}=${pair.1}") }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = 15_000_000_000
+    cmd
+}
+
+fn Rig.start(r: Rig, program: str, args: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = r.command(program, args)
+    cmd.timeout_ns = 0
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Inherit
+    if program == "gafferd" && !args.contains("--diagnose-litra-glow") { opts.stdout = .Null }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+fn Rig.invoke(r: Rig, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["--socket", r.socket.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    std.sys.Process.run_status(r.command("gaffer", argv))?
+}
+
+fn Rig.cli(r: Rig, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let out = r.invoke(args)?
+    if out.status != (.Code { code: 0 }) {
+        fail Failure { message: "gaffer ${std.text.join(args, " ")}: $out" }
+    }
+    out.stdout
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Row {
+    name: str,
+    on: bool,
+    online: bool,
+    group: bool,
+    brightness: u8,
+    kelvin: u16,
+    color_mode: str,
+    hue: u16,
+    saturation: u8,
+    blackout: bool = false,
+    master_scale: u8 = 100,
+    solo_id: str = ""
+}
+
+fn Rig.list(r: Rig) -> Vec<Row> needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad, Failure } {
+    std.json.decode<Vec<Row>>(r.cli(["list", "--json"])?)?
+}
+
+fn lamp(rows: Vec<Row>, name: str) -> Row fails { Failure } {
+    for row in rows {
+        if row.name == "Elgato $name" { return row.clone() }
+    }
+    fail Failure { message: "missing Elgato $name in list --json" }
+}
+
+fn Rig.port(r: Rig, name: str) -> u16 fails { Failure } {
+    for device in r.devices {
+        if device.name == "Elgato $name" { return device.port }
+    }
+    fail Failure { message: "missing Elgato $name in simulator manifest" }
+}
+
+fn http(port: u16, method: str, path: str, body: str = "") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let response = try {
+        gafferd.http_request("127.0.0.1", port, method, path, body)?
+    } catch {
+        e => fail Failure { message: "$method $path on $port: ${e.message()}" }
+    }
+    expect(response.status == 200, "$method $path on $port: HTTP ${response.status}")?
+    response.body
+}
+
+// The simulator prints --json only after binding all the listeners. Never
+// point the daemon at a port that another process might already have taken.
+priv fn ready(mut sim: std.sys.IoChild, base: u16) -> Vec<Device>
+    needs { std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Failure } {
+    let bytes = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        expect(now < end && bytes.len() < 65536, "timed out waiting for the simulator manifest")?
+        let n = sim.read_stdout_within(mut bytes, end - now)?
+        expect(n > 0, "simulator exited before binding its ports")?
+        if bytes.view_of()[bytes.len() - 1] == '\n' { break }
+    }
+    let manifest = std.json.decode<Manifest>(std.text.from_utf8_lossy(bytes.view_of()))?
+    expect(manifest.devices.len() == 5, "expected five simulated lights")?
+    for i in 0..manifest.devices.len() {
+        let d = manifest.devices[i]
+        expect(d.addr == "127.0.0.1" && d.port == base + i.to_u16(), "unexpected simulator endpoint")?
+    }
+    manifest.devices
+}
+
+fn wait_online(r: Rig, mut daemon: std.sys.IoChild, expected: u64 = 5)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Failure } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        expect(daemon.try_wait()?.is_none(), "gafferd exited during startup")?
+        if std.sys.Fs.exists(r.socket)? {
+            let result = r.invoke(["list", "--json"])?
+            if result.status is .Code { code: 0 } {
+                let rows = std.json.decode<Vec<Row>>(result.stdout)?
+                let count = 0u64
+                for row in rows {
+                    if !row.group && row.online { count += 1 }
+                }
+                if count == expected {
+                    // The state and the accessory name arrive in separate replies.
+                    let named = true
+                    for d in r.devices {
+                        if !rows.any({ row => row.online && row.name == d.name }) { named = false }
+                    }
+                    if named { return }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail Failure { message: "$expected simulated lights did not come online at ${r.socket}" }
+}
+
+priv fn phase(bin: str, discovery: bool) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    std.sys.Stdio, pty.PtySys, std.os.Libc
+} fails { Failure, std.sys.IoError, std.json.Bad, gaffer.ipc.IpcError, std.Malformed } {
+    // Stay below the Darwin sockaddr_un limit even with a long $TMPDIR.
+    let dir = std.r#test.TempDir.new_in("/tmp", "gaffer-e2e")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let r = Rig { bin: bin.clone(), home: dir.path(), socket: dir.join("s")?, config: dir.join("config.toml")? }
+    let base: u16 = if discovery { 29223 } else { 29123 }
+    let args: Vec<str> = ["--base-port", "$base", "--latency-ms", "5", "--json", "--log", dir.join("sim.jsonl")?]
+    let daemon_args: Vec<str> = ["--socket", r.socket.clone(), "--config", r.config.clone()]
+    if discovery {
+        args.push("--multicast")
+        args.push("--mdns-port")
+        args.push("25353")
+        daemon_args.push("--mdns-port")
+        daemon_args.push("25353")
+    } else {
+        args.push("--no-mdns")
+        daemon_args.push("--no-mdns")
+    }
+    let sim = r.start("gaffer-sim", args)?
+    defer std.sys.IoChild.abort(move sim)
+    r.devices = ready(mut sim, base)?
+    if !discovery {
+        for d in r.devices {
+            daemon_args.push("--device")
+            daemon_args.push("127.0.0.1:${d.port}")
+        }
+    }
+    let daemon = r.start("gafferd", daemon_args)?
+    defer std.sys.IoChild.abort(move daemon)
+    wait_online(r, mut daemon)?
+    if !discovery { controls(r)? }
+    let _ = r.cli(["daemon", "stop"])?
+    expect(daemon.wait_within(5_000_000_000)? == .Some(.Code { code: 0 }), "daemon did not stop cleanly")?
+    expect(!std.sys.Fs.exists(r.socket)?, "daemon left its socket behind")?
+    if discovery {
+        passed("multicast mDNS discovery on UDP 25353")?
+    } else {
+        let config = std.sys.Fs.read_text(r.config)?
+        expect(config.contains("studio-cam") && config.contains("tungsten = true"), "config was not saved")?
+        passed("daemon shutdown and persistence")?
+        mixed_drivers(bin, r.port("Key Light Left")?)?
+        glow_desk(bin, r.port("Key Light Left")?)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let bin = std.sys.Env.arg(0) ?? "build/release"
+        let error: str = try {
+            phase(bin, false)?
+            phase(bin, true)?
+            std.sys.Stdio.write_out("ALL 20 E2E CHECKS PASSED\n")?
+            return 0
+        } catch {
+            Failure { message } => message,
+            std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+            std.json.Bad { at, field, expected, .. } => "JSON at byte $at ($field): expected $expected",
+            std.Malformed { .. } => "invalid UTF-8 in config",
+            e => e.message()
+        }
+        std.sys.Stdio.eprintln("e2e: $error")
+        1
+    }
+}

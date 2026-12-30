@@ -1,0 +1,119 @@
+// Independent peer for the fictional panel. Read exact bytes delivered over
+// the local socket, never a copy of the daemon's intended or sent state.
+namespace gaffer.tools.e2e
+
+priv fn panel_frame(listener: std.os.Fd, expected: Vec<u8>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let end = std.sys.Clock.now() + 4_000_000_000
+    while std.sys.Clock.now() < end {
+        let fd = try {
+            std.sys.Unix.accept(listener)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            },
+            e => fail e
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let rx = std.bytes.Bytes.new()
+        loop {
+            expect(std.sys.Clock.now() < end, "panel connection did not close")?
+            let n = try {
+                std.sys.Net.recv_upto(fd, mut rx, 5)?
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                },
+                e => fail e
+            }
+            if n == 0 { break }
+            expect(rx.len() <= 4, "oversized panel frame")?
+        }
+        let frame = rx.into_vec()
+        if frame != expected && frame == [0, 0, 0, 0] { continue }
+        expect(frame == expected, "panel expected $expected, received $frame")?
+        return
+    }
+    fail Failure { message: "timed out waiting for panel frame $expected" }
+}
+
+fn mixed_drivers(bin: str, port: u16) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError, Failure, gaffer.ipc.IpcError, std.json.Bad } {
+    let dir = std.r#test.TempDir.new_in("/tmp", "gaffer-mixed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("panel")?
+    let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let rig = Rig {
+        bin: bin.clone(), home: dir.path(), socket: dir.join("desk")?, config: dir.join("config.toml")?,
+        devices: [Device { name: "Elgato Key Light Left", addr: "127.0.0.1", port }]
+    }
+    let daemon = rig.start("gafferd", ["--no-mdns", "--device", "127.0.0.1:$port", "--sim-panel", "A=$path"])?
+    defer std.sys.IoChild.abort(move daemon)
+    wait_online(rig, mut daemon, 2)?
+    panel_frame(listener, [0, 0, 0, 0])?
+    let peer = Peer.connect(rig.socket)?
+    defer Peer.close(move peer)
+    let _ = rig.cli(["on", "all", "75%", "4200k"])?
+    panel_frame(listener, [0x10, 1, 75, 42])?
+    expect_output(rig, "Key Light Left", true, 75)?
+    let _ = peer.call(.SetOutput { scale: 50, solo: "" })?
+    panel_frame(listener, [0x10, 1, 38, 42])?
+    expect_output(rig, "Key Light Left", true, 38)?
+    let _ = peer.call(.SetBlackout { on: true })?
+    panel_frame(listener, [0x10, 0, 75, 42])?
+    expect_output(rig, "Key Light Left", false, 75)?
+    let _ = peer.call(.ResetOutput)?
+    panel_frame(listener, [0x10, 1, 75, 42])?
+    expect_output(rig, "Key Light Left", true, 75)?
+    let .Light { light } = peer.call(.GetLight { selector: "SIMPANELA" })? else {
+        fail Failure { message: "missing simulated panel" }
+    }
+    expect(light.online && light.reported.is_none() && light.state.brightness == 75
+        && light.address.is_empty() && light.last_error.is_empty(), "panel state or privacy mismatch")?
+
+    let _ = peer.call(.SaveSceneOnline { name: "Pair", update: false })?
+    let _ = rig.cli(["on", "all", "25%", "6100k"])?
+    panel_frame(listener, [0x10, 1, 25, 56])?
+    expect_output(rig, "Key Light Left", true, 25)?
+    let .Desk { desk } = peer.call(.ApplySceneOnline { name: "Pair" })? else {
+        fail Failure { message: "missing mixed scene snapshot" }
+    }
+    expect(desk.online_count == 2 && desk.group.reported.is_none(), "mixed group claimed a confirmed level")?
+    panel_frame(listener, [0x10, 1, 75, 42])?
+    expect_output(rig, "Key Light Left", true, 75)?
+
+    // Remove only this private listener's name. All three probes must fail
+    // before the desk marks it offline. Blackout must still reach Elgato.
+    std.sys.Fs.remove(path)?
+    for _ in 0..3u64 { let _ = peer.call(.Refresh { selector: "SIMPANELA" })? }
+    let end = std.sys.Clock.now() + 4_000_000_000
+    loop {
+        let .Light { light: current } = peer.call(.GetLight { selector: "SIMPANELA" })? else {
+            fail Failure { message: "offline panel disappeared" }
+        }
+        if !current.online { break }
+        expect(std.sys.Clock.now() < end, "unreachable panel stayed online")?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let _ = peer.call(.SetBlackout { on: true })?
+    expect_output(rig, "Key Light Left", false, 75)?
+    let replacement = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    defer std.sys.Net.close_quiet(move replacement)
+    std.sys.Net.set_nonblocking(replacement, true)?
+    let _ = peer.call(.Refresh { selector: "SIMPANELA" })?
+    panel_frame(replacement, [0, 0, 0, 0])?
+    panel_frame(replacement, [0x10, 0, 75, 42])?
+    let _ = peer.call(.ResetOutput)?
+    panel_frame(replacement, [0x10, 1, 75, 42])?
+    expect_output(rig, "Key Light Left", true, 75)?
+    let _ = rig.cli(["daemon", "stop"])?
+    expect(daemon.wait_within(5_000_000_000)? == .Some(.Code { code: 0 }), "mixed desk did not stop")?
+    expect(!std.sys.Fs.exists(rig.socket)?, "mixed desk left a socket behind")?
+    passed("Elgato and write-only binary panel on one desk")?
+}

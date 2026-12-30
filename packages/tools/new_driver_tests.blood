@@ -1,0 +1,25 @@
+namespace gaffer.tools.driver
+
+test "driver names are safe file and function prefixes" {
+    let longest = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
+    assert valid_name(longest) && valid_name("a") && valid_name("acme_2_mk3")
+    for bad in ["", "_a", "a_", "a__b", "a-b", "../panel", "a/b", "é", "Panel", "1a", "${longest}a"] {
+        assert !valid_name(bad)
+    }
+}
+
+test "driver generator renames the example and never replaces a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/drivers")?
+        let sample = "example_encode example_decode driver: example writes"
+        std.sys.write_text("/drivers/example_driver_tests.blood", sample)?
+        let path = generate("/drivers", "acme_2")?
+        assert path == "/drivers/acme_2_driver_tests.blood"
+        assert std.sys.Fs.read_text(path)? == "acme_2_encode acme_2_decode driver: acme_2 writes"
+        std.sys.write_text(path, "work in progress")?
+        let duplicate: Option<str> = try generate("/drivers", "acme_2")
+        assert duplicate.is_none()
+        assert std.sys.Fs.read_text(path)? == "work in progress"
+        assert std.sys.Fs.read_text("/drivers/example_driver_tests.blood")? == sample
+    }
+}

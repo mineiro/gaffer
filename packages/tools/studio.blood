@@ -1,0 +1,160 @@
+namespace gaffer.tools.e2e
+
+// Keep both connections open while testing the command and event streams.
+// Use the shared wire types and framing with a deadline for each reply.
+struct Peer {
+    fd: std.os.Fd,
+    rx: gaffer.ipc.LineBuffer,
+    id: u64 = 0
+}
+
+fn Peer.connect(path: str) -> Peer needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    Peer { fd, rx: gaffer.ipc.LineBuffer.new() }
+}
+
+fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Peer.line(mut p: Peer, end: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { gaffer.ipc.IpcError, Failure } {
+    while std.sys.Clock.now() < end {
+        if gaffer.ipc.try_recv_line(p.fd, mut p.rx)? is .Some(line) { return line }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail Failure { message: "no IPC reply or event within four seconds" }
+}
+
+fn Peer.call(mut p: Peer, move request: gaffer.ipc.Request) -> gaffer.ipc.ResponsePayload
+    needs { std.sys.Net, std.sys.Clock } fails { gaffer.ipc.IpcError, std.json.Bad, Failure } {
+    p.id += 1
+    gaffer.ipc.send_json(p.fd, gaffer.ipc.RequestEnvelope { id: p.id, req: request })?
+    let reply = std.json.decode<gaffer.ipc.ResponseEnvelope>(p.line(std.sys.Clock.now() + 4_000_000_000)?)?
+    expect(reply.ok && reply.id == p.id, "IPC request ${p.id} failed: ${reply.error}")?
+    reply.payload
+}
+
+priv fn Peer.snapshot(mut p: Peer, revision: u64) -> gaffer.ipc.DeskSnapshot
+    needs { std.sys.Net, std.sys.Clock } fails { gaffer.ipc.IpcError, std.json.Bad, Failure } {
+    let end = std.sys.Clock.now() + 4_000_000_000
+    loop {
+        let event = std.json.decode<gaffer.ipc.Event>(p.line(end)?)?
+        let .Snapshot { desk } = event else { fail Failure { message: "expected Snapshot" } }
+        if desk.revision >= revision { return desk }
+    }
+}
+
+priv fn light(desk: gaffer.ipc.DeskSnapshot, side: str) -> gaffer.ipc.LightView fails { Failure } {
+    for lamp in desk.lights {
+        if lamp.name == "Elgato Key Light $side" { return lamp.clone() }
+    }
+    fail Failure { message: "missing $side in desk" }
+}
+
+priv struct Step {
+    request: gaffer.ipc.Request,
+    scale: u8 = 50,
+    solo: str = "",
+    blackout: bool = false
+}
+
+fn studio(r: Rig) needs {
+    std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError, std.json.Bad, gaffer.ipc.IpcError, Failure } {
+    let commands = Peer.connect(r.socket)?
+    defer Peer.close(move commands)
+    let events = Peer.connect(r.socket)?
+    defer Peer.close(move events)
+    let .Subscribed { desk } = events.call(.Subscribe)? else { fail Failure { message: "subscribe failed" } }
+    expect(desk.protocol_version >= 2, "Studio requires IPC v2")?
+    let left = light(desk, "Left")?.id
+    let steps: Vec<Step> = [
+        Step { request: .SetOutput { scale: 50, solo: "" } },
+        Step { request: .SetOutput { scale: 50, solo: left.clone() }, solo: left.clone() },
+        Step { request: .SetBlackout { on: true }, solo: left.clone(), blackout: true },
+        Step { request: .Back, solo: left.clone() },
+        Step { request: .Redo, solo: left.clone(), blackout: true },
+        Step { request: .SetBlackout { on: false }, solo: left.clone() },
+        Step { request: .SetOutput { scale: 100, solo: "" }, scale: 100 }
+    ]
+    for step in steps {
+        let result = commands.call(step.request.clone())?
+        let revision = match result {
+            .Desk { desk: updated } => updated.revision,
+            .BackResult { desk: updated, moved } if moved => updated.revision,
+            _ => fail Failure { message: "unexpected response to ${step.request}" }
+        }
+        let seen = events.snapshot(revision)?
+        expect(seen.master_scale == step.scale && seen.solo_id == step.solo && seen.blackout == step.blackout,
+            "wrong subscription output after ${step.request}")?
+        expect(light(seen, "Left")?.state.brightness == 55 && light(seen, "Right")?.state.brightness == 30,
+            "live output changed the saved faders")?
+        let full = step.blackout || step.scale == 100
+        expect_output(r, "Key Light Left", !step.blackout, if full { 55 } else { 28 })?
+        expect_output(r, "Key Light Right", !step.blackout && step.solo.is_empty(), if full { 30 } else { 15 })?
+        if step.blackout {
+            expect(r.cli(["output"])?.contains("Blackout"), "missing blackout status")?
+            expect(r.cli(["list"])?.contains("Master 50%"), "missing master status")?
+            let rows = std.json.decode<Vec<Row>>(r.cli(["watch", "--once", "--json"])?)?
+            expect(!rows.is_empty(), "empty watch output")?
+            let group = rows[rows.len() - 1]
+            expect(group.group && group.blackout && group.solo_id == left && group.master_scale == 50, "watch output")?
+        }
+    }
+    let _ = commands.call(.SetOutput { scale: 40, solo: left.clone() })?
+    let _ = commands.call(.SetBlackout { on: true })?
+    expect(r.cli(["output", "reset"])?.trim() == "Master 100%", "output reset failed")?
+    expect_output(r, "Key Light Left", true, 55)?
+    expect_output(r, "Key Light Right", true, 30)?
+    passed("Master, Solo, Blackout, undo, redo, subscription and reset")?
+
+    let _ = commands.call(.SaveSceneOnline { name: "studio-online", update: false })?
+    let _ = commands.call(.SetBrightnessAlone { id: left, brightness: 68 })?
+    expect_output(r, "Key Light Left", true, 68)?
+    expect_output(r, "Key Light Right", true, 30)?
+    let _ = commands.call(.ApplySceneOnline { name: "studio-online" })?
+    expect_output(r, "Key Light Left", true, 55)?
+    let _ = commands.call(.SaveSceneOnline { name: "studio-online", update: true })?
+    let _ = commands.call(.DeleteScene { name: "studio-online" })?
+    passed("online scene save, recall, update and delete")?
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct Counters {
+    writes: u64,
+    identifies: u64
+}
+
+// Exclude refresh telemetry and revision churn from the read-only comparison.
+@derive(Eq)
+struct Snapshot {
+    states: Vec<(str, gaffer.core.state.LightState)>,
+    output: (u8, str, bool),
+    links: Vec<gaffer.ipc.GangView>,
+    scenes: Vec<gaffer.ipc.ScenePreview>,
+    counters: Vec<Counters>,
+    config: Vec<u8>
+}
+
+fn snapshot(r: Rig) -> Snapshot needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, gaffer.ipc.IpcError, Failure } {
+    let peer = Peer.connect(r.socket)?
+    defer Peer.close(move peer)
+    let .Desk { desk } = peer.call(.GetDesk { include_hidden: true })? else {
+        fail Failure { message: "expected desk for comparison" }
+    }
+    let states: Vec<(str, gaffer.core.state.LightState)> = []
+    for d in desk.lights { states.push((d.id.clone(), d.state)) }
+    let counters: Vec<Counters> = []
+    for d in r.devices {
+        counters.push(std.json.decode<Counters>(http(d.port, "GET", "/_sim/stats")?)?)
+    }
+    Snapshot {
+        states, output: (desk.master_scale, desk.solo_id, desk.blackout), links: desk.links,
+        scenes: desk.scene_previews, counters, config: std.sys.Fs.read(r.config)?
+    }
+}

@@ -1,0 +1,111 @@
+// A private pseudo-terminal exercises both graphics negotiation and the
+// text fallback, independently of the terminal running make.
+namespace gaffer.tools.e2e
+
+priv fn open_tui(r: Rig, graphics: bool) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    let env = r.environment()
+    if graphics {
+        env.push(("TERM", "xterm-kitty"))
+        env.push(("TERM_PROGRAM", "kitty"))
+        env.push(("COLORTERM", "truecolor"))
+    } else {
+        env.push(("TERM", "xterm-256color"))
+    }
+    let options = pty.SpawnOptions {
+        env: .Clear(env),
+        size: pty.WinSize { rows: 24, cols: 80, xpixel: 800, ypixel: 480 }
+    }
+    pty.Pty.spawn("${r.bin}/gaffer-tui", ["--socket", r.socket.clone()], options)?
+}
+
+priv fn until(mut p: pty.Pty, marker: str, count: u64 = 1) -> str
+    needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let bytes = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end || bytes.len() > 4_194_304 { break }
+        let n = try {
+            p.read_within(mut bytes, std.time.nanos(end - now))?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break,
+            e => fail e
+        }
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if text.count(marker) >= count { return text }
+    }
+    fail Failure { message: "TUI: expected $count × ${std.json.encode(marker)} after ${bytes.len()} bytes" }
+}
+
+priv fn probe_id(text: str) -> str fails { Failure } {
+    let prefix = "\x1b_Ga=q,i="
+    let start = text.find(prefix) ?? fail Failure { message: "missing Kitty probe" }
+    let from = start + prefix.len()
+    let end = text.find_from(",", from) ?? fail Failure { message: "incomplete Kitty probe" }
+    let id = text[from..end].clone()
+    let value: Option<u64> = try std.num.parse_u64(id)
+    expect(value.is_some(), "invalid Kitty probe id")?
+    id
+}
+
+priv fn compare(mut p: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, Failure } {
+    let first = until(mut p, "\x1b[c")?
+    let id = probe_id(first)?
+    expect(!first.contains("a=T,"), "TUI uploaded an image before negotiation")?
+    p.write_all("\x1b_Gi=$id")?
+    p.write_all(";OK\x1b\\\x1b[?62;c")?
+    expect(until(mut p, "\x1b8")?.contains("a=T,"), "missing desk image")?
+
+    // A pasted block must not execute the live commands inside it.
+    p.write_all("\x1b[200~BXi q\x1b[201~v")?
+    let review = until(mut p, "\x1b8", 2)?
+    expect(review.contains("READ ONLY") && review.contains("Reported:"), "missing Compare status")?
+    expect(review.count("a=T,") == 2 && review.contains("test-look"), "missing Compare images or scene")?
+    p.write_all("\x1bOP\r BXi[ul")?
+    let other = until(mut p, "\x1b8")?
+    expect(other.contains("studio-cam") && other.count("a=T,") == 1, "wrong scene after recall key")?
+    p.write_all("w.")?
+    let wipe = until(mut p, "\x1b8", 2)?
+    expect(wipe.contains("55% split") && wipe.count("a=p,") == 2 && !wipe.contains("a=T,"),
+        "wipe should reposition the two existing images")?
+    p.write_all("jk\x1b")?
+    expect(until(mut p, "\x1b8")?.contains("DESK"), "Escape did not restore the desk")?
+}
+
+priv fn run_tui(r: Rig, graphics: bool) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, Failure } {
+    let p = open_tui(r, graphics)?
+    defer { let _ = pty.Pty.kill_and_close(move p) }
+    if graphics {
+        compare(mut p)?
+    } else {
+        let _ = until(mut p, "GAFFER")?
+    }
+    p.write_all("q")?
+    let exit = until(mut p, "\x1b[?1049l")?
+    if graphics { expect(exit.contains("a=d,d=I,"), "TUI did not delete its images")? }
+    let end = std.sys.Clock.now() + 4_000_000_000
+    while std.sys.Clock.now() < end {
+        if p.try_wait() is .Some(status) {
+            expect(status.is_success(), "TUI exited with $status")?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail Failure { message: "TUI did not exit after q" }
+}
+
+fn terminal(r: Rig) needs {
+    std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs,
+    std.sys.Unix, pty.PtySys, std.os.Libc
+} fails { Failure, std.sys.IoError, std.json.Bad, gaffer.ipc.IpcError } {
+    let _ = r.cli(["scene", "save", "test-look"])?
+    let before = snapshot(r)?
+    run_tui(r, true)?
+    expect(before == snapshot(r)?, "Compare changed the desk, scenes, simulator counters or config")?
+    passed("read-only TUI scene comparison with Kitty graphics")?
+    run_tui(r, false)?
+    passed("text TUI startup and exit")?
+}

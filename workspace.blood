@@ -8,6 +8,7 @@ Workspace {
         "packages/tui"
         "packages/gui"
         "packages/mcp"
+        "packages/tools"
     ]
     grants: [
         Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }

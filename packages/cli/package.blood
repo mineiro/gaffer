@@ -3,7 +3,7 @@ Package {
     version: "0.3.0"
     entry: "gaffer.cli.main"
     caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
-    test_caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process]
+    test_caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Process, .Scheduler]
     deps: [
         Dep { name: "gaffer.core" }
         Dep { name: "gaffer.ipc", caps: [.Env, .Fs, .Net, .Clock, .Process] }

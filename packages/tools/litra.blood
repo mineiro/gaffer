@@ -1,0 +1,177 @@
+// Independent USB report peer. The only transport here is a private Unix
+// socket. Each connection represents one open/close of a HID interface.
+namespace gaffer.tools.e2e
+
+@derive(Copy, Eq, Show)
+priv struct Glow {
+    on: bool,
+    lumens: u16,
+    kelvin: u16
+}
+
+priv fn glow_accept(listener: std.os.Fd) -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let end = std.sys.Clock.now() + 4_000_000_000
+    while std.sys.Clock.now() < end {
+        try {
+            return std.sys.Unix.accept(listener)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.millis(3)),
+            e => fail e
+        }
+    }
+    fail Failure { message: "no Glow transaction" }
+}
+
+priv fn glow_frame(fd: std.os.Fd, command: u8) -> u16
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let rx = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 2_000_000_000
+    while rx.len() < 20 {
+        expect(std.sys.Clock.now() < end, "incomplete Glow request")?
+        try {
+            let n = std.sys.Net.recv_upto(fd, mut rx, 20 - rx.len())?
+            expect(n != 0, "unexpected Glow disconnect")?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.millis(2)),
+            e => fail e
+        }
+    }
+    let packet = rx.into_vec()
+    expect(packet.slice(0, 4) == [0x11, 0xff, 4, command], "expected Glow command $command, got $packet")?
+    for i in 6..20u64 { expect(packet[i] == 0, "nonzero Glow padding")? }
+    packet[4].to_u16() * 256 + packet[5].to_u16()
+}
+
+priv fn Glow.answer(lamp: Glow, listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let fd = glow_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let power: u16 = if lamp.on { 256 } else { 0 }
+    for pair in [(1u8, power), (0x31, lamp.lumens), (0x81, lamp.kelvin)] {
+        expect(glow_frame(fd, pair.0)? == 0, "Glow GET had a payload")?
+        // An old setter acknowledgement must never count as a state report.
+        let reply: Vec<u8> = [0x11, 0xff, 4, 0x1c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        std.sys.Net.send(fd, reply)?
+        reply[3] = pair.0
+        reply[4] = (pair.1 / 256).to_u8()
+        reply[5] = (pair.1 % 256).to_u8()
+        std.sys.Net.send(fd, reply[0..5])?
+        std.sys.Clock.sleep(std.time.millis(3))
+        std.sys.Net.send(fd, reply[5..20])?
+    }
+}
+
+priv fn Glow.receive(mut lamp: Glow, listener: std.os.Fd, expected: Glow)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let fd = glow_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if !expected.on { expect(glow_frame(fd, 0x1c)? == 0, "Glow must switch off first")? }
+    lamp.lumens = glow_frame(fd, 0x4c)?
+    lamp.kelvin = glow_frame(fd, 0x9c)?
+    if expected.on { expect(glow_frame(fd, 0x1c)? == 256, "Glow must switch on last")? }
+    lamp.on = expected.on
+    expect(lamp == expected, "expected Glow $expected, received $lamp")?
+    lamp.answer(listener)?
+}
+
+priv fn glow_wait(mut peer: Peer, reported: Option<gaffer.core.state.LightState>, error: str = "") -> gaffer.ipc.LightView
+    needs { std.sys.Net, std.sys.Clock } fails { gaffer.ipc.IpcError, std.json.Bad, Failure } {
+    let end = std.sys.Clock.now() + 4_000_000_000
+    loop {
+        let .Light { light } = peer.call(.GetLight { selector: "SIMLITRAGLOW" })? else {
+            fail Failure { message: "missing simulated Glow" }
+        }
+        if !error.is_empty() && light.last_error == error { return light }
+        if error.is_empty() && light.online == reported.is_some() && light.reported == reported { return light }
+        expect(std.sys.Clock.now() < end, "wrong Glow feedback: ${light.reported}, ${light.last_error}")?
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn glow_desk(bin: str, port: u16) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError, Failure, std.json.Bad, gaffer.ipc.IpcError } {
+    let dir = std.r#test.TempDir.new_in("/tmp", "gaffer-glow")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("hid")?
+    let rig = Rig {
+        bin: bin.clone(), home: dir.path(), socket: dir.join("desk")?, config: dir.join("config.toml")?,
+        devices: [Device { name: "Elgato Key Light Left", addr: "127.0.0.1", port }]
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let lamp = Glow { on: false, lumens: 135, kelvin: 2700 }
+    let diagnostic = rig.start("gafferd", ["--diagnose-litra-glow", "--sim-litra-glow", path.clone()])?
+    defer std.sys.IoChild.abort(move diagnostic)
+    lamp.answer(listener)?
+    let output = std.bytes.Bytes.new()
+    let _ = diagnostic.read_stdout_within(mut output, 3_000_000_000)?
+    let text = std.text.from_utf8_lossy(output.view_of())
+    expect(diagnostic.wait_within(3_000_000_000)? == .Some(.Code { code: 0 }), "Glow diagnostic failed")?
+    expect(text.contains("simulator") && text.contains("on=false brightness=50% temperature=2700K")
+        && !text.contains(path) && !std.sys.Fs.exists(rig.socket)? && !std.sys.Fs.exists(rig.config)?,
+        "Glow diagnostic leaked data, started a daemon, or changed config")?
+    passed("read-only Glow diagnostic with fragmented reports and unrelated acknowledgements")?
+
+    let daemon = rig.start("gafferd", ["--no-mdns", "--device", "127.0.0.1:$port", "--sim-litra-glow", path.clone()])?
+    defer std.sys.IoChild.abort(move daemon)
+    lamp.answer(listener)?
+    wait_online(rig, mut daemon, 2)?
+    let peer = Peer.connect(rig.socket)?
+    defer Peer.close(move peer)
+    let initial = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(false, 50, 2700)))?
+    expect(initial.state.kelvin == 2900 && initial.address.is_empty() && initial.serial_number.is_empty(), "Glow identity or range")?
+    let _ = rig.cli(["on", "all", "60%", "7000k"])?
+    let mix = Glow { on: true, lumens: 158, kelvin: 6500 }
+    lamp.receive(listener, mix)?
+    expect_output(rig, "Key Light Left", true, 60)?
+    let _ = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 60, 6500)))?
+    let _ = peer.call(.SetOutput { scale: 50, solo: "" })?
+    lamp.receive(listener, Glow { lumens: 89, ..mix })?
+    expect_output(rig, "Key Light Left", true, 30)?
+    let dim = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 30, 6500)))?
+    expect(dim.state.brightness == 60, "Master changed the Glow fader")?
+    let _ = peer.call(.SetBlackout { on: true })?
+    lamp.receive(listener, Glow { on: false, ..mix })?
+    expect_output(rig, "Key Light Left", false, 60)?
+    let _ = peer.call(.ResetOutput)?
+    lamp.receive(listener, mix)?
+    let _ = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 60, 6500)))?
+    // Lose a write, then accept the daemon's retry without another edit.
+    std.sys.Fs.remove(path)?
+    let _ = rig.cli(["set", "glow", "40%"])?
+    let _ = glow_wait(mut peer, .None, "Glow simulator unavailable")?
+    let retry = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    defer std.sys.Net.close_quiet(move retry)
+    std.sys.Net.set_nonblocking(retry, true)?
+    lamp.receive(retry, Glow { lumens: 112, ..mix })?
+    let _ = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 40, 6500)))?
+    // Independent failures (duplicate refreshes while busy are coalesced).
+    std.sys.Fs.remove(path)?
+    let end = std.sys.Clock.now() + 4_000_000_000
+    loop {
+        let .Desk { desk } = peer.call(.Refresh { selector: "SIMLITRAGLOW" })? else {
+            fail Failure { message: "missing desk during Glow disconnect" }
+        }
+        if desk.online_count == 1 { break }
+        expect(std.sys.Clock.now() < end, "unplugged Glow stayed online")?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let _ = glow_wait(mut peer, .None)?
+    expect_output(rig, "Key Light Left", true, 60)?
+    let back = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    defer std.sys.Net.close_quiet(move back)
+    std.sys.Net.set_nonblocking(back, true)?
+    lamp = Glow { on: true, lumens: 227, kelvin: 5100 }
+    let _ = peer.call(.Refresh { selector: "SIMLITRAGLOW" })?
+    lamp.answer(back)?
+    let restored = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 90, 5100)))?
+    expect(restored.state.brightness == 90 && restored.last_error.is_empty(), "Glow missed an external edit")?
+    let _ = rig.cli(["daemon", "stop"])?
+    expect(daemon.wait_within(5_000_000_000)? == .Some(.Code { code: 0 }), "Glow desk did not stop")?
+    passed("Elgato and Litra Glow: output, confirmation, retry, disconnect and external change")?
+}

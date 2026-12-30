@@ -25,7 +25,7 @@ trap 'rm -rf "$archive" "$unpacked"' EXIT
 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$archive" \
     "https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-$host-release.zip"
 echo "$hash  $archive" | sha256sum -c - >/dev/null
-python3 -I -m zipfile -e "$archive" "$unpacked"
+unzip -q "$archive" 'include/*' 'lib/libwgpu_native.a' -d "$unpacked"
 mkdir -p "$dir/lib"
 cp -R "$unpacked/include" "$dir/"
 cp "$unpacked/lib/libwgpu_native.a" "$dir/lib/"

@@ -1411,192 +1411,99 @@ test "help is clean and completions cover shells" {
 // Mock Unix-socket daemon integration test
 // ---------------------------------------------------------------------------
 
-priv fn mock_daemon_script() -> str {
-    """
-import json
-import os
-import socket
-import sys
-
-sock_path = sys.argv[1]
-desk_path = sys.argv[2]
-with open(desk_path, "r", encoding="utf-8") as fh:
-    desk = json.load(fh)
-
-try:
-    os.unlink(sock_path)
-except FileNotFoundError:
-    pass
-
-server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-server.bind(sock_path)
-server.listen(16)
-print("ready", flush=True)
-
-def send(conn, req_id, payload, ok=True, error=None):
-    env = {
-        "id": req_id,
-        "ok": ok,
-        "payload": payload,
-        "error": error,
-    }
-    line = json.dumps(env, separators=(",", ":")) + "\\n"
-    conn.sendall(line.encode("utf-8"))
-
-while True:
-    conn, _ = server.accept()
-    data = b""
-    try:
-        while not data.endswith(b"\\n"):
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        if not data:
-            continue
-        req = json.loads(data.decode("utf-8"))
-        req_id = req["id"]
-        name = req["req"]
-        if isinstance(name, dict) and "GetDesk" in name:
-            send(conn, req_id, {"Desk": {"desk": desk}})
-        elif name == "GetVersion":
-            send(conn, req_id, {
-                "Version": {
-                    "version": "0.4.0",
-                    "build_id": "gitmock",
-                    "protocol_version": 1,
-                    "pid": 1234,
-                    "platform": "macos",
+priv fn mock_reply(mut desk: gaffer.ipc.DeskSnapshot, req: gaffer.ipc.RequestEnvelope) -> gaffer.ipc.ResponseEnvelope {
+    let payload: gaffer.ipc.ResponsePayload = match req.req {
+        .GetDesk { .. } => .Desk { desk: desk.clone() },
+        .GetVersion => .Version {
+            version: "0.4.0", build_id: "gitmock", protocol_version: 1, pid: 1234, platform: "macos"
+        },
+        .Subscribe => .Subscribed { desk: desk.clone() },
+        .ApplyPatch { selector, patch } => {
+            let sel = gaffer.core.selector.Selector.parse(selector)
+            let ids: Vec<str> = []
+            for light in mut desk.lights {
+                if sel.matches(light.id, light.name) {
+                    light.state = patch.apply(light.state)
+                    ids.push(light.id.clone())
                 }
-            })
-        elif name == "Subscribe":
-            send(conn, req_id, {"Subscribed": {"desk": desk}})
-        elif isinstance(name, dict) and "ApplyPatch" in name:
-            selector = name["ApplyPatch"]["selector"]
-            patch = name["ApplyPatch"]["patch"]
-            ids = []
-            for light in desk["lights"]:
-                if light.get("is_group"):
-                    continue
-                if selector == "all" or selector.lower() in light["name"].lower():
-                    ids.append(light["id"])
-                    state = light["state"]
-                    power = patch.get("power")
-                    if power == "On":
-                        state["on"] = True
-                    elif power == "Off":
-                        state["on"] = False
-                    elif power == "Toggle":
-                        state["on"] = not state["on"]
-                    brightness = patch.get("brightness")
-                    if brightness is not None:
-                        if "Set" in brightness:
-                            state["brightness"] = int(brightness["Set"]["value"])
-                        elif "By" in brightness:
-                            state["brightness"] = max(
-                                0, min(100, int(state["brightness"]) + int(brightness["By"]["delta"]))
-                            )
-            if desk["lights"]:
-                desk["group"]["state"]["brightness"] = desk["lights"][0]["state"]["brightness"]
-                desk["group"]["state"]["on"] = all(
-                    light["state"]["on"] for light in desk["lights"] if not light.get("is_group")
-                )
-            send(conn, req_id, {"Matched": {"ids": ids, "desk": desk}})
-        else:
-            send(conn, req_id, "Unit", ok=False, error="unsupported request")
-    finally:
-        conn.close()
-"""
+            }
+            // sample_desk has a single fixture.
+            desk.group.state = desk.lights[0].state
+            .Matched { ids, desk: desk.clone() }
+        },
+        _ => return gaffer.ipc.ResponseEnvelope.err(req.id, "unsupported request")
+    }
+    gaffer.ipc.ResponseEnvelope.ok(req.id, move payload)
+}
+
+priv fn serve_mock(listener: std.os.Fd) needs { std.sys.Net, std.sys.Unix } {
+    let desk = sample_desk()
+    loop {
+        // Cancelling the scoped task interrupts accept at the end of the test.
+        let conn = std.sys.Unix.accept(listener) ?? return
+        defer std.sys.Net.close_quiet(move conn)
+        let buffer = gaffer.ipc.LineBuffer.new()
+        let line = gaffer.ipc.recv_line_blocking(conn, mut buffer) ?? continue
+        let req = std.json.decode<gaffer.ipc.RequestEnvelope>(line) ?? continue
+        gaffer.ipc.send_json(conn, mock_reply(mut desk, req)) ?? continue
+    }
 }
 
 test "mock unix socket daemon serves list set version and watch once" {
-    provide { std.sys.Host } {
-        provide { std.sys.Stdio.Capture } {
-            let dir = std.r#test.TempDir.with_prefix("gaffer-cli")?
-            defer std.r#test.TempDir.close_quiet(move dir)
-            let pid: u32 = std.sys.Process.pid()
-            let sock_path: str = "/tmp/gaffer-cli-${pid}.sock"
-            let script_path: str = dir.join("mock.py")?
-            let desk_path: str = dir.join("desk.json")?
-            std.sys.write_text(script_path, mock_daemon_script())?
-            std.sys.write_text(desk_path, std.json.encode(sample_desk()))?
-
-            let argv: Vec<str> = []
-            argv.push("python3")
-            argv.push(script_path.clone())
-            argv.push(sock_path.clone())
-            argv.push(desk_path.clone())
-            let cmd = std.sys.argv_command(argv)
-            let opts = std.sys.SpawnOptions.piped()
-            opts.stdin = .Null
-            opts.stderr = .Null
-            let child = std.sys.spawn_io(cmd, opts)?
-            defer std.sys.IoChild.abort(move child)
-            let ready = std.bytes.Bytes.with_capacity(64)
-            let ready_n: u64 = std.sys.IoChild.read_stdout_within(mut child, mut ready, 5_000_000_000)?
-            let ready_text: str = std.text.from_utf8_lossy(ready.view_of())
-            assert ready_n > 0 && ready_text.contains("ready")
-            assert std.sys.Fs.exists(sock_path)?
-
-            // list --json
-            let list_args = parse_args(["--socket", sock_path.clone(), "list", "--json"])?
-            run_command(list_args.command, sock_path)?
-            let listed: str = std.sys.Stdio.Capture.stdout_text()?
-            assert valid_json(listed)
-            assert listed.contains("Desk Left")
-            assert listed.contains("\"colorMode\"")
-            assert listed.contains("All Lights")
-            std.sys.Stdio.Capture.clear_stdout()
-
-            // set left 70% and observe the new state in the next list
-            let set_args = parse_args(["--socket", sock_path.clone(), "set", "left", "70%"])?
-            run_command(set_args.command, sock_path)?
-            std.sys.Stdio.Capture.clear_stdout()
-            let after_args = parse_args(["--socket", sock_path.clone(), "list"])?
-            run_command(after_args.command, sock_path)?
-            let after: str = std.sys.Stdio.Capture.stdout_text()?
-            assert after.contains("Desk Left")
-            assert after.contains("70%")
-            assert after.contains("All Lights")
-            std.sys.Stdio.Capture.clear_stdout()
-
-            // version --json
-            let version_args = parse_args(["--socket", sock_path.clone(), "version", "--json"])?
-            run_command(version_args.command, sock_path)?
-            let version_out: str = std.sys.Stdio.Capture.stdout_text()?
-            assert valid_json(version_out)
-            assert json_str_field(version_out, "cli") == gaffer.core.VERSION
-            assert json_str_field(version_out, "buildId") == "gitmock"
-            assert json_u64_field(version_out, "pid") == 1234
-            std.sys.Stdio.Capture.clear_stdout()
-
-            // watch --waybar --once
-            let watch_args = parse_args([
-                "--socket", sock_path.clone(), "watch", "--waybar", "--once"
-            ])?
-            run_command(watch_args.command, sock_path)?
-            let watch_out: str = std.sys.Stdio.Capture.stdout_text()?
-            assert watch_out.ends_with("\n")
-            assert !watch_out.trim().contains("\n")
-            assert valid_json(watch_out.trim())
-            assert json_str_field(watch_out.trim(), "text") == "70%"
-            assert json_str_field(watch_out.trim(), "class") == "on"
-            std.sys.Stdio.Capture.clear_stdout()
-
-            // blackout turns everything off and reminds how to restore it
-            let blackout_args = parse_args(["--socket", sock_path.clone(), "blackout"])?
-            run_command(blackout_args.command, sock_path)?
-            let blackout_out: str = std.sys.Stdio.Capture.stdout_text()?
-            assert blackout_out.starts_with("blackout")
-            assert blackout_out.contains("gaffer back")
-            std.sys.Stdio.Capture.clear_stdout()
-            let after_blackout_args = parse_args(["--socket", sock_path.clone(), "list"])?
-            run_command(after_blackout_args.command, sock_path)?
-            let after_blackout: str = std.sys.Stdio.Capture.stdout_text()?
-            assert after_blackout.contains("Desk Left")
-            assert after_blackout.contains("off")
-            std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Fs.remove(sock_path)?
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "gaffer-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = dir.join("s")?
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 16, 0o600)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let mock = fork { serve_mock(listener) }
+            defer std.tasks.Task.cancel(move mock)
+            provide { std.sys.Stdio.Capture } {
+                check_mock_commands(sock_path)?
+            }
         }
     }
+}
+
+priv fn mock_command(sock_path: str, args: Vec<str>) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process,
+    std.sys.Stdio, std.sys.Stdio.CaptureControl
+} fails { CliError, std.Malformed } {
+    let argv: Vec<str> = ["--socket", sock_path.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    let parsed = parse_args(argv)?
+    std.sys.Stdio.Capture.clear_stdout()
+    run_command(parsed.command, sock_path)?
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+priv fn check_mock_commands(sock: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process,
+    std.sys.Stdio, std.sys.Stdio.CaptureControl
+} fails { CliError, std.Malformed } {
+    let listed = mock_command(sock, ["list", "--json"])?
+    assert valid_json(listed)
+    assert listed.contains("Desk Left") && listed.contains("\"colorMode\"") && listed.contains("All Lights")
+
+    let _ = mock_command(sock, ["set", "left", "70%"])?
+    let after = mock_command(sock, ["list"])?
+    assert after.contains("Desk Left") && after.contains("70%") && after.contains("All Lights")
+
+    let version = mock_command(sock, ["version", "--json"])?
+    assert valid_json(version)
+    assert json_str_field(version, "cli") == gaffer.core.VERSION
+    assert json_str_field(version, "buildId") == "gitmock"
+    assert json_u64_field(version, "pid") == 1234
+
+    let watch = mock_command(sock, ["watch", "--waybar", "--once"])?
+    assert watch.ends_with("\n") && !watch.trim().contains("\n")
+    assert valid_json(watch.trim())
+    assert json_str_field(watch.trim(), "text") == "70%"
+    assert json_str_field(watch.trim(), "class") == "on"
+
+    let blackout = mock_command(sock, ["blackout"])?
+    assert blackout.starts_with("blackout") && blackout.contains("gaffer back")
+    let dark = mock_command(sock, ["list"])?
+    assert dark.contains("Desk Left") && dark.contains("off")
 }

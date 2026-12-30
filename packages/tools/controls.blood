@@ -1,0 +1,170 @@
+namespace gaffer.tools.e2e
+
+// Read the simulator separately from the CLI so that a desired value cannot
+// stand in for a write that never reached the lamp.
+fn expect_output(r: Rig, name: str, on: bool, brightness: u8, hue: Option<u16> = .None)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure, std.json.Bad } {
+    let port = r.port(name)?
+    let end = std.sys.Clock.now() + 3_000_000_000
+    loop {
+        let body = http(port, "GET", "/elgato/lights")?
+        let state = std.json.Cursor.new(body).field("lights")?.index(0)?
+        let power = state.field("on")?.as_u64()? == 1
+        let level = state.field("brightness")?.as_u64()?
+        let color_ok = match hue {
+            .Some(value) => state.opt_f64("hue")? == .Some(value.to_f64()),
+            .None => true
+        }
+        if power == on && level == brightness.to_u64() && color_ok { return }
+        if std.sys.Clock.now() >= end {
+            fail Failure { message: "$name: expected on=$on brightness=$brightness hue=$hue, got $body" }
+        }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+priv fn mixing(r: Rig) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    expect(r.cli(["list"])?.contains("5 of 5 online"), "list did not show all five lights")?
+    passed("static endpoints")?
+    expect(r.cli(["info", "mini"])?.ascii_lower_str().contains("battery"), "missing Mini battery")?
+    expect(r.cli(["info", "neo"])?.contains("Neo"), "missing Neo info")?
+    passed("device info")?
+    for token in ["4200%", "9000k", "+10", "500"] {
+        let bad = r.invoke(["set", token.clone()])?
+        expect(bad.status != .Code { code: 0 } && !bad.stderr.ascii_lower_str().contains("no light matches"),
+            "bad set argument: $token")?
+    }
+    passed("invalid units and ranges")?
+
+    let _ = r.cli(["on", "left", "65%", "4400k"])?
+    let _ = r.cli(["on", "right", "50%", "4400k"])?
+    let _ = r.cli(["on", "strip", "#ff6600", "80%"])?
+    expect_output(r, "Light Strip Pro", true, 80, .Some(24))?
+    let rows = r.list()?
+    let left = lamp(rows, "Key Light Left")?
+    let strip = lamp(rows, "Light Strip Pro")?
+    expect(left.brightness == 65 && left.kelvin == 4400, "incorrect white light setting")?
+    expect(strip.color_mode == "hsv" && strip.hue == 24 && strip.saturation == 100, "incorrect strip color")?
+    passed("white and HSV controls")?
+
+    let _ = r.cli(["link", "left", "right"])?
+    let _ = r.cli(["set", "left", "+10%"])?
+    expect_output(r, "Key Light Right", true, 60)?
+    let linked = r.list()?
+    expect(lamp(linked, "Key Light Left")?.brightness == 75 && lamp(linked, "Key Light Right")?.brightness == 60,
+        "relative edit lost gang offset")?
+    let _ = r.cli(["link", "level", "left", "55"])?
+    expect_output(r, "Key Light Right", true, 40)?
+    let level = r.list()?
+    expect(lamp(level, "Key Light Left")?.brightness == 55 && lamp(level, "Key Light Right")?.brightness == 40,
+        "level edit lost gang offset")?
+    let _ = r.cli(["set", "--alone", "right", "30%"])?
+    expect_output(r, "Key Light Right", true, 30)?
+    passed("gang level, offset and independent edit")?
+
+    // Separate history bursts so Back undoes just the scene recall.
+    std.sys.Clock.sleep(std.time.millis(1100))
+    let _ = r.cli(["scene", "save", "studio-cam"])?
+    let _ = r.cli(["off", "all"])?
+    std.sys.Clock.sleep(std.time.millis(1100))
+    let _ = r.cli(["scene", "studio-cam"])?
+    expect_output(r, "Key Light Left", true, 55)?
+    let recalled = r.list()?
+    expect(lamp(recalled, "Key Light Left")?.on && lamp(recalled, "Key Light Right")?.brightness == 30,
+        "scene recall lost the independent edit")?
+    let _ = r.cli(["back"])?
+    expect_output(r, "Key Light Left", false, 55)?
+    expect(!lamp(r.list()?, "Key Light Left")?.on, "back did not undo scene recall")?
+    let _ = r.cli(["scene", "studio-cam"])?
+    expect_output(r, "Key Light Left", true, 55)?
+    passed("scene recall and undo")?
+}
+
+priv fn accessories(r: Rig) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    let _ = r.cli(["option", "tungsten", "TRUE"])?
+    let _ = r.cli(["option", "nod", "on"])?
+    let _ = r.cli(["identify", "left"])?
+    let _ = http(r.port("Key Light Mini")?, "PUT", "/_sim/battery", r#"{"powerSource":1,"level":92.5,"status":1}"#)?
+    let _ = r.cli(["settings", "mini", "--studio-mode", "on", "--min-battery", "20"])?
+    std.sys.Clock.sleep(std.time.millis(250))
+    let settings = r.cli(["settings", "mini", "--json"])?
+    expect(std.json.Cursor.new(settings).field("bypass_battery")?.as_bool()?, "Mini Studio Mode was not enabled")?
+    passed("options, identify and Mini Studio Mode")?
+    let waybar = std.json.Doc.parse(r.cli(["watch", "--waybar", "--once"])?)?
+    let sketchybar = std.json.Doc.parse(r.cli(["watch", "--sketchybar", "--once"])?)?
+    expect(waybar.root().get("text").is_some() && sketchybar.root().get("label").is_some(), "status bar fields")?
+    passed("Waybar and SketchyBar")?
+}
+
+priv fn mcp_session(r: Rig) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    let input = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"set_light","arguments":{"selector":"neo","power":"on","brightness":77,"kelvin":5200}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"gaffer://desk"}}"#,
+        ""
+    ], "\n")
+    let cmd = r.command("gaffer-mcp", ["--socket", r.socket.clone()])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    {
+        errdefer std.sys.IoChild.abort(move child)
+        child.write_all(input)?
+    }
+    let output = std.sys.IoChild.close(move child)?
+    expect(output.status == .Code { code: 0 }, "MCP failed: ${output.stderr}")?
+    let lines = output.stdout.trim().lines()
+    expect(lines.len() == 4, "expected four MCP responses")?
+    for i in 0..lines.len() {
+        let reply = std.json.Cursor.new(lines[i])
+        expect(reply.field("id")?.as_u64()? == i + 1, "unexpected MCP response id")?
+        let result = reply.field("result")?
+        if i == 1 {
+            let tools = result.field("tools")?.decode<std.json.Value>()?
+            expect(tools.is_array() && tools.len() == 23, "expected 23 MCP tools")?
+        }
+        if i == 2 { expect(!result.bool_or("isError", false)?, "set_light failed")? }
+        if i == 3 {
+            let resource = result.field("contents")?.index(0)?
+            expect(resource.field("uri")?.as_str()? == "gaffer://desk", "wrong MCP resource")?
+        }
+    }
+    expect_output(r, "Key Light Neo", true, 77)?
+    expect(lamp(r.list()?, "Key Light Neo")?.brightness == 77, "MCP edit missing from list")?
+    passed("MCP handshake, tools, set_light and desk resource")?
+}
+
+priv fn recovery(r: Rig) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    let port = r.port("Key Light Right")?
+    let _ = http(port, "POST", "/_sim/offline")?
+    for i in 0..3 {
+        let _ = r.cli(["refresh", "right"])?
+        std.sys.Clock.sleep(std.time.millis(250))
+        expect(lamp(r.list()?, "Key Light Right")?.online == (i < 2), "wrong liveness after ${i + 1} failures")?
+    }
+    passed("three strikes before offline")?
+    let _ = http(port, "POST", "/_sim/online")?
+    let _ = r.cli(["refresh", "right"])?
+    let end = std.sys.Clock.now() + 3_000_000_000
+    while !lamp(r.list()?, "Key Light Right")?.online {
+        expect(std.sys.Clock.now() < end, "right light did not recover")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    passed("offline recovery")?
+}
+
+fn controls(r: Rig) needs {
+    std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs,
+    std.sys.Unix, pty.PtySys, std.os.Libc
+} fails { Failure, std.sys.IoError, std.json.Bad, gaffer.ipc.IpcError } {
+    mixing(r)?
+    studio(r)?
+    accessories(r)?
+    mcp_session(r)?
+    recovery(r)?
+    terminal(r)?
+}

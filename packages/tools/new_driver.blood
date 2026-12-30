@@ -1,0 +1,64 @@
+namespace gaffer.tools.driver
+
+// The name becomes a file name, function prefix and part of two test names.
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let underscore = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'a' && c <= 'z' {
+            underscore = false
+        } else if i > 0 && c >= '0' && c <= '9' {
+            underscore = false
+        } else if i > 0 && c == '_' && !underscore {
+            underscore = true
+        } else {
+            return false
+        }
+    }
+    !underscore
+}
+
+priv fn generate(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !valid_name(name) { fail std.sys.io(.Invalid, name) }
+    let template = std.sys.Fs.read_text("$dir/example_driver_tests.blood")?
+    let source = template.replace("example_", "${name}_").replace("driver: example ", "driver: $name ")
+    let path = "$dir/${name}_driver_tests.blood"
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    errdefer std.sys.Fs.remove(path) ?? ()
+    {
+        errdefer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, source)?
+    }
+    std.sys.Fs.close(move file)?
+    path
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 || !valid_name(args[0]) {
+            std.sys.Stdio.eprintln("Usage: blood run gaffer.tools.driver.main -- acme_panel")
+            std.sys.Stdio.eprintln("Use up to 64 lowercase letters, digits and single underscores, starting with a letter.")
+            return if args == ["--help"] || args == ["-h"] { 0 } else { 2 }
+        }
+        try {
+            let path = generate("packages/daemon", args[0])?
+            std.sys.Stdio.write_out("Created $path\nRun `make test-drivers`, then replace the fictional protocol and samples with your own.\n")?
+            0
+        } catch {
+            std.sys.IoError { kind: .Exists, path } => {
+                std.sys.Stdio.eprintln("$path already exists; left it unchanged")
+                2
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("The driver example must contain valid UTF-8.")
+                1
+            }
+        }
+    }
+}
