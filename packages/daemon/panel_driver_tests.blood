@@ -1,0 +1,196 @@
+namespace gafferd
+
+// All transport results here are injected into the real supervisor. No test
+// opens the path. The separate end-to-end test receives the actual bytes.
+priv fn panel_desk() -> RuntimeState {
+    let s = ipc_live_state()
+    s.world = World.new()
+    let .Ok(panel) = panel_device("a=/private/mock") else { assert false; return s }
+    assert s.world.discover(panel)
+    s
+}
+
+priv fn panel_write(mut s: RuntimeState, jobs: std.sync.Channel<WorkerJob>, at: u64, frame: Vec<u8>) -> WorkerJob {
+    flush_dirty(mut s, at, jobs)
+    let .Ok(job) = jobs.try_recv() else { assert false; return s.world.lights[0].job(.Refresh) }
+    assert job.id == "SIMPANELA" && job.endpoint is .SimPanel { .. }
+    let .Write { state, .. } = job.request else { assert false; return job }
+    assert panel_encode(state) == frame
+    assert s.world.lights[0].push_pending
+    assert jobs.try_recv().is_err()
+    job
+}
+
+test "driver: panel routes are explicit, private and independent of identity" {
+    provide { std.sys.Host } {
+        assert parse_args([], "s", "c").panels.is_empty()
+        for bad in ["", "a", "=x", "A=", "a=relative", "a-b=/x", "a b=/x", "a=/x\0y"] {
+            assert panel_device(bad).is_err()
+        }
+        assert !parse_args(["--sim-panel", "a=/one", "--sim-panel", "A=/two"], "s", "c").error.is_empty()
+        assert !parse_args(["--sim-panel", "a=/one", "--sim-panel", "b=/one"], "s", "c").error.is_empty()
+        let s = panel_desk()
+        let .Ok(moved) = panel_device("A=/other") else { assert false; return }
+        assert s.world.discover(moved)
+        assert s.world.lights.len() == 1 && s.world.lights[0].endpoint == moved.endpoint
+        assert !s.world.discover(DriverDevice {
+            id: moved.id.clone(), name: "Collision", model: "", endpoint: test_endpoint()
+        })
+        let desk = snapshot(s, true)
+        assert desk.lights[0].id == "SIMPANELA" && desk.lights[0].name == "Sim Panel A"
+        assert !desk.lights[0].online && desk.lights[0].address.is_empty()
+        assert !std.json.encode(desk).contains("/other") && s.world.static_devices.is_empty()
+        assert s.world.remove_device("SIMPANELA") && s.world.lights.is_empty()
+    }
+}
+
+test "driver: a panel probe never writes defaults or queues unsupported accessory jobs" {
+    provide { std.sys.Host } {
+        let s = panel_desk()
+        let jobs = std.sync.Channel.new<WorkerJob>(0)
+        defer std.sync.Channel.release<WorkerJob>(move jobs)
+        refresh_all(mut s, jobs)
+        let .Ok(job) = jobs.try_recv() else { assert false; return }
+        assert job.request is .Refresh
+        handle_reply(mut s, WorkerReply { job, result: .Ok(.Unconfirmed) }, 0, jobs)
+        battery_all(mut s, jobs)
+        flush_dirty(mut s, DEBOUNCE_NS, jobs)
+        assert jobs.try_recv().is_err()
+        let view = s.world.light_view(0)
+        assert view.online && view.reported.is_none() && view.settings.is_none()
+        assert view.capabilities.supports_cct && !view.capabilities.supports_color
+        assert !ipc_live_call(mut s, .GetSettings { selector: "panel" }, 1).ok
+        assert !ipc_live_call(mut s, .UpdateSettings {
+            selector: "panel", patch: gaffer.core.settings.SettingsPatch.empty()
+        }, 2).ok
+        assert !ipc_live_call(mut s, .Identify { selector: "panel" }, 3).ok
+        assert s.world.lights[0].settings_seq == 0 && s.world.lights[0].settings.is_none()
+        assert s.world.history.is_empty()
+    }
+}
+
+test "driver: write-only panel constrains edits, scene recall and tungsten output" {
+    let s = panel_desk()
+    let w = s.world
+    let _ = w.unconfirmed(0, false, 0)
+    let target = Target.Id { id: "SIMPANELA" }
+    let mix = gaffer.core.state.LightState.cct(true, 75, 4150)
+    let _ = w.apply(target, gaffer.core.state.StatePatch.as_absolute(mix), 0)
+    assert w.lights[0].desired.kelvin == 4200
+    w.save_scene("White")
+    let _ = w.apply(target, gaffer.core.state.StatePatch { kelvin: .Some(.Set { value: 7000 }) }, 1)
+    assert w.lights[0].desired.kelvin == 5600
+    let _ = w.apply(target, gaffer.core.state.StatePatch { kelvin: .Some(.Set { value: 2900 }) }, 2)
+    assert w.lights[0].desired.kelvin == 3200
+    let _ = w.set_option("tungsten", true)
+    let _ = w.set_output(1, "", 3)
+    let due = w.take_due(3, 0)
+    assert due.len() == 1 && due[0].state.kelvin == 3200
+    let .Some(scene) = w.scene_named("White") else { assert false; return }
+    let _ = w.apply_scene(scene, 4)
+    assert w.lights[0].desired.kelvin == 4200 && w.lights[0].desired.brightness == 75
+    assert w.lights[0].reported().is_none()
+}
+
+test "driver: Master and tungsten leave an untouched panel alone while Blackout closes it" {
+    let s = panel_desk()
+    let _ = s.world.unconfirmed(0, false, 0)
+    assert s.world.set_output(50, "", 1)
+    let _ = s.world.set_option("tungsten", true)
+    s.world.owe_all(2)
+    assert s.world.take_due(2, 0).is_empty()
+    s.world.set_blackout(true, 3)
+    let off = s.world.take_due(3, 0)
+    assert off.len() == 1 && !off[0].state.on
+    assert s.world.lights[0].reported().is_none()
+}
+
+test "driver: unconfirmed writes release pending work and respect retry sequencing" {
+    let s = panel_desk()
+    let jobs = std.sync.Channel.new<WorkerJob>(0)
+    defer std.sync.Channel.release<WorkerJob>(move jobs)
+    let mix = gaffer.core.state.LightState.cct(true, 75, 4200)
+    let _ = s.world.apply(.Id { id: "SIMPANELA" }, gaffer.core.state.StatePatch.as_absolute(mix), 0)
+    let first = panel_write(mut s, jobs, DEBOUNCE_NS, [0x10, 1, 75, 42])
+    let stale = first.clone()
+    let history = s.world.history.len()
+    handle_reply(mut s, WorkerReply { job: first, result: .Err("busy") }, DEBOUNCE_NS, jobs)
+    let at = s.world.lights[0].retry_at_ns ?? 0
+    assert at == DEBOUNCE_NS + 250_000_000
+    let probe = s.world.lights[0].job(.Refresh)
+    handle_reply(mut s, WorkerReply { job: probe, result: .Ok(.Unconfirmed) }, DEBOUNCE_NS + 1, jobs)
+    assert s.world.lights[0].last_error == "busy" && s.world.lights[0].retry_at_ns == .Some(at)
+    let retry = panel_write(mut s, jobs, at, [0x10, 1, 75, 42])
+    handle_reply(mut s, WorkerReply { job: stale, result: .Ok(.Unconfirmed) }, at + 1, jobs)
+    assert s.world.lights[0].push_pending && s.world.lights[0].last_error == "busy"
+    handle_reply(mut s, WorkerReply { job: retry, result: .Ok(.Unconfirmed) }, at + 2, jobs)
+    assert !s.world.lights[0].busy() && s.world.lights[0].last_error.is_empty()
+    assert s.world.lights[0].retry_count == 0 && s.world.lights[0].feedback == .Unconfirmed
+    assert s.world.lights[0].desired == mix && s.world.history.len() == history
+    assert s.world.set_output(50, "", at + 3)
+    let half = panel_write(mut s, jobs, at + 3 + DEBOUNCE_NS, [0x10, 1, 38, 42])
+    handle_reply(mut s, WorkerReply { job: half, result: .Ok(.Unconfirmed) }, at + 4 + DEBOUNCE_NS, jobs)
+    assert s.world.lights[0].desired == mix && s.world.light_view(0).reported.is_none()
+}
+
+test "driver: write-only panel recovers from three strikes and restores missed output" {
+    let s = panel_desk()
+    let _ = s.world.unconfirmed(0, false, 0)
+    let mix = gaffer.core.state.LightState.cct(true, 75, 4200)
+    let _ = s.world.apply(.Id { id: "SIMPANELA" }, gaffer.core.state.StatePatch.as_absolute(mix), 0)
+    s.world.set_blackout(true, 1)
+    assert !s.world.take_due(1, 0)[0].state.on
+    for i in 1..=3u64 {
+        s.world.on_refresh_error("SIMPANELA", "gone", i)
+        assert s.world.lights[0].online() == (i < 3)
+    }
+    s.world.reset_output(4)
+    assert s.world.take_due(4, 0).is_empty()
+    assert s.world.unconfirmed(0, false, 5)
+    assert s.world.take_due(5, 0)[0].state == mix
+    assert s.world.lights[0].consecutive_failures == 0 && s.world.lights[0].reported().is_none()
+}
+
+test "driver: moving a route reissues outstanding work and discards old replies" {
+    let s = panel_desk()
+    let jobs = std.sync.Channel.new<WorkerJob>(0)
+    defer std.sync.Channel.release<WorkerJob>(move jobs)
+    let _ = s.world.set_alone("SIMPANELA", 55, 0)
+    let old = panel_write(mut s, jobs, DEBOUNCE_NS, [0x10, 0, 55, 40])
+    let .Ok(moved) = panel_device("A=/new") else { assert false; return }
+    assert s.world.discover(moved)
+    let new = panel_write(mut s, jobs, DEBOUNCE_NS + 1, [0x10, 0, 55, 40])
+    assert new.endpoint == moved.endpoint
+    handle_reply(mut s, WorkerReply { job: old, result: .Err("gone") }, DEBOUNCE_NS + 2, jobs)
+    assert s.world.lights[0].last_error.is_empty() && s.world.lights[0].push_pending
+    handle_reply(mut s, WorkerReply { job: new, result: .Ok(.Unconfirmed) }, DEBOUNCE_NS + 3, jobs)
+    assert s.world.lights[0].online() && !s.world.lights[0].busy()
+    let probe = s.world.lights[0].job(.Refresh)
+    assert s.world.remove_device(moved.id)
+    assert s.world.discover(moved)
+    handle_reply(mut s, WorkerReply { job: probe, result: .Ok(.Unconfirmed) }, DEBOUNCE_NS + 4, jobs)
+    assert !s.world.lights[0].online()
+}
+
+test "driver: a mixed gang and online scene share desired levels without inventing group feedback" {
+    provide { std.sys.Host } {
+        let s = ipc_live_state()
+        let .Ok(panel) = panel_device("A=/mock") else { assert false; return }
+        assert s.world.discover(panel)
+        assert s.world.unconfirmed(1, false, 0)
+        let _ = s.world.set_alone(panel.id, 30, 0)
+        let _ = s.world.link(["demo", panel.id.clone()])
+        let desk = snapshot(s, true)
+        assert desk.online_count == 2 && desk.group.online && desk.group.reported.is_none()
+        assert desk.lights[0].reported.is_some() && desk.lights[1].reported.is_none()
+        let identified = ipc_live_call(mut s, .Identify { selector: "all" }, 0)
+        let .Matched { ids, .. } = identified.payload else { assert false; return }
+        assert ids == ["demo"]
+        assert ipc_live_call(mut s, .SaveSceneOnline { name: "Pair", update: false }, 1).ok
+        let _ = s.world.apply(.Id { id: "demo" }, gaffer.core.state.StatePatch { brightness: .Some(.Set { value: 80 }) }, 2)
+        assert s.world.lights[1].desired.brightness == 60
+        assert ipc_live_call(mut s, .ApplySceneOnline { name: "Pair" }, 3).ok
+        assert s.world.lights[0].desired.brightness == 50 && s.world.lights[1].desired.brightness == 30
+        assert s.world.lights[1].feedback == .Unconfirmed
+    }
+}

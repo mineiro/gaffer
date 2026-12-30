@@ -2,9 +2,9 @@ namespace gafferd
 
 priv fn out_rec(id: str, brightness: u8) -> LightRecord {
     let state = gaffer.core.state.LightState.cct(true, brightness, 4000u16)
-    let r = LightRecord.new(id, id, "Elgato Key Light MK.2", Endpoint.new("192.0.2.10", 9123))
+    let r = LightRecord.new(id, id, "Elgato Key Light MK.2", test_endpoint())
     r.desired = state
-    r.reported = .Some(state)
+    r.feedback = .Reported { state }
     r
 }
 
@@ -54,7 +54,7 @@ test "a newly discovered light supplies its original level before attenuation" {
     let w = World.new()
     assert w.set_output(50u8, "", 0u64)
     let record = out_rec("new", 0u8)
-    record.reported = .None
+    record.feedback = .Offline
     w.insert(record)
     let actual = ls(true, 86, 3500)
     assert w.hear("new", actual, false, 1u64)
@@ -123,7 +123,7 @@ test "hearing scaled output keeps logical desired intact" {
     assert said.brightness == 30u8
     let _ = w.hear("a", said, false, 100_000_000u64)
     assert w.lights[ia].desired == logical
-    assert w.lights[ia].reported == .Some(said)
+    assert w.lights[ia].reported() == .Some(said)
     assert w.lights[ia].dirty_since_ns is .None
 }
 
@@ -157,9 +157,9 @@ test "confirmations publish a new snapshot without changing history or drifting 
     for p in pushes { let _ = w.hear(p.id, p.state, false, 2u64) }
     assert w.revision > rev && w.last_scene_revision == w.revision
     assert w.history.len() == 1u64
-    let confirmed = w.lights[0u64].reported
+    let confirmed = w.lights[0u64].reported()
     let _ = w.hear("a", ls(true, 50, 4400), true, 3u64)
-    assert w.lights[0u64].reported == confirmed
+    assert w.lights[0u64].reported() == confirmed
     assert !w.lights[0u64].busy()
 }
 
@@ -167,7 +167,7 @@ test "strip hue alone participates in undo and redo" {
     let w = World.new()
     let strip = out_rec("strip", 70u8)
     strip.desired = gaffer.core.state.LightState.hsv(true, 70u8, 24u16, 100u8)
-    strip.reported = .Some(strip.desired)
+    strip.feedback = .Reported { state: strip.desired }
     w.insert(strip)
     let patch = gaffer.core.state.StatePatch.empty()
     patch.hue = .Some(.Set { value: 210 })

@@ -1,0 +1,185 @@
+// Logitech Litra Glow, wired USB only. Protocol reference and independent
+// test vectors: timrogers/litra-rs e05d931, src/lib.rs (Glow, not Beam LX).
+namespace gafferd
+
+@derive(Eq)
+enum GlowRoute {
+    Usb { key: str }
+    Simulator { path: str }
+}
+
+struct GlowError { message: str }
+
+fn glow_profile() -> DriverProfile {
+    // The lamp can reach 2700 K. The desk and its saved scenes start at 2900.
+    DriverProfile { serial_io: true, ..white_profile(gaffer.core.glow.MODEL,
+        gaffer.core.glow.MIN_KELVIN, gaffer.core.glow.MAX_KELVIN, gaffer.core.glow.STEP) }
+}
+
+fn glow_device(route: GlowRoute) -> DriverDevice {
+    let id = match route {
+        .Usb { key } => "LITRAGLOW$key",
+        .Simulator { .. } => "SIMLITRAGLOW"
+    }
+    DriverDevice {
+        id, name: "Litra Glow", model: gaffer.core.glow.MODEL,
+        endpoint: .LitraGlow { route: route.clone() }
+    }
+}
+
+// Never send a raw serial or an OS device path to clients or logs. Models
+// without a serial occupy one explicitly enabled, single-device slot.
+fn glow_key(serial: str) -> str {
+    let text = serial.trim()
+    if text.is_empty() { return "SINGLE" }
+    let hash = std.hash.blake3(std.bytes.of_str("gaffer:litra-glow:$text"))
+    let id = ""
+    for i in 0..10u64 { std.text.push_hex_u64_upper(mut id, hash[i].to_u64(), 2) }
+    id
+}
+
+fn glow_check_key(expected: str, actual: str) fails { GlowError } {
+    if !expected.is_empty() && expected != actual {
+        fail GlowError { message: "a different Glow is connected" }
+    }
+}
+
+// HID++ long reports include the report ID. Queries use software ID 1;
+// writes use 12. Brightness and temperature carry big-endian u16 values.
+fn glow_packet(command: u8, value: u16 = 0) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(20, 0)
+    out[0] = 0x11
+    out[1] = 0xff
+    out[2] = 4
+    out[3] = command
+    out[4] = (value >> 8).to_u8()
+    out[5] = (value & 255).to_u8()
+    out
+}
+
+fn glow_writes(state: gaffer.core.state.LightState) -> Vec<Vec<u8>> {
+    let target = glow_profile().limit(state.clamped())
+    // Map the full fader travel onto 20–250 lm. Zero is minimum while lit;
+    // power and Blackout have their own independent command.
+    let lumens = gaffer.core.glow.lumens(target.brightness)
+    let level = glow_packet(0x4c, lumens)
+    let white = glow_packet(0x9c, target.kelvin)
+    // Set the level before switching on. Blackout sends off first.
+    if target.on { [level, white, glow_packet(0x1c, 0x0100)] }
+    else { [glow_packet(0x1c), level, white] }
+}
+
+// Ignore unsolicited events, delayed setter acknowledgements and replies for
+// other software IDs. Only a complete matching triplet confirms a setting.
+fn glow_matches(frame: [u8], command: u8) -> bool {
+    frame.len() == 20 && frame[0] == 0x11 && frame[1] == 0xff
+        && frame[2] == 4 && frame[3] == command
+}
+
+fn glow_reading(frames: Vec<Vec<u8>>) -> PartialState fails { GlowError } {
+    if frames.len() != 3 || !glow_matches(frames[0], 0x01)
+        || !glow_matches(frames[1], 0x31) || !glow_matches(frames[2], 0x81) {
+        fail GlowError { message: "incomplete Glow readback" }
+    }
+    let power = frames[0][4]
+    let lumens = frames[1][4].to_u16() * 256 + frames[1][5].to_u16()
+    let kelvin = frames[2][4].to_u16() * 256 + frames[2][5].to_u16()
+    if power > 1 || lumens < gaffer.core.glow.MIN_LUMENS || lumens > gaffer.core.glow.MAX_LUMENS ||
+        kelvin < gaffer.core.glow.MIN_KELVIN || kelvin > gaffer.core.glow.MAX_KELVIN || kelvin % gaffer.core.glow.STEP != 0 {
+        fail GlowError { message: "out-of-range Glow readback" }
+    }
+    PartialState {
+        on: .Some(power == 1), brightness: .Some(gaffer.core.glow.brightness(lumens)),
+        kelvin: .Some(kelvin), color_mode: .Some(.Cct)
+    }
+}
+
+// Handles are borrowed for one transaction, never kept in World or passed
+// across workers. The owner closes them on every return path.
+@derive(Copy)
+enum GlowHandle {
+    Mac { device: u64 }
+    Linux { fd: std.os.BorrowedFd }
+    Simulator { fd: std.os.BorrowedFd }
+}
+
+fn glow_exchange(handle: GlowHandle, packet: Vec<u8>, read: bool, deadline: u64) -> Vec<u8>
+    needs { GlowHid, std.os.Libc, std.sys.Clock } fails { GlowError } {
+    if std.sys.Clock.now() >= deadline { fail GlowError { message: "Glow transaction timed out" } }
+    match handle {
+        .Mac { device } => {
+            if std.os.target() is .MacOs { return glow_mac_exchange(device, packet, read, deadline)? }
+            fail GlowError { message: "unsupported Glow transport" }
+        },
+        .Linux { fd } => glow_fd_exchange(fd, .Hidraw, packet, read, deadline)?,
+        .Simulator { fd } => glow_fd_exchange(fd, .Stream, packet, read, deadline)?
+    }
+}
+
+fn glow_session(handle: GlowHandle, request: DriverRequest) -> DriverResponse
+    needs { GlowHid, std.os.Libc, std.sys.Clock } fails { GlowError } {
+    let deadline = std.sys.Clock.now() + 1_500_000_000
+    match request {
+        .Refresh => {
+            let reports: Vec<Vec<u8>> = []
+            for cmd in [0x01u8, 0x31, 0x81] {
+                reports.push(glow_exchange(handle, glow_packet(cmd), true, deadline)?)
+            }
+            .Report { partial: glow_reading(reports)? }
+        },
+        .Write { state, .. } => {
+            for packet in glow_writes(state) {
+                let _ = glow_exchange(handle, packet, false, deadline)?
+            }
+            .Unconfirmed
+        },
+        _ => fail GlowError { message: "unsupported Glow operation" }
+    }
+}
+
+fn glow_native(key: str, request: Option<DriverRequest>) -> (str, DriverResponse)
+    needs { GlowHid, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { GlowError } {
+    if std.os.target() is .MacOs { return glow_mac(key, request)? }
+    glow_linux(key, request)?
+}
+
+fn glow_request(route: GlowRoute, request: DriverRequest) -> DriverResponse
+    needs { GlowHid, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { GlowError } {
+    match route {
+        .Usb { key } => glow_native(key, .Some(request.clone()))?.1,
+        .Simulator { path } => {
+            let fd = std.os.unix_connect_nonblocking(path) ?? fail GlowError { message: "Glow simulator unavailable" }
+            defer std.os.close(move fd) ?? ()
+            glow_session(.Simulator { fd: fd.borrow() }, request)?
+        }
+    }
+}
+
+fn glow_diagnostic(response: DriverResponse, simulated: bool) -> str fails { GlowError } {
+    let .Report { partial } = response else { fail GlowError { message: "no Glow readback" } }
+    let source = if simulated { "simulator" } else { "USB" }
+    let on = partial.on ?? fail GlowError { message: "missing power" }
+    let level = partial.brightness ?? fail GlowError { message: "missing brightness" }
+    let white = partial.kelvin ?? fail GlowError { message: "missing temperature" }
+    "Gaffer ${gaffer.core.VERSION} | ${gaffer.ipc.platform_name()} | Litra Glow (experimental, $source) | on=$on brightness=$level% temperature=${white}K"
+}
+
+// Before opening the daemon socket or loading config. Only GETs; no raw HID
+// data, machine names, paths, IDs, environment variables or device strings.
+fn diagnose_glow(sim: Option<str>) -> u8
+    needs { GlowHid, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let response = match sim {
+            .Some(path) => glow_request(.Simulator { path: path.clone() }, .Refresh)?,
+            .None => glow_native("", .Some(.Refresh))?.1
+        }
+        let line = glow_diagnostic(response, sim.is_some())?
+        std.sys.Stdio.write_out("$line\n") ?? return 1
+        0
+    } catch {
+        GlowError { message } => {
+            std.sys.Stdio.eprintln("Gaffer ${gaffer.core.VERSION} | ${gaffer.ipc.platform_name()} | Litra Glow: $message")
+            1
+        }
+    }
+}

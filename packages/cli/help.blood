@@ -213,7 +213,7 @@ priv fn rescan_help() -> str {
 }
 
 priv fn refresh_help() -> str {
-    "gaffer refresh [selector] — read current state back from the hardware\n\nUSAGE\n  gaffer refresh [selector]\n\nThe selector defaults to `all`. Each matching light is queried over HTTP so\nits reported state, battery, Wi-Fi and accessory settings are brought up to\ndate. Use it after changing a light in another app or if a lamp was offline.\n"
+    "gaffer refresh [selector] — read current state back from the hardware\n\nUSAGE\n  gaffer refresh [selector]\n\nThe selector defaults to `all`. Ask each matching light for its current\nstate. A write-only light can confirm reachability only. Use this after\nchanging a light in another app or if a lamp was offline.\n"
 }
 
 priv fn device_help() -> str {

@@ -1,0 +1,109 @@
+// USB hidraw devices on Linux and a private byte stream for offline tests.
+namespace gafferd
+
+// HID short items encode size 4 as 3. Look for the vendor usage page and
+// the long report ID at item boundaries, never in another item's data.
+fn glow_descriptor(bytes: [u8]) -> bool {
+    let page = false
+    let report = false
+    let i = 0u64
+    while i < bytes.len() {
+        let tag = bytes[i]
+        if tag == 0xfe { return false }
+        let size = (tag & 3).to_u64()
+        if size == 3 { size = 4 }
+        i += 1
+        if i + size > bytes.len() { return false }
+        if tag == 0x06 && bytes[i] == 0x43 && bytes[i + 1] == 0xff { page = true }
+        if tag == 0x85 && bytes[i] == 0x11 { report = true }
+        i += size
+    }
+    page && report
+}
+
+fn glow_linux_node() -> str needs { std.sys.Fs } fails { GlowError } {
+    let nodes = std.sys.Fs.list("/sys/class/hidraw") ?? []
+    let found = ""
+    for node in nodes {
+        if !node.name.starts_with("hidraw") { continue }
+        let base = "/sys/class/hidraw/${node.name}/device"
+        let event = std.sys.Fs.read_text("$base/uevent") ?? continue
+        if !event.lines().contains("HID_ID=0003:0000046D:0000C900") { continue }
+        let descriptor = std.sys.Fs.read("$base/report_descriptor") ?? continue
+        if !glow_descriptor(descriptor) { continue }
+        if !found.is_empty() { fail GlowError { message: "connect only one Litra Glow" } }
+        found = node.name.clone()
+    }
+    if found.is_empty() { fail GlowError { message: "no matching USB Litra Glow interface" } }
+    found
+}
+
+fn glow_linux(key: str, request: Option<DriverRequest>) -> (str, DriverResponse)
+    needs { GlowHid, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { GlowError } {
+    let node = glow_linux_node()?
+    let fd = std.os.open("/dev/$node", std.os.O_RDWR | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)
+        ?? fail GlowError { message: "cannot open Glow; check hidraw permissions" }
+    defer std.os.close(move fd) ?? ()
+    // Revalidate the open descriptor. A hotplug can reuse /dev/hidrawN
+    // between enumeration and open. Linux HIDIOCGRAWINFO, HIDIOCGRAWUNIQ(128).
+    let raw = fd.borrow().raw_fd()
+    let info = std.os.SockValue { bytes: [0; 128] }
+    let unique = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(raw, 0x80084803, mut info) ?? fail GlowError { message: "cannot identify Glow" }
+    if info.load_u32_le(0) != 3 || info.load_u32_le(4) != 0xc900046d {
+        fail GlowError { message: "USB device changed" }
+    }
+    let _ = std.os.Libc.ioctl(raw, 0x80804808, mut unique) ?? fail GlowError { message: "cannot verify Glow identity" }
+    let actual = glow_key(glow_string(unique.bytes)?)
+    glow_check_key(key, actual)?
+    let .Some(op) = request else { return (actual, .Unconfirmed) }
+    (actual, glow_session(.Linux { fd: fd.borrow() }, op)?)
+}
+
+fn glow_string(bytes: [u8]) -> str fails { GlowError } {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            return std.text.from_utf8_slice(bytes[0..i]) ?? fail GlowError { message: "invalid Glow identity" }
+        }
+    }
+    fail GlowError { message: "truncated Glow identity" }
+}
+
+@derive(Copy)
+enum GlowFraming { Hidraw, Stream }
+
+fn glow_fd_exchange(fd: std.os.BorrowedFd, framing: GlowFraming, packet: Vec<u8>, read: bool, deadline: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Clock } fails { GlowError } {
+    let stream = framing is .Stream
+    if stream {
+        let n = std.os.send_vectored2(fd, packet, []) ?? fail GlowError { message: "Glow simulator disconnected" }
+        if n != 20 { fail GlowError { message: "short Glow simulator write" } }
+    } else {
+        let n = std.os.Libc.write(fd.raw_fd(), packet) ?? fail GlowError { message: "Glow write failed" }
+        if n != 20 { fail GlowError { message: "short Glow write" } }
+    }
+    if !read { return [] }
+    // A hidraw read returns one report. A Unix socket may split one across
+    // reads. Accept only a full matching response before the shared deadline.
+    let frame: Vec<u8> = Vec.filled(64, 0)
+    let have = 0u64
+    while std.sys.Clock.now() < deadline {
+        let end = if stream { 20u64 } else { 64u64 }
+        let n = try {
+            std.os.Libc.read(fd.raw_fd(), mut frame.items.slice_mut(have, end))?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code != std.os.EAGAIN { fail GlowError { message: "Glow read failed" } }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        if n == 0 { fail GlowError { message: "Glow disconnected" } }
+        have += n.to_u64()
+        if stream && have < 20 { continue }
+        if glow_matches(frame[0..have], packet[3]) { return frame.slice(0, have) }
+        have = 0
+    }
+    fail GlowError { message: "Glow readback timed out" }
+}

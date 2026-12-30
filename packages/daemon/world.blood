@@ -1,7 +1,7 @@
 // The daemon's authoritative picture of every known light.
 //
-// `desired` is what gaffer is trying to make true; `reported` is what the
-// hardware last said, and `None` is the definition of offline. `sent` and
+// `desired` is what gaffer is trying to make true; only a device report can
+// confirm a setting. A write-only device can be reachable too. `sent` and
 // `flight` hold the middle of a move so a read landing mid-fade cannot be
 // mistaken for another hand.
 namespace gafferd
@@ -15,24 +15,11 @@ pub const REFRESH_NS: u64 = 15_000_000_000u64
 pub const BATTERY_NS: u64 = 5_000_000_000u64
 pub const OFFLINE_STRIKES: u8 = 3u8
 
-/// Where a light's HTTP API lives. Holds a canonical IPv4 literal and a port;
-/// never a hostname, so a crafted advertisement cannot inject a URL path.
-@derive(Eq, Show)
-pub struct Endpoint {
-    pub ip: str,
-    pub port: u16
-}
-
-pub fn Endpoint.new(ip: str, port: u16) -> Endpoint {
-    Endpoint { ip: ip.clone(), port: port }
-}
-
-pub fn Endpoint.base_url(e: Endpoint) -> str {
-    if e.ip.contains(":") {
-        "http://[${e.ip}]:${e.port}"
-    } else {
-        "http://${e.ip}:${e.port}"
-    }
+@derive(Copy, Eq, Show)
+pub enum Feedback {
+    Offline
+    Unconfirmed
+    Reported { state: gaffer.core.state.LightState }
 }
 
 /// One scheduled write and when it falls due, in monotonic nanoseconds.
@@ -72,8 +59,8 @@ pub fn Changed.between(before: LightRecord, after: LightRecord) -> Changed {
             || before.custom_name != after.custom_name
             || before.model != after.model
             || before.firmware != after.firmware
-            || before.endpoint.ip != after.endpoint.ip
-            || before.endpoint.port != after.endpoint.port
+            || before.endpoint != after.endpoint
+            || before.profile.caps != after.profile.caps
             || before.hidden != after.hidden,
         online: before.online() != after.online(),
         on: before.desired.on != after.desired.on,
@@ -102,16 +89,20 @@ pub struct LightRecord {
     pub firmware: str,
     pub firmware_build: u32,
     pub serial_number: str,
-    pub board_type: u16,
-    pub caps: gaffer.core.accessory.Capabilities,
+    profile: DriverProfile,
     pub endpoint: Endpoint,
+    // None while another hardware ID owns this endpoint. A device may
+    // leave and return at the same ID and address with a new revision.
+    route_revision: Option<u64> = .None,
     pub desired: gaffer.core.state.LightState,
-    pub reported: Option<gaffer.core.state.LightState>,
+    pub feedback: Feedback = .Offline,
     pub sent: Option<gaffer.core.state.LightState>,
     pub sent_transformed: bool = false,
     pub pushes: u64,
-    // Set by the supervisor from dispatch until the matching PUT completes.
+    // Set by the supervisor from dispatch until the matching write completes.
     pub push_pending: bool = false,
+    // Drivers with a shared reply stream admit one transaction at a time.
+    serial_read_pending: bool = false,
     pub dirty_since_ns: Option<u64>,
     pub flight: Vec<Due>,
     pub nodded_ns: Option<u64>,
@@ -145,11 +136,9 @@ pub fn LightRecord.new(
         firmware: "",
         firmware_build: 0u32,
         serial_number: "",
-        board_type: 0u16,
-        caps: gaffer.core.accessory.capabilities_for_board(0u16),
+        profile: endpoint.profile(0),
         endpoint: endpoint.clone(),
         desired: gaffer.core.state.LightState.default(),
-        reported: .None,
         sent: .None,
         pushes: 0u64,
         dirty_since_ns: .None,
@@ -180,7 +169,14 @@ pub fn LightRecord.name(l: LightRecord) -> str {
 }
 
 pub fn LightRecord.online(l: LightRecord) -> bool {
-    l.reported.is_some()
+    l.feedback != .Offline
+}
+
+pub fn LightRecord.reported(l: LightRecord) -> Option<gaffer.core.state.LightState> {
+    match l.feedback {
+        .Reported { state } => .Some(state),
+        _ => .None
+    }
 }
 
 pub fn LightRecord.busy(l: LightRecord) -> bool {
@@ -190,7 +186,7 @@ pub fn LightRecord.busy(l: LightRecord) -> bool {
 pub fn LightRecord.stands(l: LightRecord) -> Option<gaffer.core.state.LightState> {
     match l.sent {
         .Some(s) => .Some(s),
-        .None => l.reported
+        .None => l.reported()
     }
 }
 
@@ -203,8 +199,9 @@ pub fn LightRecord.set_desired(
     now_ns: u64,
     warm: bool
 ) -> Option<Changed> {
-    let expected = gaffer.core.hand.shown(next, warm)
-    l.set_desired_expected(next, expected, now_ns)
+    let target = l.profile.limit(next)
+    let expected = l.profile.limit(gaffer.core.hand.shown(target, warm))
+    l.set_desired_expected(target, expected, now_ns)
 }
 
 priv fn LightRecord.set_desired_expected(
@@ -213,7 +210,7 @@ priv fn LightRecord.set_desired_expected(
     expected: gaffer.core.state.LightState,
     now_ns: u64
 ) -> Option<Changed> {
-    let owed = l.desired != next || l.reported != .Some(expected)
+    let owed = l.desired != next || l.reported() != .Some(expected)
     if !owed {
         return .None
     }
@@ -249,8 +246,11 @@ priv fn LightRecord.hear(
     now_ns: u64
 ) {
     if stale && l.online() { return }
-    let heard = if gaffer.core.hand.same_setting(said, aim) { aim } else { said }
-    l.reported = .Some(heard)
+    let heard = if l.profile.same_setting(said, aim) { aim } else { said.clamped() }
+    // A native Kelvin report may be warmer than the desk's lowest fader
+    // position. Keep that evidence intact without putting it into scenes.
+    let reading = if l.profile.temperature is .Kelvin { .. } { said } else { heard }
+    l.feedback = .Reported { state: reading }
     l.last_error = ""
     l.consecutive_failures = 0u8
 
@@ -268,7 +268,7 @@ priv fn LightRecord.hear(
         return
     }
     let adopted = match top {
-        .Some(t) if warm && gaffer.core.hand.same_setting(
+        .Some(t) if warm && l.profile.same_setting(
             gaffer.core.hand.shown(gaffer.core.state.LightState { kelvin: t, ..heard }, true),
             heard
         ) => gaffer.core.state.LightState { kelvin: t, ..heard },
@@ -291,7 +291,6 @@ pub fn LightRecord.retry_delay_ns(l: LightRecord) -> u64 {
 @derive(Eq, Show)
 pub struct Push {
     pub id: str,
-    pub url: str,
     pub state: gaffer.core.state.LightState,
     pub seq: u64
 }
@@ -400,7 +399,11 @@ priv fn apply_output_change(
         let new_masked = new_scale == 0u8 || (!new_solo.is_empty() && new_solo != id)
         let transform_changed = old_scale != new_scale || old_masked != new_masked
         let stale_flight = w.lights[i].flight.len() > 0u64 && transform_changed
-        if stale_flight || (before != after && w.lights[i].online()) {
+        // A newly connected write-only device has no known starting mix.
+        // Honour an explicit mask, but don't scale and transmit defaults.
+        let unknown = w.lights[i].feedback == .Unconfirmed && w.lights[i].sent.is_none()
+        let owed = if unknown { new_masked && !old_masked } else { before != after }
+        if stale_flight || (owed && w.lights[i].online()) {
             w.lights[i].flight.clear()
             if w.lights[i].dirty_since_ns.is_none() {
                 w.lights[i].dirty_since_ns = .Some(now_ns)
@@ -478,8 +481,9 @@ priv fn set_light_desired(
     warm: bool
 ) -> Option<Changed> {
     let id = w.lights[idx].id.clone()
-    let expected = gaffer.core.hand.shown(output_state(w, id, next), warm)
-    w.lights[idx].set_desired_expected(next, expected, now_ns)
+    let target = w.lights[idx].profile.limit(next)
+    let expected = w.lights[idx].profile.limit(gaffer.core.hand.shown(output_state(w, id, target), warm))
+    w.lights[idx].set_desired_expected(target, expected, now_ns)
 }
 
 priv fn push_move(mut stack: Vec<DeskMove>, move entry: DeskMove) {
@@ -510,11 +514,13 @@ pub fn World.bump(mut w: World) {
 }
 
 pub fn World.insert(mut w: World, record: LightRecord) {
+    let incoming = record.clone()
+    incoming.route_revision = .Some(w.revision + 1)
     match w.find(record.id) {
         .Some(i) => {
-            w.lights[i] = record.clone()
+            w.lights[i] = incoming
         },
-        .None => w.lights.push(record.clone())
+        .None => w.lights.push(incoming)
     }
     w.bump()
 }
@@ -1349,6 +1355,7 @@ pub fn World.set_out(
     for id in asked {
         let idx_opt = w.find(id)
         let .Some(idx) = idx_opt else { continue }
+        if w.lights[idx].route_revision.is_none() { continue }
         let from_opt = w.lights[idx].stands()
         let .Some(from) = from_opt else { continue }
         let desired = w.lights[idx].desired
@@ -1486,6 +1493,7 @@ pub fn World.nod(mut w: World, ids: [str], now_ns: u64) -> Vec<str> {
         if overlay_masks(w, id) { continue }
         let idx_opt = w.find(id)
         let .Some(idx) = idx_opt else { continue }
+        if w.lights[idx].route_revision.is_none() { continue }
         let stands = w.lights[idx].stands()
         let plan = match stands {
             .Some(st) => gaffer.core.hand.nod(st),
@@ -1521,7 +1529,7 @@ pub fn World.next_due(w: World, debounce_ns: u64) -> Option<u64> {
     for i in 0..w.lights.len() {
         let l = w.lights[i]
         // A worker reply wakes the poller. An overdue edit must not spin it.
-        if l.push_pending { continue }
+        if l.push_pending || l.serial_read_pending || l.route_revision.is_none() { continue }
         let candidate: Option<u64> = .None
         if l.retry_at_ns is .Some(retry_at) {
             let at = retry_at
@@ -1573,7 +1581,7 @@ pub fn World.take_due(mut w: World, now_ns: u64, debounce_ns: u64) -> Vec<Push> 
     for i in 0..w.lights.len() {
         // Leave edits and timed steps here until this lamp can take a write.
         // Then the ordinary debounce and fade logic selects the latest state.
-        if w.lights[i].push_pending { continue }
+        if w.lights[i].push_pending || w.lights[i].serial_read_pending || w.lights[i].route_revision.is_none() { continue }
         if w.lights[i].retry_at_ns is .Some(retry_at) && now_ns < retry_at {
             continue
         }
@@ -1599,7 +1607,9 @@ pub fn World.take_due(mut w: World, now_ns: u64, debounce_ns: u64) -> Vec<Push> 
             }
             latest
         }
-        let .Some(state) = state_opt else { continue }
+        let .Some(step) = state_opt else { continue }
+        // A fade or tungsten transform can cross a device's native limits.
+        let state = w.lights[i].profile.limit(step)
         w.lights[i].retry_at_ns = .None
         w.lights[i].sent = .Some(state)
         w.lights[i].sent_transformed = overlay_affects(w, light_id)
@@ -1607,7 +1617,6 @@ pub fn World.take_due(mut w: World, now_ns: u64, debounce_ns: u64) -> Vec<Push> 
         let seq = w.lights[i].pushes
         out.push(Push {
             id: w.lights[i].id.clone(),
-            url: w.lights[i].endpoint.base_url(),
             state: state,
             seq: seq
         })
@@ -1650,10 +1659,10 @@ pub fn World.top_for(w: World, id: str) -> Option<u16> {
 pub fn World.owe_all(mut w: World, now_ns: u64) {
     let warm = w.options.tungsten
     for i in 0..w.lights.len() {
-        if !w.lights[i].online() { continue }
+        if !w.lights[i].online() || w.lights[i].stands().is_none() { continue }
         let id = w.lights[i].id.clone()
         let expected = gaffer.core.hand.shown(output_state(w, id, w.lights[i].desired), warm)
-        if w.lights[i].reported != .Some(expected)
+        if w.lights[i].reported() != .Some(w.lights[i].profile.limit(expected))
             && w.lights[i].dirty_since_ns.is_none()
         {
             w.lights[i].dirty_since_ns = .Some(now_ns)
@@ -1677,27 +1686,28 @@ pub fn World.hear(
     let .Some(idx) = idx_opt else { return false }
     let known = w.lights[idx].stands().is_some()
     let was = w.lights[idx].desired
-    let old_report = w.lights[idx].reported
-    let was_online = old_report.is_some()
+    let old_feedback = w.lights[idx].feedback
+    let was_online = w.lights[idx].online()
     let old_error = w.lights[idx].last_error.clone()
-    let aim = gaffer.core.hand.shown(output_state(w, id, was), warm)
+    let aim = w.lights[idx].profile.limit(gaffer.core.hand.shown(output_state(w, id, was), warm))
     // A newly discovered lamp must supply its own unscaled level before we
     // attenuate it. Never adopt a scaled readback as the new fader position.
     let first = !known && !w.lights[idx].busy() && !stale
     // A light can go offline while dimmed and miss Restore. Only recognize
     // our own last write; a different setting on recovery is an external edit.
     let returning = !was_online && w.lights[idx].sent_transformed &&
-        w.lights[idx].sent is .Some(sent) && gaffer.core.hand.same_setting(sent, said)
+        w.lights[idx].sent is .Some(sent) && w.lights[idx].profile.same_setting(sent, said)
     let adopt = first || (!overlay_affects(w, id) && !returning)
     w.lights[idx].hear(said, aim, stale, warm, top, adopt, now_ns)
     if adopt && !stale && !w.lights[idx].busy() { w.lights[idx].sent_transformed = false }
     if first && overlay_affects(w, id) {
-        w.lights[idx].desired = said
-        if output_state(w, id, said) != said {
+        let initial = said.clamped()
+        w.lights[idx].desired = initial
+        if output_state(w, id, initial) != initial {
             w.lights[idx].dirty_since_ns = .Some(now_ns)
         }
     }
-    let recovered = !was_online && w.lights[idx].reported.is_some()
+    let recovered = !was_online && w.lights[idx].online()
     if recovered {
         w.lights[idx].info_fetched = false
     }
@@ -1710,9 +1720,37 @@ pub fn World.hear(
     remember(mut w, before, now_ns, moved)
     if moved {
         w.bump()
-    } else if old_report != w.lights[idx].reported || error_now {
+    } else if old_feedback != w.lights[idx].feedback || error_now {
         w.bump_status()
     }
+    recovered
+}
+
+/// Presence and delivery do not supply a state. Never adopt the last command,
+/// consume history, or let a successful probe cancel a scheduled write retry.
+fn World.unconfirmed(mut w: World, idx: u64, pushed: bool, now_ns: u64) -> bool {
+    let recovered = !w.lights[idx].online()
+    let clear_error = pushed || w.lights[idx].retry_count == 0
+    let changed = w.lights[idx].feedback != .Unconfirmed
+        || (clear_error && !w.lights[idx].last_error.is_empty())
+    w.lights[idx].feedback = .Unconfirmed
+    w.lights[idx].consecutive_failures = 0
+    if clear_error { w.lights[idx].last_error = "" }
+    if recovered {
+        w.lights[idx].info_fetched = false
+        // Restore output missed while absent, but never send initial defaults
+        // to a write-only light just because it appeared.
+        if !pushed && !w.lights[idx].busy() {
+            let target = output_state(w, w.lights[idx].id, w.lights[idx].desired)
+            let shown = gaffer.core.hand.shown(target, w.options.tungsten)
+            let missed = match w.lights[idx].sent {
+                .Some(sent) => sent != w.lights[idx].profile.limit(shown),
+                .None => overlay_masks(w, w.lights[idx].id)
+            }
+            if missed { w.lights[idx].dirty_since_ns = .Some(now_ns) }
+        }
+    }
+    if changed { w.bump_status() }
     recovered
 }
 
@@ -1733,6 +1771,10 @@ pub fn World.hear_partial(
         .None => gaffer.core.hand.shown(output_state(w, id, w.lights[idx].desired), warm)
     }
     let said = partial.merge_into(base)
+    if w.lights[idx].profile.temperature is .Kelvin { min, max, .. } && partial.kelvin is .Some(k)
+        && k >= min && k <= max {
+        said.kelvin = k
+    }
     World.hear(mut w, id, said, stale, now_ns)
 }
 
@@ -1768,85 +1810,78 @@ pub fn World.on_refresh_error(mut w: World, id: str, message: str, now_ns: u64) 
     let idx_opt = w.find(id)
     let .Some(idx) = idx_opt else { return }
     let old_error = w.lights[idx].last_error.clone()
-    let was_online = w.lights[idx].reported.is_some()
+    let was_online = w.lights[idx].online()
     w.lights[idx].last_error = clean
     if w.lights[idx].consecutive_failures < 255u8 {
         w.lights[idx].consecutive_failures += 1u8
     }
     if w.lights[idx].consecutive_failures >= OFFLINE_STRIKES {
-        w.lights[idx].reported = .None
+        w.lights[idx].feedback = .Offline
     }
     let _ = now_ns
-    let online_now = w.lights[idx].reported.is_some()
+    let online_now = w.lights[idx].online()
     if was_online != online_now || w.lights[idx].last_error != old_error {
         w.bump_status()
     }
 }
 
-pub fn World.on_found(
-    mut w: World,
-    id: str,
-    ip: str,
-    port: u16,
-    name: str,
-    model: str
-) {
-    // A re-resolve: the address may have moved; keep state, update route.
-    match w.find(id) {
-        .Some(i) => {
-            let changed = w.lights[i].endpoint.ip != ip || w.lights[i].endpoint.port != port
-                || (w.lights[i].model != model && !model.is_empty())
-            w.lights[i].endpoint = Endpoint { ip: ip.clone(), port: port }
-            if !model.is_empty() {
-                w.lights[i].model = model.clone()
-            }
-            if w.lights[i].device_name.is_empty() && !name.is_empty() {
-                w.lights[i].device_name = name.clone()
-            }
-            if changed {
-                w.bump()
-            }
-        },
-        .None => {
-            // A static-endpoint lamp discovered via mDNS takes its real hardware id.
-            let migrated: Option<u64> = .None
-            for i in 0..w.lights.len() {
-                if w.lights[i].endpoint.ip == ip && w.lights[i].endpoint.port == port {
-                    migrated = .Some(i)
-                    break
-                }
-            }
-            match migrated {
-                .Some(i) => {
-                    let old_id = w.lights[i].id.clone()
-                    w.lights[i].id = id.clone()
-                    if w.solo_id == old_id {
-                        w.solo_id = id.clone()
-                    }
-                    w.lights[i].is_static = false
-                    w.lights[i].endpoint = Endpoint { ip: ip.clone(), port: port }
-                    if w.lights[i].device_name.is_empty() && !name.is_empty() {
-                        w.lights[i].device_name = name.clone()
-                    }
-                    if !model.is_empty() {
-                        w.lights[i].model = model.clone()
-                    }
-                    w.lights[i].info_fetched = false
-                },
-                .None => {
-                    let rec = LightRecord.new(
-                        id.clone(),
-                        if name.is_empty() { "Elgato Light" } else { name },
-                        model,
-                        Endpoint { ip: ip.clone(), port: port }
-                    )
-                    World.insert(mut w, rec)
-                    return
-                }
-            }
-            w.bump()
+// A DHCP lease may be reused by another light. Keep the old light and its
+// intent, but stop sending to that address until its own ID reappears.
+priv fn LightRecord.release_route(mut light: LightRecord) {
+    light.route_revision = .None
+    light.serial_read_pending = false
+    light.feedback = .Offline
+    light.last_error = "address reassigned; waiting for rediscovery"
+    if light.busy() {
+        light.push_pending = false
+        light.flight.clear()
+        light.dirty_since_ns = .Some(0)
+    }
+}
+
+/// An advertisement can move a route, never change the driver owning an ID.
+/// Only a configured static placeholder may acquire a different hardware ID.
+fn World.discover(mut w: World, device: DriverDevice) -> bool {
+    let id = device.id.clone()
+    if gaffer.core.text.normalize_id(id) != .Some(id.clone()) { return false }
+    let name = gaffer.core.text.sanitize(device.name)
+    let model = gaffer.core.text.sanitize(device.model)
+    let index = w.find(id)
+    if index is .Some(i) && !w.lights[i].endpoint.same_driver(device.endpoint) { return false }
+    for i in 0..w.lights.len() {
+        if w.lights[i].route_revision.is_none() || w.lights[i].endpoint != device.endpoint { continue }
+        if index.is_none() && w.lights[i].is_static {
+            index = .Some(i)
+        } else if index != .Some(i) {
+            w.lights[i].release_route()
+        }
+        break
+    }
+    let .Some(i) = index else {
+        w.insert(LightRecord.new(id, name, model, device.endpoint))
+        return true
+    }
+    let moved = w.lights[i].route_revision.is_none() || w.lights[i].endpoint != device.endpoint || w.lights[i].id != id
+    let renamed = w.lights[i].device_name.is_empty() && !name.is_empty()
+    let updated = !model.is_empty() && w.lights[i].model != model
+    if moved {
+        if w.solo_id == w.lights[i].id { w.solo_id = id.clone() }
+        w.lights[i].id = id
+        w.lights[i].is_static = false
+        w.lights[i].endpoint = device.endpoint.clone()
+        w.lights[i].route_revision = .Some(w.revision + 1)
+        w.lights[i].serial_read_pending = false
+        w.lights[i].info_fetched = false
+        // Replies for the old route are ignored. Reissue any pending intent.
+        if w.lights[i].push_pending {
+            w.lights[i].push_pending = false
+            w.lights[i].dirty_since_ns = .Some(0)
         }
     }
+    if renamed { w.lights[i].device_name = name }
+    if updated { w.lights[i].model = model }
+    if moved || renamed || updated { w.bump() }
+    true
 }
 
 pub fn static_device_id(address: str, port: u16) -> Option<str> {
@@ -1892,6 +1927,12 @@ pub fn World.add_static_device(
     let .Some(id) = static_device_id(ip, port) else {
         return .Err("invalid static device address")
     }
+    let endpoint = Endpoint.Elgato { ip: parsed, port }
+    for light in w.lights {
+        if !light.is_static && (light.id == id || (light.route_revision.is_some() && light.endpoint == endpoint)) {
+            return .Err("device already discovered as ${light.id}")
+        }
+    }
     let clean_name: Option<str> = match name {
         .Some(n) => {
             let s = gaffer.core.text.sanitize(n)
@@ -1901,7 +1942,8 @@ pub fn World.add_static_device(
     }
     match w.find(id) {
         .Some(i) => {
-            w.lights[i].endpoint = Endpoint.new(ip, port)
+            w.lights[i].endpoint = endpoint
+            if w.lights[i].route_revision.is_none() { w.lights[i].route_revision = .Some(w.revision + 1) }
             match clean_name {
                 .Some(n) => w.lights[i].device_name = n.clone(),
                 .None => ()
@@ -1913,7 +1955,7 @@ pub fn World.add_static_device(
                 .Some(n) => n.clone(),
                 .None => "Device ${ip}"
             }
-            let rec = LightRecord.new(id, label, "", Endpoint.new(ip, port))
+            let rec = LightRecord.new(id, label, "", endpoint)
             rec.is_static = true
             rec.custom_name = clean_name.clone()
             World.insert(mut w, rec)
@@ -1952,8 +1994,7 @@ pub fn World.add_static_device(
 pub fn World.remove_device(mut w: World, id: str) -> bool {
     let idx_opt = w.find(id)
     let .Some(idx) = idx_opt else { return false }
-    let address = w.lights[idx].endpoint.ip.clone()
-    let port = w.lights[idx].endpoint.port
+    let endpoint = w.lights[idx].endpoint.clone()
     let is_static = w.lights[idx].is_static
     let old_scale = effective_scale(w)
     let old_solo = w.solo_id.clone()
@@ -1967,7 +2008,8 @@ pub fn World.remove_device(mut w: World, id: str) -> bool {
         apply_output_change(mut w, old_scale, old_solo, 0u64)
     }
     w.redo_history.clear()
-    if is_static {
+    if is_static && endpoint is .Elgato { ip, port } {
+        let address = ip.text()
         let si: Option<u64> = .None
         for i in 0..w.static_devices.len() {
             if w.static_devices[i].address == address && w.static_devices[i].port == port {
@@ -2036,8 +2078,7 @@ pub fn World.update_info(
         w.lights[idx].serial_number = gaffer.core.text.sanitize(v)
     }
     if info.hardware_board_type is .Some(v) {
-        w.lights[idx].board_type = v
-        w.lights[idx].caps = gaffer.core.accessory.capabilities_for_board(v)
+        w.lights[idx].profile = w.lights[idx].endpoint.profile(v)
     }
     if info.led_count is .Some(v) {
         w.lights[idx].led_count = v
@@ -2088,12 +2129,6 @@ pub fn World.update_settings(
     }
 }
 
-pub fn World.mark_info_stale(mut w: World, id: str) {
-    let idx_opt = w.find(id)
-    let .Some(idx) = idx_opt else { return }
-    w.lights[idx].info_fetched = false
-}
-
 fn gang_view(l: LightRecord, w: World) -> Option<gaffer.ipc.GangView> {
     match World.link_of(w, l.id) {
         .Some(link) => .Some(gaffer.ipc.GangView {
@@ -2115,14 +2150,14 @@ pub fn World.light_view(w: World, idx: u64) -> gaffer.ipc.LightView {
         firmware: l.firmware.clone(),
         firmware_build: l.firmware_build,
         serial_number: l.serial_number.clone(),
-        address: l.endpoint.ip.clone(),
-        board_type: l.board_type,
-        kind: l.caps.kind,
-        capabilities: l.caps.clone(),
+        address: if l.route_revision.is_some() { l.endpoint.address() } else { "" },
+        board_type: l.profile.caps.board_type,
+        kind: l.profile.caps.kind,
+        capabilities: l.profile.caps.clone(),
         online: l.online(),
         online_count: if l.online() { 1u32 } else { 0u32 },
         state: l.desired,
-        reported: l.reported,
+        reported: l.reported(),
         last_error: l.last_error.clone(),
         hidden: l.hidden,
         is_group: false,
@@ -2235,11 +2270,14 @@ pub fn World.to_desk_snapshot(
     group.online_count = online_count
     let rep_states: Vec<gaffer.core.state.LightState> = Vec.new()
     for i in 0..w.lights.len() {
-        if w.lights[i].reported is .Some(rep) {
+        if w.lights[i].reported() is .Some(rep) {
             rep_states.push(rep)
         }
     }
-    group.reported = gaffer.core.group.aggregate(rep_states.view_of())
+    // A subset cannot confirm the level of a mixed group.
+    if rep_states.len() == online_count.to_u64() {
+        group.reported = gaffer.core.group.aggregate(rep_states.view_of())
+    }
     let links: Vec<gaffer.ipc.GangView> = Vec.new()
     for i in 0..w.links.len() {
         let link = w.links[i].clone()

@@ -1,0 +1,45 @@
+// Fictional, opt-in, write-only CCT panel. One four-byte frame per local
+// connection. There is no reply channel and no hardware state to infer.
+namespace gafferd
+
+fn panel_profile() -> DriverProfile {
+    white_profile("Sim Panel", 3200, 5600, 100)
+}
+
+// Only an explicit daemon startup argument can introduce a local route.
+fn panel_device(arg: str) -> Result<DriverDevice, str> {
+    let split = arg.find("=") ?? return .Err("--sim-panel needs ID=/absolute/socket")
+    let raw = arg[0..split].clone()
+    let path = arg[split + 1..].clone()
+    let serial = gaffer.core.text.normalize_id(raw) ?? ""
+    if serial.is_empty() || serial.len() > 32 || serial.len() != raw.len() {
+        return .Err("--sim-panel ID must be 1-32 ASCII letters or digits")
+    }
+    if !path.starts_with("/") || path.len() > std.os.UNIX_PATH_MAX || path.contains("\0") {
+        return .Err("--sim-panel needs an absolute Unix socket path of at most ${std.os.UNIX_PATH_MAX} bytes")
+    }
+    .Ok(DriverDevice {
+        id: "SIMPANEL$serial", name: "Sim Panel $serial", model: "Sim Panel",
+        endpoint: .SimPanel { path }
+    })
+}
+
+fn panel_encode(state: gaffer.core.state.LightState) -> Vec<u8> {
+    let power: u8 = if state.on { 1 } else { 0 }
+    [0x10, power, state.brightness, (state.kelvin / 100).to_u8()]
+}
+
+fn panel_request(path: str, request: DriverRequest) -> Result<DriverResponse, str>
+    needs { std.sys.Net, std.os.Libc } {
+    let frame: Vec<u8> = match request {
+        .Refresh => [0, 0, 0, 0],
+        .Write { state, .. } => panel_encode(state),
+        _ => return .Err("unsupported panel operation")
+    }
+    // A missing simulator or full backlog fails immediately. The ordinary
+    // worker error path handles backoff, offline hysteresis and recovery.
+    let fd = std.os.unix_connect_nonblocking(path) ?? return .Err("panel unavailable")
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, frame) ?? return .Err("panel transmission failed")
+    .Ok(.Unconfirmed)
+}

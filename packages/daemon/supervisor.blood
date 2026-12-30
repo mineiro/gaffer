@@ -1,5 +1,5 @@
 // The daemon's single-owner event loop: socket IPC server, mDNS browser,
-// reconcile timers, and offloaded blocking HTTP via worker tasks.
+// reconcile timers, and offloaded device I/O via worker tasks.
 namespace gafferd
 
 pub const WORKER_COUNT: u64 = 4u64
@@ -10,175 +10,37 @@ pub const SIGNAL_CHECK_NS: u64 = 200_000_000u64
 // Worker offload protocol
 // ---------------------------------------------------------------------------
 
-pub enum WorkerJob {
-    GetState { id: str, addr: str, port: u16, seq: u64 },
-    PutState { id: str, addr: str, port: u16, state: gaffer.core.state.LightState, caps: gaffer.core.accessory.Capabilities, seq: u64 },
-    GetInfo { id: str, addr: str, port: u16 },
-    GetSettings { id: str, addr: str, port: u16, seq: u64 },
-    PutSettings { id: str, addr: str, port: u16, settings: gaffer.core.settings.LightSettings, caps: gaffer.core.accessory.Capabilities, seq: u64 },
-    GetBattery { id: str, addr: str, port: u16 },
-    Identify { id: str, addr: str, port: u16 }
+struct WorkerJob {
+    id: str,
+    endpoint: Endpoint,
+    route_revision: Option<u64>,
+    seq: u64,
+    request: DriverRequest
 }
 
-pub enum WorkerReply {
-    State { id: str, seq: u64, pushed: bool, ok: bool, partial: PartialState, error: str },
-    Info { id: str, ok: bool, info: AccessoryInfo },
-    Settings { id: str, seq: u64, ok: bool, settings: gaffer.core.settings.LightSettings, error: str },
-    Battery { id: str, ok: bool, battery: gaffer.core.settings.BatteryInfo },
-    Identified { id: str }
+struct WorkerReply {
+    job: WorkerJob,
+    result: Result<DriverResponse, str>
 }
 
-fn execute_job(move job: WorkerJob) -> WorkerReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    match move job {
-        .GetState { id, addr, port, seq } => {
-            let res: Result<PartialState, ElgatoError> = try {
-                .Ok(get_state(addr, port)?)
-            } catch {
-                e => .Err(e)
-            }
-            match res {
-                .Ok(p) => WorkerReply.State {
-                    id: id,
-                    seq: seq,
-                    pushed: false,
-                    ok: true,
-                    partial: p,
-                    error: ""
-                },
-                .Err(e) => WorkerReply.State {
-                    id: id,
-                    seq: seq,
-                    pushed: false,
-                    ok: false,
-                    partial: PartialState.empty(),
-                    error: e.message()
-                }
-            }
-        },
-        .PutState { id, addr, port, state, caps, seq } => {
-            let res: Result<PartialState, ElgatoError> = try {
-                .Ok(put_state(addr, port, state, caps)?)
-            } catch {
-                e => .Err(e)
-            }
-            match res {
-                .Ok(p) => WorkerReply.State {
-                    id: id,
-                    seq: seq,
-                    pushed: true,
-                    ok: true,
-                    partial: p,
-                    error: ""
-                },
-                .Err(e) => WorkerReply.State {
-                    id: id,
-                    seq: seq,
-                    pushed: true,
-                    ok: false,
-                    partial: PartialState.empty(),
-                    error: e.message()
-                }
-            }
-        },
-        .GetInfo { id, addr, port } => {
-            let res: Result<AccessoryInfo, ElgatoError> = try {
-                .Ok(get_info(addr, port)?)
-            } catch {
-                e => .Err(e)
-            }
-            match res {
-                .Ok(info) => WorkerReply.Info { id: id, ok: true, info: info },
-                .Err(_) => WorkerReply.Info { id: id, ok: false, info: AccessoryInfo.empty() }
-            }
-        },
-        .GetSettings { id, addr, port, seq } => {
-            let res: Result<gaffer.core.settings.LightSettings, ElgatoError> = try {
-                .Ok(get_settings(addr, port)?)
-            } catch {
-                e => .Err(e)
-            }
-            match res {
-                .Ok(settings) => WorkerReply.Settings {
-                    id: id,
-                    seq: seq,
-                    ok: true,
-                    settings: settings,
-                    error: ""
-                },
-                .Err(e) => WorkerReply.Settings {
-                    id: id,
-                    seq: seq,
-                    ok: false,
-                    settings: gaffer.core.settings.LightSettings.default(),
-                    error: e.message()
-                }
-            }
-        },
-        .PutSettings { id, addr, port, settings, caps, seq } => {
-            let res: Result<gaffer.core.settings.LightSettings, ElgatoError> = try {
-                .Ok(put_settings(addr, port, settings, caps)?)
-            } catch {
-                e => .Err(e)
-            }
-            match res {
-                .Ok(updated) => WorkerReply.Settings {
-                    id: id,
-                    seq: seq,
-                    ok: true,
-                    settings: updated,
-                    error: ""
-                },
-                .Err(e) => WorkerReply.Settings {
-                    id: id,
-                    seq: seq,
-                    ok: false,
-                    settings: gaffer.core.settings.LightSettings.default(),
-                    error: e.message()
-                }
-            }
-        },
-        .GetBattery { id, addr, port } => {
-            let res: Result<gaffer.core.settings.BatteryInfo, ElgatoError> = try {
-                .Ok(get_battery(addr, port)?)
-            } catch {
-                e => .Err(e)
-            }
-            match res {
-                .Ok(battery) => WorkerReply.Battery { id: id, ok: true, battery: battery },
-                .Err(_) => WorkerReply.Battery {
-                    id: id,
-                    ok: false,
-                    battery: gaffer.core.settings.BatteryInfo {
-                        power_source: 0u8,
-                        level_hundredths: 0u16,
-                        status: 0u8,
-                        current_battery_voltage_mv: 0u32,
-                        input_charge_voltage_mv: 0u32,
-                        input_charge_current_ma: 0u32
-                    }
-                }
-            }
-        },
-        .Identify { id, addr, port } => {
-            let _ok: bool = try {
-                identify(addr, port)?
-                true
-            } catch {
-                ElgatoError.InvalidAddress { .. } | ElgatoError.Net { .. } | ElgatoError.Timeout
-                    | ElgatoError.TooLarge | ElgatoError.BadStatus { .. }
-                    | ElgatoError.BadResponse { .. } | ElgatoError.Device { .. }
-                    | ElgatoError.InvalidJson => false
-            }
-            WorkerReply.Identified { id: id }
-        }
+fn LightRecord.job(l: LightRecord, move request: DriverRequest) -> WorkerJob {
+    let seq = match request {
+        .GetSettings | .PutSettings { .. } => l.settings_seq,
+        _ => l.pushes
     }
+    WorkerJob { id: l.id.clone(), endpoint: l.endpoint.clone(), route_revision: l.route_revision, seq, request }
+}
+
+fn execute_job(move job: WorkerJob) -> WorkerReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Fs, GlowHid } {
+    let result = job.endpoint.execute(job.request)
+    WorkerReply { job, result }
 }
 
 fn worker_loop(
     move jobs: std.sync.Receiver<WorkerJob>,
     move out: std.sync.Sink<WorkerReply>,
     move wake: std.sys.Waker
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Fs, GlowHid } {
     let running = true
     while running {
         match jobs.recv_timeout(WORKER_POLL_NS) {
@@ -208,6 +70,7 @@ fn clone_receiver<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>) -> std.sy
 }
 
 fn enqueue_job(jobs: std.sync.Channel<WorkerJob>, move job: WorkerJob) {
+    if job.route_revision.is_none() { return }
     match jobs.try_send(move job) {
         .Ok(_) => (),
         .Err(err) => match err {
@@ -393,18 +256,9 @@ fn flush_dirty(mut s: RuntimeState, now_ns: u64, jobs: std.sync.Channel<WorkerJo
     for p in due {
         let idx_opt = s.world.find(p.id)
         let .Some(i) = idx_opt else { continue }
-        let addr = s.world.lights[i].endpoint.ip.clone()
-        let port = s.world.lights[i].endpoint.port
-        let caps = s.world.lights[i].caps.clone()
+        let caps = s.world.lights[i].profile.caps.clone()
         s.world.lights[i].push_pending = true
-        enqueue_job(jobs, WorkerJob.PutState {
-            id: p.id.clone(),
-            addr: addr,
-            port: port,
-            state: p.state,
-            caps: caps,
-            seq: p.seq
-        })
+        enqueue_job(jobs, s.world.lights[i].job(.Write { state: p.state, caps }))
     }
 }
 
@@ -434,23 +288,19 @@ fn ids_of(changes: [(str, Changed)]) -> Vec<str> {
 fn refresh_one(mut s: RuntimeState, id: str, jobs: std.sync.Channel<WorkerJob>) {
     let idx_opt = s.world.find(id)
     let .Some(i) = idx_opt else { return }
-    let addr = s.world.lights[i].endpoint.ip.clone()
-    let port = s.world.lights[i].endpoint.port
-    let seq = s.world.lights[i].pushes
-    let need_info = !s.world.lights[i].info_fetched
-    let need_settings = s.world.lights[i].settings.is_none()
-    // PUT returns the fixture state. A concurrent GET with the same sequence
-    // could arrive later with the old level and undo a successful write.
-    if !s.world.lights[i].push_pending {
-        enqueue_job(jobs, WorkerJob.GetState { id: id.clone(), addr: addr.clone(), port: port, seq: seq })
+    let light = s.world.lights[i]
+    // A simultaneous read with the same sequence could undo a successful write.
+    let read = !light.push_pending && !light.serial_read_pending && light.route_revision.is_some()
+    if read {
+        enqueue_job(jobs, light.job(.Refresh))
     }
-    if need_info {
-        enqueue_job(jobs, WorkerJob.GetInfo { id: id.clone(), addr: addr.clone(), port: port })
+    if light.profile.info && !light.info_fetched {
+        enqueue_job(jobs, light.job(.Info))
     }
-    if need_settings {
-        let sseq = s.world.lights[i].settings_seq
-        enqueue_job(jobs, WorkerJob.GetSettings { id: id.clone(), addr: addr.clone(), port: port, seq: sseq })
+    if light.profile.settings && light.settings.is_none() {
+        enqueue_job(jobs, light.job(.GetSettings))
     }
+    if read && light.profile.serial_io { s.world.lights[i].serial_read_pending = true }
 }
 
 fn refresh_all(mut s: RuntimeState, jobs: std.sync.Channel<WorkerJob>) {
@@ -464,39 +314,21 @@ fn refresh_all(mut s: RuntimeState, jobs: std.sync.Channel<WorkerJob>) {
 }
 
 fn battery_all(mut s: RuntimeState, jobs: std.sync.Channel<WorkerJob>) {
-    let ids: Vec<str> = Vec.new()
-    for i in 0..s.world.lights.len() {
-        if s.world.lights[i].online() && s.world.lights[i].caps.supports_battery {
-            ids.push(s.world.lights[i].id.clone())
-        }
-    }
-    for id in ids {
-        let idx_opt = s.world.find(id)
-        if idx_opt is .Some(i) {
-            enqueue_job(jobs, WorkerJob.GetBattery {
-                id: id.clone(),
-                addr: s.world.lights[i].endpoint.ip.clone(),
-                port: s.world.lights[i].endpoint.port
-            })
+    for light in s.world.lights {
+        if light.online() && light.profile.caps.supports_battery {
+            enqueue_job(jobs, light.job(.Battery))
         }
     }
 }
 
-fn on_found_light(mut s: RuntimeState, found: Discovered, now_ns: u64, jobs: std.sync.Channel<WorkerJob>) {
-    let ip = found.address.text()
+fn on_found_light(mut s: RuntimeState, found: DriverDevice, jobs: std.sync.Channel<WorkerJob>) -> bool {
     let known = s.world.find(found.id) is .Some(_)
-    s.world.on_found(
-        found.id,
-        ip,
-        found.port,
-        found.name,
-        found.model
-    )
+    if !s.world.discover(found) { return false }
     if !known {
         s.world.apply_lamp_prefs(s.loaded, found.id)
     }
-    let _ = now_ns
     refresh_one(mut s, found.id, jobs)
+    true
 }
 
 fn on_lapsed(mut s: RuntimeState, fullname: str, now_ns: u64, jobs: std.sync.Channel<WorkerJob>) {
@@ -516,9 +348,9 @@ fn process_mdns_events(
     for ev in events {
         match ev {
             .Found { found } => {
-                let sighting = s.tracker.resolved(found.fullname, found.id)
-                let _ = sighting
-                on_found_light(mut s, found, now_ns, jobs)
+                if on_found_light(mut s, found.device(), jobs) {
+                    let _ = s.tracker.resolved(found.fullname, found.id)
+                }
             },
             .Lapsed { fullname } => on_lapsed(mut s, fullname, now_ns, jobs)
         }
@@ -526,83 +358,64 @@ fn process_mdns_events(
 }
 
 fn handle_reply(mut s: RuntimeState, move reply: WorkerReply, now_ns: u64, jobs: std.sync.Channel<WorkerJob>) {
-    match move reply {
-        .State { id, seq, pushed, ok, partial, error } => {
-            let idx_opt = s.world.find(id)
-            let .Some(idx) = idx_opt else { return }
-            let stale = seq != s.world.lights[idx].pushes
-            if pushed && !stale { s.world.lights[idx].push_pending = false }
+    let WorkerReply { job, result } = reply
+    let id = job.id.clone()
+    let .Some(idx) = s.world.find(id) else { return }
+    if job.route_revision.is_none() || job.route_revision != s.world.lights[idx].route_revision { return }
+    if job.endpoint != s.world.lights[idx].endpoint { return }
+    let pushed = job.request is .Write { .. }
+    if job.request is .Refresh { s.world.lights[idx].serial_read_pending = false }
+    let stale = job.seq != s.world.lights[idx].pushes
+    if pushed && !stale { s.world.lights[idx].push_pending = false }
+    let recovered = match move result {
+        .Err(error) => {
+            if !stale {
+                if pushed { s.world.on_push_error(id, error, now_ns) }
+                else if job.request is .Refresh { s.world.on_refresh_error(id, error, now_ns) }
+            }
+            return
+        },
+        .Ok(.Report { partial }) => {
             let old_kelvin = s.world.lights[idx].desired.kelvin
-            if ok {
-                let recovered = s.world.hear_partial(id, partial, stale, now_ns)
-                if pushed && !stale {
-                    s.world.on_push_ok(id)
-                }
-                let new_kelvin = s.world.lights[idx].desired.kelvin
-                if new_kelvin != old_kelvin && s.world.options.tungsten {
-                    s.tops_dirty = true
-                }
-                if recovered {
-                    // Re-initialise the accessory after an offline spell.
-                    let addr = s.world.lights[idx].endpoint.ip.clone()
-                    let port = s.world.lights[idx].endpoint.port
-                    s.world.mark_info_stale(id)
-                    enqueue_job(jobs, WorkerJob.GetInfo { id: id.clone(), addr: addr.clone(), port: port })
-                    if s.world.lights[idx].caps.supports_battery {
-                        enqueue_job(jobs, WorkerJob.GetBattery { id: id.clone(), addr: addr, port: port })
-                    }
-                }
-            } else if !stale {
-                if pushed {
-                    s.world.on_push_error(id, error, now_ns)
-                } else {
-                    s.world.on_refresh_error(id, error, now_ns)
-                }
+            let back = s.world.hear_partial(id, partial, stale, now_ns)
+            if s.world.lights[idx].desired.kelvin != old_kelvin && s.world.options.tungsten {
+                s.tops_dirty = true
             }
+            back
         },
-        .Info { id, ok, info } => {
-            if ok {
-                let before_battery_cap = match s.world.find(id) {
-                    .Some(i) => s.world.lights[i].caps.supports_battery,
-                    .None => false
-                }
-                s.world.update_info(id, info, now_ns)
-                let idx_opt = s.world.find(id)
-                if idx_opt is .Some(idx) {
-                    let addr = s.world.lights[idx].endpoint.ip.clone()
-                    let port = s.world.lights[idx].endpoint.port
-                    if s.world.lights[idx].settings.is_none() {
-                        let sseq = s.world.lights[idx].settings_seq
-                        enqueue_job(jobs, WorkerJob.GetSettings { id: id.clone(), addr: addr.clone(), port: port, seq: sseq })
-                    }
-                    let battery_cap = s.world.lights[idx].caps.supports_battery
-                    if battery_cap && !before_battery_cap && s.world.lights[idx].online() {
-                        enqueue_job(jobs, WorkerJob.GetBattery { id: id.clone(), addr: addr, port: port })
-                    }
-                }
+        .Ok(.Unconfirmed) => {
+            if stale { return }
+            s.world.unconfirmed(idx, pushed, now_ns)
+        },
+        .Ok(.Info { info }) => {
+            let had_battery = s.world.lights[idx].profile.caps.supports_battery
+            s.world.update_info(id, info, now_ns)
+            let light = s.world.lights[idx]
+            if light.profile.settings && light.settings.is_none() {
+                enqueue_job(jobs, light.job(.GetSettings))
             }
-        },
-        .Settings { id, seq, ok, settings, error } => {
-            if ok {
-                let fresh = match s.world.find(id) {
-                    .Some(idx) => s.world.lights[idx].settings_seq == seq,
-                    .None => false
-                }
-                if fresh {
-                    s.world.update_settings(id, settings)
-                }
-            } else {
-                let _ = error
+            if !had_battery && light.profile.caps.supports_battery && light.online() {
+                enqueue_job(jobs, light.job(.Battery))
             }
+            return
         },
-        .Battery { id, ok, battery } => {
-            if ok {
-                s.world.update_battery(id, battery)
-            }
+        .Ok(.Settings { settings }) => {
+            if s.world.lights[idx].settings_seq == job.seq { s.world.update_settings(id, settings) }
+            return
         },
-        .Identified { id } => {
-            let _ = id
-        }
+        .Ok(.Battery { battery }) => return s.world.update_battery(id, battery),
+        .Ok(.Identified) => return
+    }
+    if pushed && !stale { s.world.on_push_ok(id) }
+    // Confirm the settled setting. Do not insert a blocking query between
+    // fade steps or while a newer fader move is waiting to go out.
+    if pushed && !stale && s.world.lights[idx].profile.serial_io && !s.world.lights[idx].busy() {
+        refresh_one(mut s, id, jobs)
+    }
+    if recovered {
+        let light = s.world.lights[idx]
+        if light.profile.info { enqueue_job(jobs, light.job(.Info)) }
+        if light.profile.caps.supports_battery { enqueue_job(jobs, light.job(.Battery)) }
     }
 }
 
@@ -616,6 +429,10 @@ pub struct Args {
     pub mdns_port: u16,
     pub no_mdns: bool,
     pub devices: Vec<StaticDevice>,
+    panels: Vec<DriverDevice> = [],
+    glow_usb: bool = false,
+    glow_sim: Option<str> = .None,
+    diagnose_glow: bool = false,
     pub help: bool,
     pub version: bool,
     pub error: str
@@ -709,7 +526,12 @@ fn parse_args(args: Vec<str>, default_socket: str, default_config: str) -> Args 
         } else if a == "--no-mdns" {
             out.no_mdns = true
             i += 1u64
-        } else if a == "--socket" || a == "--config" || a == "--device" || a == "--mdns-port" {
+        } else if a == "--experimental-litra-glow" || a == "--diagnose-litra-glow" {
+            if a == "--experimental-litra-glow" { out.glow_usb = true }
+            else { out.diagnose_glow = true }
+            i += 1
+        } else if a == "--socket" || a == "--config" || a == "--device" || a == "--sim-panel"
+            || a == "--sim-litra-glow" || a == "--mdns-port" {
             if i + 1u64 >= args.len() {
                 out.error = "${a} needs a value"
                 break
@@ -726,6 +548,23 @@ fn parse_args(args: Vec<str>, default_socket: str, default_config: str) -> Args 
             } else if a == "--device" {
                 match parse_device_arg(v) {
                     .Ok(d) => out.devices.push(d),
+                    .Err(msg) => out.error = msg
+                }
+            } else if a == "--sim-litra-glow" {
+                if out.glow_sim.is_some() || !v.starts_with("/") || v.len() > std.os.UNIX_PATH_MAX || v.contains("\0") {
+                    out.error = "--sim-litra-glow needs one absolute Unix socket path"
+                } else {
+                    out.glow_sim = .Some(v.clone())
+                }
+            } else if a == "--sim-panel" {
+                match panel_device(v) {
+                    .Ok(d) => {
+                        if out.panels.any({ panel => panel.id == d.id || panel.endpoint == d.endpoint }) {
+                            out.error = "duplicate --sim-panel ID or socket"
+                        } else {
+                            out.panels.push(d)
+                        }
+                    },
                     .Err(msg) => out.error = msg
                 }
             } else if a == "--mdns-port" {
@@ -755,16 +594,23 @@ fn parse_args(args: Vec<str>, default_socket: str, default_config: str) -> Args 
             break
         }
     }
+    if out.glow_usb && (out.glow_sim.is_some() || out.diagnose_glow) {
+        out.error = "--experimental-litra-glow cannot be combined with a Glow simulator or diagnostic"
+    }
     out
 }
 
 fn print_help() needs { std.sys.Stdio } {
     let out = "gafferd ${gaffer.core.VERSION}\n\n"
-    out.push("The gaffer daemon. Owns Elgato Key Light discovery and state.\n\n")
+    out.push("The gaffer daemon. Owns lighting discovery and state.\n\n")
     out.push("usage: gafferd [options]\n")
     out.push("  --socket PATH      Unix socket to listen on\n")
     out.push("  --config PATH      config.toml location\n")
     out.push("  --device IP[:PORT] add a static-endpoint device (repeatable)\n")
+    out.push("  --sim-panel ID=PATH  connect a simulated write-only panel via Unix socket\n")
+    out.push("  --experimental-litra-glow  enable one connected Logitech Litra Glow (USB)\n")
+    out.push("  --diagnose-litra-glow      query one Glow without changing settings, then exit\n")
+    out.push("  --sim-litra-glow PATH      use a private Unix socket instead of USB\n")
     out.push("  --mdns-port PORT   mDNS UDP port (default 5353)\n")
     out.push("  --no-mdns          do not browse mDNS\n")
     out.push("  --version, -V      print version and build id\n")
@@ -1016,18 +862,21 @@ fn handle_request(
             let ids = s.world.selected_ids(selector)
             let blink = s.world.nod(ids.clone(), now_ns)
             flush_dirty(mut s, now_ns, jobs)
-            for bid in blink {
-                match s.world.find(bid) {
-                    .Some(i) => enqueue_job(jobs, WorkerJob.Identify {
-                        id: bid.clone(),
-                        addr: s.world.lights[i].endpoint.ip.clone(),
-                        port: s.world.lights[i].endpoint.port
-                    }),
-                    .None => ()
+            let matched: Vec<str> = []
+            for lid in ids {
+                let .Some(i) = s.world.find(lid) else { continue }
+                if s.world.lights[i].route_revision.is_none() { continue }
+                if blink.contains(lid) {
+                    if !s.world.lights[i].profile.identify { continue }
+                    enqueue_job(jobs, s.world.lights[i].job(.Identify))
                 }
+                matched.push(lid.clone())
+            }
+            if !ids.is_empty() && matched.is_empty() {
+                return err_result(id, "identify is unavailable for the selected lights")
             }
             let desk = snapshot(s, true)
-            ok_result(id, gaffer.ipc.ResponsePayload.Matched { ids: ids, desk: desk })
+            ok_result(id, gaffer.ipc.ResponsePayload.Matched { ids: matched, desk: desk })
         },
         .Rescan => {
             s.rescan_requested = true
@@ -1189,14 +1038,15 @@ fn handle_request(
                     let .Some(idx) = idx_opt else {
                         return err_result(id, "no light matches ${selector}")
                     }
+                    if s.world.lights[idx].route_revision.is_none() { return err_result(id, "waiting for rediscovery") }
+                    if !s.world.lights[idx].profile.settings {
+                        return err_result(id, "this light does not support device settings")
+                    }
                     let settings = match s.world.lights[idx].settings {
                         .Some(v) => v.clone(),
                         .None => gaffer.core.settings.LightSettings.default()
                     }
-                    let addr = s.world.lights[idx].endpoint.ip.clone()
-                    let port = s.world.lights[idx].endpoint.port
-                    let sseq = s.world.lights[idx].settings_seq
-                    enqueue_job(jobs, WorkerJob.GetSettings { id: lid.clone(), addr: addr, port: port, seq: sseq })
+                    enqueue_job(jobs, s.world.lights[idx].job(.GetSettings))
                     ok_result(id, gaffer.ipc.ResponsePayload.Settings { id: lid, settings: settings })
                 },
                 .None => err_result(id, "no light matches ${selector}")
@@ -1209,25 +1059,19 @@ fn handle_request(
                     let .Some(idx) = idx_opt else {
                         return err_result(id, "no light matches ${selector}")
                     }
+                    if s.world.lights[idx].route_revision.is_none() { return err_result(id, "waiting for rediscovery") }
+                    if !s.world.lights[idx].profile.settings {
+                        return err_result(id, "this light does not support device settings")
+                    }
                     let current = match s.world.lights[idx].settings {
                         .Some(v) => v.clone(),
                         .None => gaffer.core.settings.LightSettings.default()
                     }
                     let next = gaffer.core.settings.apply_settings_patch(current, patch)
                     s.world.lights[idx].settings_seq = s.world.lights[idx].settings_seq + 1u64
-                    let sseq = s.world.lights[idx].settings_seq
                     s.world.update_settings(lid, next)
-                    let addr = s.world.lights[idx].endpoint.ip.clone()
-                    let port = s.world.lights[idx].endpoint.port
-                    let caps = s.world.lights[idx].caps.clone()
-                    enqueue_job(jobs, WorkerJob.PutSettings {
-                        id: lid.clone(),
-                        addr: addr,
-                        port: port,
-                        settings: next.clone(),
-                        caps: caps,
-                        seq: sseq
-                    })
+                    let caps = s.world.lights[idx].profile.caps.clone()
+                    enqueue_job(jobs, s.world.lights[idx].job(.PutSettings { settings: next.clone(), caps }))
                     ok_result(id, gaffer.ipc.ResponsePayload.Settings {
                         id: lid,
                         settings: next.clone()
@@ -1841,6 +1685,7 @@ priv fn run_test_ipc_loop(listener_raw: i32, cfg_path: str) -> u8 needs {
 // ---------------------------------------------------------------------------
 
 pub fn run_main() -> u8 needs {
+    GlowHid,
     std.sys.Stdio,
     std.sys.Env,
     std.sys.Net,
@@ -1857,6 +1702,7 @@ pub fn run_main() -> u8 needs {
 }
 
 pub fn run_daemon(args_vec: Vec<str>) -> u8 needs {
+    GlowHid,
     std.sys.Stdio,
     std.sys.Env,
     std.sys.Net,
@@ -1889,6 +1735,7 @@ pub fn run_daemon(args_vec: Vec<str>) -> u8 needs {
         print_help()
         return 0u8
     }
+    if parsed.diagnose_glow { return diagnose_glow(parsed.glow_sim) }
     let _signals = block_shutdown_signals()
 
     // Load config; a malformed file is left untouched (healthy=false).
@@ -1915,6 +1762,25 @@ pub fn run_daemon(args_vec: Vec<str>) -> u8 needs {
     for i in 0..parsed.devices.len() {
         let d = parsed.devices[i].clone()
         let _ = world.add_static_device(d.address, d.port, d.name, 0u64)
+    }
+    for panel in parsed.panels {
+        if world.discover(panel) { world.apply_lamp_prefs(loaded, panel.id) }
+    }
+    if parsed.glow_usb || parsed.glow_sim.is_some() {
+        let route: GlowRoute = match parsed.glow_sim {
+            .Some(path) => .Simulator { path },
+            .None => try {
+                let (key, _) = glow_native("", .None)?
+                .Usb { key }
+            } catch {
+                GlowError { message } => {
+                    std.sys.Stdio.eprintln("gafferd: $message")
+                    return 1
+                }
+            }
+        }
+        let glow = glow_device(route)
+        if world.discover(glow) { world.apply_lamp_prefs(loaded, glow.id) }
     }
 
     let sock_path = parsed.socket_path.clone()

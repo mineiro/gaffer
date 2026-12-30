@@ -1,0 +1,43 @@
+namespace gafferd
+
+// Fictional white panel. Replace these example frames with independent,
+// anonymized samples from your device. Keep transport out of these tests.
+// Byte 0: command (0x10) or report (0x90); then power, %, and hundreds of K.
+priv fn example_encode(state: gaffer.core.state.LightState) -> Vec<u8> {
+    let power: u8 = if state.on { 1 } else { 0 }
+    [0x10, power, state.brightness, ((state.kelvin + 50) / 100).to_u8()]
+}
+
+priv fn example_decode(frame: Vec<u8>) -> Result<PartialState, str> {
+    if frame.len() != 4 || frame[0] != 0x90 { return .Err("expected a four-byte report") }
+    if frame[1] > 1 || frame[2] > 100 || frame[3] < 29 || frame[3] > 70 {
+        return .Err("invalid power, level or temperature")
+    }
+    .Ok(PartialState {
+        on: .Some(frame[1] == 1),
+        brightness: .Some(frame[2]),
+        kelvin: .Some(frame[3].to_u16() * 100),
+        color_mode: .Some(.Cct),
+        ..PartialState.empty()
+    })
+}
+
+test "driver: example writes" {
+    check_driver_writes(DriverWrites<Vec<u8>> {
+        mix: gaffer.core.state.LightState.cct(true, 75, 4200),
+        normal: [0x10, 1, 75, 42],
+        half: [0x10, 1, 38, 42],
+        blackout: [0x10, 0, 75, 42]
+    }) { state => example_encode(state) }
+}
+
+test "driver: example reports" {
+    let report: Vec<u8> = [0x90, 0, 0, 56]
+    check_driver_report(report, PartialState {
+        on: .Some(false), brightness: .Some(0), kelvin: .Some(5600),
+        color_mode: .Some(.Cct), ..PartialState.empty()
+    }, [0x90, 1]) { frame => example_decode(frame) }
+    assert example_decode([]).is_err()
+    assert example_decode([0x90, 1, 101, 42]).is_err()
+    assert example_decode([0x10, 1, 75, 42]).is_err()
+}

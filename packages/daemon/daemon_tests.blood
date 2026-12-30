@@ -8,11 +8,15 @@ priv fn ls(on: bool, brightness: u8, kelvin: u16) -> gaffer.core.state.LightStat
     gaffer.core.state.LightState.cct(on, brightness, kelvin)
 }
 
+fn test_endpoint(last: u8 = 10) -> Endpoint {
+    .Elgato { ip: std.sys.Ipv4Addr.from_octets([192, 0, 2, last]), port: 9123 }
+}
+
 priv fn rec(id: str, name: str, state: gaffer.core.state.LightState, online: bool) -> LightRecord {
-    let r = LightRecord.new(id, name, "Elgato Key Light MK.2", Endpoint.new("192.0.2.10", 9123))
+    let r = LightRecord.new(id, name, "Elgato Key Light MK.2", test_endpoint())
     r.desired = state
     if online {
-        r.reported = .Some(state)
+        r.feedback = .Reported { state }
     }
     r
 }
@@ -1031,16 +1035,13 @@ test "invalid static device entries are skipped" {
 // World state machine
 // ---------------------------------------------------------------------------
 
-test "base urls are built only from address and port" {
-    let e = Endpoint.new("192.0.2.10", 9123u16)
-    assert e.base_url() == "http://192.0.2.10:9123"
-    let v6 = Endpoint.new("2001:db8::1", 9123u16)
-    assert v6.base_url() == "http://[2001:db8::1]:9123"
-    let e2 = Endpoint.new("127.0.0.1", 11434u16)
-    let url = e2.base_url()
-    assert url.starts_with("http://")
-    let after = url[7u64..].clone()
-    assert !after.contains("/") && !after.contains("#") && !after.contains("?") && !after.contains("@")
+test "Elgato routes accept only parsed addresses and ports" {
+    assert test_endpoint().address() == "192.0.2.10"
+    let w = World.new()
+    for address in ["example.com", "192.0.2.10/", "192.0.2.10#x", "192.0.2.10?x", "a@192.0.2.10"] {
+        assert w.add_static_device(address, 9123, .None, 0).is_err()
+    }
+    assert w.lights.is_empty()
 }
 
 test "a named selector adjusts relative to that light" {
@@ -1101,7 +1102,7 @@ test "a command matching nothing touches nothing" {
 test "re-issuing a command pushes when hardware disagrees" {
     let w = two_world()
     let ia = w.find("a") ?? 0u64
-    w.lights[ia].reported = .Some(ls(true, 5, 4000))
+    w.lights[ia].feedback = .Reported { state: ls(true, 5, 4000) }
     let touched = w.apply(Target.Id { id: "a" }, patch_brightness_set(40), 0u64)
     assert touched.len() == 1u64 && touched[0u64].0 == "a"
     assert w.lights[ia].dirty_since_ns == .Some(0u64)
@@ -1119,11 +1120,11 @@ test "a genuine no-op does not mark the light dirty" {
 test "offline members are excluded from the aggregate" {
     let w = two_world()
     let ib = w.find("b") ?? 0u64
-    w.lights[ib].reported = .None
+    w.lights[ib].feedback = .Offline
     assert w.group_state() is .Some { value: gaffer.core.state.LightState { brightness: 40u8, .. } }
     assert w.online_count() == 1u32
     let ia = w.find("a") ?? 0u64
-    w.lights[ia].reported = .None
+    w.lights[ia].feedback = .Offline
     assert w.group_state() is .Some { value: gaffer.core.state.LightState { brightness: 50u8, .. } }
     assert w.online_count() == 0u32
     assert World.new().group_state() is .None
@@ -1173,9 +1174,9 @@ test "applying the resolved state again changes nothing" {
     let _ = w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 0u64)
     let ia = w.find("a") ?? 0u64
     let ib = w.find("b") ?? 0u64
-    w.lights[ia].reported = .Some(w.lights[ia].desired)
+    w.lights[ia].feedback = .Reported { state: w.lights[ia].desired }
     w.lights[ia].dirty_since_ns = .None
-    w.lights[ib].reported = .Some(w.lights[ib].desired)
+    w.lights[ib].feedback = .Reported { state: w.lights[ib].desired }
     w.lights[ib].dirty_since_ns = .None
     assert w.apply(Target.Id { id: "a" }, patch_brightness_set(50), 10u64).len() == 0u64
     assert w.apply(Target.Id { id: "b" }, gaffer.core.state.StatePatch.empty(), 20u64).len() == 0u64
@@ -1478,7 +1479,7 @@ test "tungsten keeps the chosen temperature while adopting another hand" {
     let _ = w.set_option("tungsten", true)
     let warm = ls(true, 10, 4400)
     let r = rec("a", "Key Light Left", warm, false)
-    r.reported = .Some(gaffer.core.hand.shown(warm, true))
+    r.feedback = .Reported { state: gaffer.core.hand.shown(warm, true) }
     w.insert(r)
     let ia = w.find("a") ?? 0u64
     w.hear("a", gaffer.core.hand.shown(warm, true), false, 0u64)
@@ -1490,10 +1491,10 @@ test "tungsten keeps the chosen temperature while adopting another hand" {
     let w2 = World.new()
     let _ = w2.set_option("tungsten", true)
     let r2 = rec("a", "Key Light Left", warm, false)
-    r2.reported = .None
+    r2.feedback = .Offline
     w2.insert(r2)
     let ia2 = w2.find("a") ?? 0u64
-    w2.lights[ia2].reported = .None
+    w2.lights[ia2].feedback = .Offline
     w2.hear("a", ls(true, 70, 5600), true, 0u64)
     assert w2.lights[ia2].online()
     assert w2.lights[ia2].desired == warm
@@ -1513,7 +1514,7 @@ test "after a restart the remembered temperature comes back only if borne out" {
     w.set_tops([("a", 4400u16)])
     w.insert(rec("a", "Key Light Left", gaffer.core.state.LightState.default(), false))
     let ia = w.find("a") ?? 0u64
-    w.lights[ia].reported = .None
+    w.lights[ia].feedback = .Offline
     let warm = ls(true, 10, 4400)
     let _ = w.hear("a", gaffer.core.hand.shown(warm, true), false, 0u64)
     assert w.lights[ia].desired == warm
@@ -1657,7 +1658,7 @@ test "a lamp never heard from is not planned for" {
     let w = two_world()
     let _ = w.set_option("fade", true)
     let ia = w.find("a") ?? 0u64
-    w.lights[ia].reported = .None
+    w.lights[ia].feedback = .Offline
     let _ = ask(mut w, "a", patch_brightness_set(90), 0u64)
     assert w.lights[ia].flight.len() == 0u64
     assert w.take_due(1_000_000_000u64, DEBOUNCE_NS).len() == 1u64
@@ -1801,7 +1802,7 @@ test "nod dips once and respects rest and busy" {
     let w3 = two_world()
     let _ = w3.set_option("nod", true)
     let ia3 = w3.find("a") ?? 0u64
-    w3.lights[ia3].reported = .Some(ls(false, 40, 4000))
+    w3.lights[ia3].feedback = .Reported { state: ls(false, 40, 4000) }
     assert w3.nod(["a"], 0u64) == ["a"]
 }
 
@@ -1839,7 +1840,7 @@ test "three-strike offline hysteresis keeps last report until the third failure"
     assert w.lights[ia].consecutive_failures == 2u8
     w.on_refresh_error("a", "connect refused", 3u64)
     assert !w.lights[ia].online()
-    assert w.lights[ia].reported is .None
+    assert w.lights[ia].reported() is .None
     assert w.lights[ia].consecutive_failures == 3u8
     // Recovery resets strikes and marks accessory-info stale for immediate re-init.
     w.lights[ia].info_fetched = true
@@ -1924,16 +1925,18 @@ test "push retry success through hear clears backoff and keeps newest intent" {
     assert w.lights[ia].desired.brightness == 80u8
 }
 
-test "on_found updates routes and migrates static endpoints" {
+test "discovery updates routes and migrates static endpoints" {
     let w = World.new()
-    w.on_found("00005E005301", "192.0.2.10", 9123u16, "Kitchen", "Elgato Key Light MK.2")
+    let device = DriverDevice { id: "00005E005301", name: "Kitchen", model: "Elgato Key Light MK.2", endpoint: test_endpoint() }
+    assert w.discover(device)
     assert w.lights.len() == 1u64
     let ia = w.find("00005E005301") ?? 0u64
     assert w.lights[ia].device_name == "Kitchen"
-    assert w.lights[ia].endpoint.ip == "192.0.2.10"
+    assert w.lights[ia].endpoint == test_endpoint()
     let rev1 = w.revision
-    w.on_found("00005E005301", "192.0.2.11", 9123u16, "Kitchen", "Elgato Key Light MK.2")
-    assert w.lights[ia].endpoint.ip == "192.0.2.11"
+    device.endpoint = test_endpoint(11)
+    assert w.discover(device)
+    assert w.lights[ia].endpoint == test_endpoint(11)
     assert w.revision > rev1
 
     let w2 = World.new()
@@ -1942,7 +1945,7 @@ test "on_found updates routes and migrates static endpoints" {
     if added is .Ok(id) {
         assert w2.find(id) is .Some(_)
     }
-    w2.on_found("AAAABBBBCCCC", "192.0.2.50", 9123u16, "Discovered", "Elgato Key Light")
+    assert w2.discover(DriverDevice { id: "AAAABBBBCCCC", name: "Discovered", model: "Elgato Key Light", endpoint: test_endpoint(50) })
     assert w2.lights.len() == 1u64
     assert w2.find("AAAABBBBCCCC") is .Some(_)
     assert !w2.lights[0u64].is_static
@@ -1961,7 +1964,7 @@ test "static devices add validate rename hide remove and snapshot" {
     }
     assert id == "IPC000020AP9123"
     let ia = w.find(id) ?? 0u64
-    assert w.lights[ia].endpoint.port == 9123u16
+    assert w.lights[ia].endpoint == test_endpoint()
     assert w.lights[ia].name() == "Desk Lamp"
     assert w.static_devices.len() == 1u64
     assert w.rename_device(id, "Studio Key")
@@ -1984,7 +1987,7 @@ test "static devices add validate rename hide remove and snapshot" {
 
 test "update info battery and settings populate the light view" {
     let w = World.new()
-    w.on_found("00005E005301", "192.0.2.10", 9123u16, "Lamp", "")
+    assert w.discover(DriverDevice { id: "00005E005301", name: "Lamp", model: "", endpoint: test_endpoint() })
     let id = "00005E005301"
     let info = AccessoryInfo {
         display_name: .Some("Desk Left"),
@@ -2009,8 +2012,8 @@ test "update info battery and settings populate the light view" {
     assert w.lights[ia].firmware == "1.0.4"
     assert w.lights[ia].firmware_build == 199u32
     assert w.lights[ia].serial_number == "SN-1"
-    assert w.lights[ia].board_type == 205u16
-    assert w.lights[ia].caps.kind is gaffer.core.accessory.AccessoryKind.KeyLightMk2
+    assert w.lights[ia].profile.caps.board_type == 205u16
+    assert w.lights[ia].profile.caps.kind is gaffer.core.accessory.AccessoryKind.KeyLightMk2
     assert w.lights[ia].info_fetched
     w.update_battery(id, gaffer.core.settings.BatteryInfo {
         power_source: 1u8,

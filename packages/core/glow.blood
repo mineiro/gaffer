@@ -1,0 +1,20 @@
+namespace gaffer.core.glow
+
+// The USB driver and the hardware-free desk use the same physical scale.
+pub const MODEL: str = "Logitech Litra Glow"
+pub const MIN_KELVIN: u16 = 2700
+pub const MAX_KELVIN: u16 = 6500
+pub const STEP: u16 = 100
+pub const MIN_LUMENS: u16 = 20
+pub const MAX_LUMENS: u16 = 250
+
+pub fn lumens(percent: u8) -> u16 {
+    MIN_LUMENS + (std.num.min(percent, 100u8).to_u16() * (MAX_LUMENS - MIN_LUMENS) + 50) / 100
+}
+
+/// Convert an in-range lamp report to the nearest fader position.
+pub fn brightness(value: u16) -> u8 {
+    let span = MAX_LUMENS - MIN_LUMENS
+    let offset = std.num.clamp(value, MIN_LUMENS, MAX_LUMENS) - MIN_LUMENS
+    ((offset * 100 + span / 2) / span).to_u8()
+}

@@ -19,6 +19,15 @@ pub fn clamp_kelvin(kelvin: u16) -> u16 {
     }
 }
 
+/// Round desk edits to a device's Kelvin steps. Native reports can extend
+/// beyond the desk range and must bypass this conversion.
+pub fn stepped_kelvin(kelvin: u16, min: u16, max: u16, step: u16) -> u16 {
+    let offset = (std.num.clamp(clamp_kelvin(kelvin), min, max) - min).to_u32()
+    let unit = std.num.max(step.to_u32(), 1)
+    let rounded = min.to_u32() + ((offset + unit / 2) / unit) * unit
+    std.num.min(max.to_u32(), rounded).to_u16()
+}
+
 /// Kelvin (2900..=7000) to Elgato mired (143..=344).
 pub fn kelvin_to_mired(kelvin: u16) -> u16 {
     let k: u32 = clamp_kelvin(kelvin).to_u32()

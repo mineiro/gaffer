@@ -1,0 +1,167 @@
+namespace gafferd
+
+// Test a protocol before it has a transport. The encoder sees the same output
+// the worker would receive. Nothing here starts a worker or opens a socket.
+@derive(Copy)
+struct DriverWrites<Frame> {
+    mix: gaffer.core.state.LightState,
+    normal: Frame,
+    half: Frame,
+    blackout: Frame
+}
+
+priv fn driver_push(mut world: World, now: u64) -> gaffer.core.state.LightState {
+    let due = world.take_due(now, 0)
+    assert due.len() == 1
+    due[0].state
+}
+
+fn check_driver_writes<Frame: Eq>(
+    sample: DriverWrites<Frame>,
+    encode: gaffer.core.state.LightState -> Frame
+) {
+    assert sample.mix.on && sample.mix.brightness >= 2 && sample.mix == sample.mix.clamped()
+    let world = World.new()
+    world.insert(LightRecord.new("A", "Sample", "", test_endpoint()))
+    assert world.hear("A", sample.mix, false, 0)
+    assert world.set_output(50, "", 1)
+    assert encode(driver_push(mut world, 1)) == sample.half
+    world.set_blackout(true, 2)
+    assert encode(driver_push(mut world, 2)) == sample.blackout
+    world.set_blackout(false, 3)
+    assert encode(driver_push(mut world, 3)) == sample.half
+    world.reset_output(4)
+    assert encode(driver_push(mut world, 4)) == sample.normal
+    assert world.lights[0].desired == sample.mix
+}
+
+// Check the exact fields the hardware supplied, before the daemon fills
+// gaps. A write-only protocol can use check_driver_writes independently.
+fn check_driver_report<Frame, Fault>(
+    report: Frame,
+    expected: PartialState,
+    malformed: Frame,
+    decode: Frame -> Result<PartialState, Fault>
+) {
+    assert expected != PartialState.empty()
+    let .Ok(fields) = decode(report) else { assert false; return }
+    assert fields == expected
+    assert decode(malformed).is_err()
+}
+
+test "driver: Elgato Key Light through the production JSON codec" {
+    let caps = gaffer.core.accessory.capabilities_for_board(53)
+    check_driver_writes(DriverWrites<str> {
+        mix: gaffer.core.state.LightState.cct(true, 75, 4000),
+        normal: r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":75,"temperature":250}]}"#,
+        half: r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":38,"temperature":250}]}"#,
+        blackout: r#"{"numberOfLights":1,"lights":[{"on":0,"brightness":75,"temperature":250}]}"#
+    }) { state => put_state_body(state, caps) }
+    check_driver_report(
+        r#"{"lights":[{"on":0,"temperature":250}]}"#,
+        PartialState { on: .Some(false), kelvin: .Some(4000), color_mode: .Some(.Cct), ..PartialState.empty() },
+        r#"{"lights":["#
+    ) { body => try parse_lights_json(body) }
+}
+
+test "driver: Elgato Light Strip preserves HSV under Master and Blackout" {
+    let caps = gaffer.core.accessory.capabilities_for_board(206)
+    check_driver_writes(DriverWrites<str> {
+        mix: gaffer.core.state.LightState.hsv(true, 60, 217, 76),
+        normal: r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":60,"hue":217,"saturation":76}]}"#,
+        half: r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":30,"hue":217,"saturation":76}]}"#,
+        blackout: r#"{"numberOfLights":1,"lights":[{"on":0,"brightness":60,"hue":217,"saturation":76}]}"#
+    }) { state => put_state_body(state, caps) }
+    check_driver_report(
+        r#"{"lights":[{"hue":217,"saturation":76}]}"#,
+        PartialState { color_mode: .Some(.Hsv), hue: .Some(217), saturation: .Some(76), ..PartialState.empty() },
+        r#"{"errors":[{"code":"busy"}]}"#
+    ) { body => try parse_lights_json(body) }
+}
+
+test "driver: an Elgato acknowledgement without fields cannot confirm output" {
+    let bytes = std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n")
+    let .Complete { response, consumed } = try_parse_http_response(bytes) else { assert false; return }
+    assert consumed == bytes.len() && elgato_report(parse_write_response(response)?, true)? is .Unconfirmed
+    assert (try parse_write_response(HttpResponse { status: 500, body: "" })).is_err()
+    assert (try parse_write_response(HttpResponse { status: 200, body: "{" })).is_err()
+    let empty = parse_lights_json(r#"{"lights":[]}"#)?
+    assert (try elgato_report(empty, false)).is_err()
+    let ack = elgato_report(empty, true)?
+    assert ack is .Unconfirmed
+    let s = ipc_live_state()
+    let jobs = std.sync.Channel.new<WorkerJob>(0)
+    defer std.sync.Channel.release<WorkerJob>(move jobs)
+    let _ = s.world.set_alone("demo", 75, 0)
+    flush_dirty(mut s, DEBOUNCE_NS, jobs)
+    let .Ok(job) = jobs.try_recv() else { assert false; return }
+    handle_reply(mut s, WorkerReply { job, result: .Ok(ack) }, DEBOUNCE_NS, jobs)
+    assert s.world.lights[0].feedback == .Unconfirmed && !s.world.lights[0].busy()
+    assert s.world.lights[0].desired.brightness == 75 && s.world.light_view(0).reported.is_none()
+    let read = s.world.lights[0].job(.Refresh)
+    let report = elgato_report(parse_lights_json(r#"{"lights":[{"brightness":75}]}"#)?, false)?
+    handle_reply(mut s, WorkerReply { job: read, result: .Ok(report) }, DEBOUNCE_NS + 1, jobs)
+    assert s.world.lights[0].reported() == .Some(s.world.lights[0].desired)
+}
+
+test "driver: Elgato settings use their own sequence across concurrent state writes" {
+    provide { std.sys.Host } {
+        let s = ipc_live_state()
+        let jobs = std.sync.Channel.new<WorkerJob>(0)
+        defer std.sync.Channel.release<WorkerJob>(move jobs)
+        let read = s.world.lights[0].job(.GetSettings)
+        let patch = gaffer.core.settings.SettingsPatch { power_on_brightness: .Some(61) }
+        assert handle_request(mut s, 1, .UpdateSettings { selector: "demo", patch }, 0, jobs).envelope.ok
+        let .Ok(write) = jobs.try_recv() else { assert false; return }
+        assert write.seq == read.seq + 1 && write.request is .PutSettings { .. }
+        let _ = s.world.set_alone("demo", 45, 0)
+        let _ = s.world.take_due(0, 0)
+        let _ = s.world.set_alone("demo", 65, 1)
+        let _ = s.world.take_due(1, 0)
+        let old = gaffer.core.settings.LightSettings.default()
+        handle_reply(mut s, WorkerReply { job: read, result: .Ok(.Settings { settings: old }) }, 1, jobs)
+        let .Some(current) = s.world.lights[0].settings else { assert false; return }
+        assert current.power_on_brightness == 61 && write.seq != s.world.lights[0].pushes
+        let updated = current.clone()
+        updated.power_on_brightness = 60
+        handle_reply(mut s, WorkerReply { job: write, result: .Ok(.Settings { settings: updated.clone() }) }, 2, jobs)
+        assert s.world.lights[0].settings == .Some(updated)
+    }
+}
+
+test "driver: a reused address cannot receive another light's pending edits" {
+    provide { std.sys.Host } {
+        let s = ipc_live_state()
+        s.world = World.new()
+        let jobs = std.sync.Channel.new<WorkerJob>(0)
+        defer std.sync.Channel.release<WorkerJob>(move jobs)
+        let first = DriverDevice { id: "AAA", name: "Left", model: "", endpoint: test_endpoint() }
+        let second = DriverDevice { id: "BBB", name: "Right", model: "", endpoint: test_endpoint() }
+        assert s.world.discover(first)
+        assert s.world.hear(first.id, gaffer.core.state.LightState.cct(true, 60, 4000), false, 0)
+        let _ = s.world.set_alone(first.id, 48, 0)
+        flush_dirty(mut s, DEBOUNCE_NS, jobs)
+        let .Ok(old) = jobs.try_recv() else { assert false; return }
+        assert old.request is .Write { .. }
+        assert s.world.discover(second)
+        assert s.world.lights.len() == 2 && s.world.light_view(0).address.is_empty()
+        assert s.world.add_static_device("192.0.2.10", 9123, .None, 1).is_err()
+        let partial = PartialState { brightness: .Some(48) }
+        handle_reply(mut s, WorkerReply { job: old, result: .Ok(.Report { partial }) }, DEBOUNCE_NS + 1, jobs)
+        assert s.world.online_count() == 0 && s.world.lights[1].sent.is_none()
+        refresh_one(mut s, first.id, jobs)
+        assert !handle_request(mut s, 1, .Identify { selector: first.id.clone() }, DEBOUNCE_NS + 2, jobs).envelope.ok
+        assert !handle_request(mut s, 2, .GetSettings { selector: first.id.clone() }, DEBOUNCE_NS + 3, jobs).envelope.ok
+        let _ = s.world.set_alone(first.id, 72, DEBOUNCE_NS + 4)
+        flush_dirty(mut s, 3 * DEBOUNCE_NS, jobs)
+        assert jobs.try_recv().is_err() && s.world.next_due(DEBOUNCE_NS).is_none()
+
+        first.endpoint = test_endpoint(11)
+        assert s.world.discover(first)
+        flush_dirty(mut s, 3 * DEBOUNCE_NS, jobs)
+        let .Ok(current) = jobs.try_recv() else { assert false; return }
+        let .Write { state, .. } = current.request else { assert false; return }
+        assert current.id == first.id && current.endpoint == first.endpoint && state.brightness == 72
+        assert jobs.try_recv().is_err() && s.world.lights[1].endpoint == second.endpoint
+    }
+}

@@ -1,0 +1,133 @@
+// IOKit and CoreFoundation, using the worker's current run loop. No
+// background HID thread, global handles, exclusive capture or vendor daemon.
+namespace gafferd
+
+@derive(Copy)
+@repr(C)
+struct GlowCallback { priv tag: u8 }
+
+@target(os: "macos")
+shareable extern service GlowHid {
+    fn manager(allocator: u64, options: u32) -> u64 = "IOHIDManagerCreate"
+    fn matching(manager: u64, filter: u64) = "IOHIDManagerSetDeviceMatching"
+    fn devices(manager: u64) -> u64 = "IOHIDManagerCopyDevices"
+    fn count(set: u64) -> i64 = "CFSetGetCount"
+    fn values(set: u64, @ptr mut out: [u64]) = "CFSetGetValues"
+    fn release(obj: u64) = "CFRelease"
+    fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn type_id(obj: u64) -> u64 = "CFGetTypeID"
+    fn string_type() -> u64 = "CFStringGetTypeID"
+    fn number_type() -> u64 = "CFNumberGetTypeID"
+    fn get_string(obj: u64, mut out: [u8], encoding: u32) -> u8 = "CFStringGetCString"
+    fn get_number(obj: u64, kind: i64, @ptr mut out: [i32]) -> u8 = "CFNumberGetValue"
+    fn property(device: u64, key: u64) -> u64 = "IOHIDDeviceGetProperty"
+    fn open(device: u64, options: u32) -> i32 = "IOHIDDeviceOpen"
+    fn close(device: u64, options: u32) -> i32 = "IOHIDDeviceClose"
+    fn write(device: u64, kind: u32, id: i64, packet: [u8]) -> i32 = "IOHIDDeviceSetReport"
+    fn current() -> u64 = "CFRunLoopGetCurrent"
+    fn run(mode: u64, seconds: f64, once: u8) -> i32 = "CFRunLoopRunInMode"
+    fn schedule(device: u64, run_loop: u64, mode: u64) = "IOHIDDeviceScheduleWithRunLoop"
+    fn unschedule(device: u64, run_loop: u64, mode: u64) = "IOHIDDeviceUnscheduleFromRunLoop"
+    fn listen(device: u64, mut buffer: [u8], cb: std.ffi.CFn<GlowCallback>, @ptr mut ctx: [u8])
+        = "IOHIDDeviceRegisterInputReportCallback"
+    @c_symbol("gaffer_glow_input")
+    fn callback() -> std.ffi.CFn<GlowCallback>
+}
+
+priv const GLOW_UTF8: u32 = 0x08000100
+
+priv fn glow_property(device: u64, name: std.ffi.CStr) -> u64 needs { GlowHid } {
+    let key = GlowHid.string(0, name, GLOW_UTF8)
+    if key == 0 { return 0 }
+    defer GlowHid.release(key)
+    GlowHid.property(device, key)
+}
+
+priv fn glow_number(device: u64, name: std.ffi.CStr) -> i32 needs { GlowHid } {
+    let obj = glow_property(device, name)
+    if obj == 0 || GlowHid.type_id(obj) != GlowHid.number_type() { return -1 }
+    let out: [i32; 1] = [0]
+    if GlowHid.get_number(obj, 3, mut out) == 0 { return -1 }
+    out[0]
+}
+
+priv fn glow_text(device: u64, name: std.ffi.CStr) -> str needs { GlowHid } fails { GlowError } {
+    let obj = glow_property(device, name)
+    if obj == 0 { return "" }
+    let out: [u8; 256] = [0; 256]
+    if GlowHid.type_id(obj) != GlowHid.string_type() || GlowHid.get_string(obj, mut out, GLOW_UTF8) == 0 {
+        fail GlowError { message: "invalid Glow USB property" }
+    }
+    glow_string(out)?
+}
+
+fn glow_mac(key: str, request: Option<DriverRequest>) -> (str, DriverResponse)
+    needs { GlowHid, std.os.Libc, std.sys.Clock } fails { GlowError } {
+    let manager = GlowHid.manager(0, 0)
+    if manager == 0 { fail GlowError { message: "cannot enumerate HID devices" } }
+    defer GlowHid.release(manager)
+    // Enumerate without opening the manager (which would open every match).
+    GlowHid.matching(manager, 0)
+    let devices = GlowHid.devices(manager)
+    if devices == 0 { fail GlowError { message: "no USB HID devices" } }
+    defer GlowHid.release(devices)
+    let count = GlowHid.count(devices)
+    if count < 1 || count > 4096 { fail GlowError { message: "unexpected HID device count" } }
+    let list: Vec<u64> = Vec.filled(count.to_u64(), 0)
+    GlowHid.values(devices, mut list)
+    let device = 0u64
+    for d in list {
+        if glow_number(d, c"VendorID") != 0x046d || glow_number(d, c"ProductID") != 0xc900
+            || glow_number(d, c"PrimaryUsagePage") != 0xff43 || glow_text(d, c"Transport")? != "USB" { continue }
+        if device != 0 { fail GlowError { message: "connect only one Litra Glow" } }
+        device = d
+    }
+    if device == 0 { fail GlowError { message: "no matching USB Litra Glow interface" } }
+    let actual = glow_key(glow_text(device, c"SerialNumber")?)
+    glow_check_key(key, actual)?
+    let .Some(op) = request else { return (actual, .Unconfirmed) }
+    if GlowHid.open(device, 0) != 0 { fail GlowError { message: "cannot open Glow; check USB access" } }
+    defer GlowHid.close(device, 0)
+    (actual, glow_session(.Mac { device }, op)?)
+}
+
+// The context is a 21-byte allocation owned by glow_mac_exchange. Only the
+// scheduled thread can enter this callback; it unschedules before teardown.
+// The last byte selects the pending GET. Never retain the OS report pointer.
+@c_fn("gaffer_glow_input")
+pub fn glow_input(ctx: u64, status: i32, _sender: u64, kind: u32, id: u32, report: u64, size: i64) {
+    if status != 0 || kind != 0 || id != 0x11 || size != 20 || report == 0 || ctx == 0 { return }
+    provide { std.Unsafe } {
+        let src = std.ffi.Ptr.from_raw<u8>(report)
+        let dest = std.ffi.MutPtr.from_raw<u8>(ctx)
+        if src.read_at(0) != 0x11 || src.read_at(1) != 0xff || src.read_at(2) != 4
+            || src.read_at(3) != dest.read_at(20) { return }
+        for i in 0..20u64 { dest.write_at(i, src.read_at(i)) }
+    }
+}
+
+fn glow_mac_exchange(device: u64, packet: Vec<u8>, read: bool, deadline: u64) -> Vec<u8>
+    needs { GlowHid, std.sys.Clock } fails { GlowError } {
+    if !read {
+        if GlowHid.write(device, 1, 0x11, packet) != 0 { fail GlowError { message: "Glow write failed" } }
+        return []
+    }
+    let mode = GlowHid.string(0, c"GafferGlow", GLOW_UTF8)
+    if mode == 0 { fail GlowError { message: "cannot schedule Glow input" } }
+    defer GlowHid.release(mode)
+    let run_loop = GlowHid.current()
+    let buffer: Vec<u8> = Vec.filled(64, 0)
+    let ctx: Vec<u8> = Vec.filled(21, 0)
+    ctx[20] = packet[3]
+    GlowHid.listen(device, mut buffer, GlowHid.callback(), mut ctx)
+    defer GlowHid.listen(device, mut buffer, std.ffi.CFn.null<GlowCallback>(), mut ctx)
+    GlowHid.schedule(device, run_loop, mode)
+    defer GlowHid.unschedule(device, run_loop, mode)
+    if GlowHid.write(device, 1, 0x11, packet) != 0 { fail GlowError { message: "Glow query failed" } }
+    while std.sys.Clock.now() < deadline {
+        let status = GlowHid.run(mode, 0.01, 1)
+        if ctx[0] == 0x11 { return ctx.slice(0, 20) }
+        if status == 1 || status == 2 { break }
+    }
+    fail GlowError { message: "Glow readback timed out" }
+}

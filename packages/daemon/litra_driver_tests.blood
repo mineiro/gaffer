@@ -1,0 +1,193 @@
+namespace gafferd
+
+// Public Glow vectors: timrogers/litra-rs e05d931, src/lib.rs. Construct
+// expected bytes independently of the driver's packet builder.
+priv fn glow_vector(command: u8, hi: u8, lo: u8) -> Vec<u8> {
+    [0x11, 0xff, 4, command, hi, lo, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "driver: Litra Glow command order, lumen rounding, Master and Blackout" {
+    let on = glow_vector(0x1c, 1, 0)
+    let off = glow_vector(0x1c, 0, 0)
+    let white = glow_vector(0x9c, 0x10, 0x68)
+    let full = glow_vector(0x4c, 0, 193)
+    check_driver_writes(DriverWrites<Vec<Vec<u8>>> {
+        mix: gaffer.core.state.LightState.cct(true, 75, 4200),
+        normal: [full.clone(), white.clone(), on.clone()],
+        half: [glow_vector(0x4c, 0, 107), white.clone(), on],
+        blackout: [off, full, white]
+    }) { state => glow_writes(state) }
+    let min = glow_writes(gaffer.core.state.LightState.cct(true, 0, 2700))
+    assert min[0] == glow_vector(0x4c, 0, 20) && min[1] == glow_vector(0x9c, 0x0b, 0x54)
+    let max = glow_writes(gaffer.core.state.LightState.cct(true, 100, 7000))
+    assert max[0] == glow_vector(0x4c, 0, 250) && max[1] == glow_vector(0x9c, 0x19, 0x64)
+    assert glow_writes(gaffer.core.state.LightState.cct(true, 50, 4150))[1] == glow_vector(0x9c, 0x10, 0x68)
+}
+
+test "driver: Glow reads require matching long reports and plausible values" {
+    let frames: Vec<Vec<u8>> = [glow_vector(1, 1, 0), glow_vector(0x31, 0, 135), glow_vector(0x81, 0x0f, 0xa0)]
+    check_driver_report(frames, PartialState {
+        on: .Some(true), brightness: .Some(50), kelvin: .Some(4000), color_mode: .Some(.Cct)
+    }, frames.slice(0, 2)) { reports => try glow_reading(reports) }
+    for index in 0..3u64 {
+        let bad = frames.clone()
+        for i in 0..4u64 {
+            bad[index][i] = 0
+            assert (try glow_reading(bad)).is_err()
+            bad[index][i] = frames[index][i]
+        }
+        bad[index] = frames[index].slice(0, 19)
+        assert (try glow_reading(bad)).is_err()
+    }
+    for invalid in [glow_vector(1, 2, 0), glow_vector(0x31, 0, 19), glow_vector(0x31, 0, 251),
+        glow_vector(0x81, 0x0a, 0x28), glow_vector(0x81, 0x0f, 0xa1), glow_vector(0x81, 0x19, 0xc8)] {
+        let bad = frames.clone()
+        let index = if invalid[3] == 1 { 0u64 } else if invalid[3] == 0x31 { 1u64 } else { 2u64 }
+        bad[index] = invalid.clone()
+        assert (try glow_reading(bad)).is_err()
+    }
+    for level in 0..101u64 {
+        let writes = glow_writes(gaffer.core.state.LightState.cct(true, level.to_u8(), 4000))
+        frames[1][5] = writes[0][5]
+        assert glow_reading(frames)?.brightness == .Some(level.to_u8())
+    }
+}
+
+test "driver: native Glow temperature is preserved in feedback, clamped only for the desk" {
+    let w = World.new()
+    let device = glow_device(.Simulator { path: "/private/light" })
+    assert w.discover(device)
+    let partial = glow_reading([glow_vector(1, 0, 0), glow_vector(0x31, 0, 20), glow_vector(0x81, 0x0a, 0x8c)])?
+    assert w.hear_partial(device.id, partial, false, 0)
+    assert w.lights[0].desired == gaffer.core.state.LightState.cct(false, 0, 2900)
+    assert w.light_view(0).reported == .Some(gaffer.core.state.LightState.cct(false, 0, 2700))
+    assert w.take_due(0, 0).is_empty()
+    let line = glow_diagnostic(.Report { partial }, false)?
+    assert line.contains("on=false brightness=0% temperature=2700K") && !line.contains(device.id)
+}
+
+test "driver: Glow opt-in, privacy, stable identity and replacement guard" {
+    provide { std.sys.Host } {
+        let defaults = parse_args([], "s", "c")
+        assert !defaults.glow_usb && !defaults.diagnose_glow && defaults.glow_sim.is_none()
+        assert parse_args(["--experimental-litra-glow"], "s", "c").glow_usb
+        let simulated = parse_args(["--sim-litra-glow", "/private/mock", "--diagnose-litra-glow"], "s", "c")
+        assert !simulated.glow_usb && simulated.diagnose_glow && simulated.error.is_empty()
+        let invalid: Vec<Vec<str>> = [["--sim-litra-glow"], ["--sim-litra-glow", "relative"],
+            ["--sim-litra-glow", "/dev/\0"], ["--sim-litra-glow", "/s", "--sim-litra-glow", "/t"],
+            ["--experimental-litra-glow", "--sim-litra-glow", "/s"],
+            ["--diagnose-litra-glow", "--experimental-litra-glow"]]
+        for bad in invalid {
+            assert !parse_args(bad, "s", "c").error.is_empty()
+        }
+        let key = glow_key("FAKE_SERIAL_123")
+        assert key.len() == 20 && key == glow_key("FAKE_SERIAL_123\n") && glow_key("") == "SINGLE"
+        assert (try glow_check_key(key, key)).is_ok()
+        assert (try glow_check_key(key, glow_key("replacement"))).is_err()
+        assert (try glow_check_key(key, "SINGLE")).is_err()
+        let w = World.new()
+        assert w.discover(glow_device(.Usb { key }))
+        assert w.discover(glow_device(.Simulator { path: "/private/mock" }))
+        assert !std.json.encode(w.light_view(0)).contains("FAKE_SERIAL")
+        assert !std.json.encode(w.light_view(1)).contains("/private/mock")
+        assert w.light_view(0).address.is_empty() && w.light_view(0).serial_number.is_empty()
+    }
+}
+
+test "driver: Linux Glow enumeration filters USB IDs and HID items before opening a device" {
+    assert !glow_descriptor([0x06, 0x43, 0xff, 0x85])
+    assert !glow_descriptor([0x07, 0x06, 0x43, 0xff, 0, 0x85, 0x11])
+    assert !glow_descriptor([0x06, 0x43, 0xff, 0x85, 0x10])
+    assert (try glow_string([65, 66])).is_err()
+    assert glow_string([65, 66, 0])? == "AB"
+    provide { std.sys.MemFs } {
+        for i in 0..4u64 {
+            let dir = "/sys/class/hidraw/hidraw$i/device"
+            std.sys.Fs.make_dir_all(dir)?
+            let product = if i == 0 { "C901" } else { "C900" }
+            std.sys.write_text("$dir/uevent", "HID_ID=0003:0000046D:0000$product\nHID_NAME=Example\n")?
+            let page: u8 = if i == 1 { 0 } else { 0x43 }
+            std.sys.Fs.write("$dir/report_descriptor", [0x06, page, 0xff, 0x0a, 2, 2, 0xa1, 1, 0x85, 0x11, 0xc0])?
+            if i == 2 { assert glow_linux_node()? == "hidraw2" }
+            else { assert (try glow_linux_node()).is_err() }
+        }
+    }
+}
+
+// Exercise both native report boundaries with synthetic input, without
+// opening a device or calling the HID manager.
+priv extern service GlowFixture {
+    @c_symbol("gaffer_glow_input")
+    fn callback() -> std.ffi.CFn<GlowCallback>
+    fn deliver(@ptr mut ctx: [u8], status: i32, sender: u64, kind: u32, id: u32, packet: [u8]) = "gaffer_glow_input"
+}
+
+test "driver: the Glow input callback accepts only its own complete query" {
+    provide { GlowFixture } {
+        assert !GlowFixture.callback().is_null()
+        let ctx: Vec<u8> = Vec.filled(21, 0)
+        ctx[20] = 0x31
+        let frame = glow_vector(0x31, 0, 135)
+        GlowFixture.deliver(mut ctx, 0, 1, 0, 0x11, glow_vector(0x4c, 0, 20))
+        GlowFixture.deliver(mut ctx, 0, 1, 0, 0x11, frame[0..19])
+        GlowFixture.deliver(mut ctx, -1, 1, 0, 0x11, frame)
+        GlowFixture.deliver(mut ctx, 0, 1, 0, 0x10, frame)
+        assert ctx[0] == 0
+        GlowFixture.deliver(mut ctx, 0, 1, 0, 0x11, frame)
+        assert ctx.slice(0, 20) == frame && ctx[20] == 0x31
+    }
+}
+
+test "driver: hidraw framing accepts one report and times out on a truncated one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (client, server) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let reply = glow_vector(1, 1, 0)
+        let query = glow_packet(1)
+        std.sys.Net.send(server, reply)?
+        let result = glow_fd_exchange(client.borrow(), .Hidraw, query, true, std.sys.Clock.now() + 500_000_000)?
+        assert result == reply
+        std.sys.Net.send(server, reply[0..19])?
+        let err = try glow_fd_exchange(client.borrow(), .Hidraw, query, true, std.sys.Clock.now() + 10_000_000)
+        assert err is .Err(GlowError { message }) && message == "Glow readback timed out"
+    }
+}
+
+test "driver: Glow serializes refresh, edits, retries and independent confirmation" {
+    provide { std.sys.Host } {
+        let s = ipc_live_state()
+        s.world = World.new()
+        let device = glow_device(.Simulator { path: "/private/mock" })
+        assert s.world.discover(device)
+        let jobs = std.sync.Channel.new<WorkerJob>(0)
+        defer std.sync.Channel.release<WorkerJob>(move jobs)
+        refresh_all(mut s, jobs)
+        refresh_one(mut s, device.id, jobs)
+        let .Ok(read) = jobs.try_recv() else { assert false; return }
+        assert read.request is .Refresh && jobs.try_recv().is_err()
+        let _ = s.world.set_alone(device.id, 70, 0)
+        flush_dirty(mut s, DEBOUNCE_NS, jobs)
+        assert jobs.try_recv().is_err() && s.world.next_due(0).is_none()
+        handle_reply(mut s, WorkerReply { job: read, result: .Err("read timeout") }, DEBOUNCE_NS, jobs)
+        flush_dirty(mut s, DEBOUNCE_NS, jobs)
+        let .Ok(write) = jobs.try_recv() else { assert false; return }
+        refresh_all(mut s, jobs)
+        assert write.request is .Write { .. } && jobs.try_recv().is_err()
+        handle_reply(mut s, WorkerReply { job: write, result: .Err("unplugged") }, DEBOUNCE_NS, jobs)
+        let due = DEBOUNCE_NS + 250_000_000
+        flush_dirty(mut s, due - 1, jobs)
+        assert jobs.try_recv().is_err()
+        flush_dirty(mut s, due, jobs)
+        let .Ok(retry) = jobs.try_recv() else { assert false; return }
+        handle_reply(mut s, WorkerReply { job: retry, result: .Ok(.Unconfirmed) }, due, jobs)
+        assert s.world.lights[0].feedback == .Unconfirmed
+        let .Ok(confirm) = jobs.try_recv() else { assert false; return }
+        assert confirm.request is .Refresh && jobs.try_recv().is_err()
+        let partial = PartialState { brightness: .Some(63), on: .Some(true), kelvin: .Some(5100) }
+        handle_reply(mut s, WorkerReply { job: confirm, result: .Ok(.Report { partial }) }, due + 1, jobs)
+        assert s.world.light_view(0).reported == .Some(gaffer.core.state.LightState.cct(true, 63, 5100))
+        assert s.world.lights[0].desired.brightness == 63 && s.world.lights[0].retry_count == 0
+    }
+}

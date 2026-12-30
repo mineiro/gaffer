@@ -1,6 +1,6 @@
 namespace gafferd
 
-priv fn ipc_live_state() -> RuntimeState {
+fn ipc_live_state() -> RuntimeState {
     let w = World.new()
     w.insert(rec("demo", "Demo Light", ls(true, 50, 4000), true))
     RuntimeState {
@@ -11,7 +11,7 @@ priv fn ipc_live_state() -> RuntimeState {
         next_refresh_ns: 0u64, next_battery_ns: 0u64, rescan_requested: false
     }
 }
-priv fn ipc_live_call(mut s: RuntimeState, move req: gaffer.ipc.Request, now_ns: u64) -> gaffer.ipc.ResponseEnvelope needs { std.sys.Fs, std.sys.Stdio } {
+fn ipc_live_call(mut s: RuntimeState, move req: gaffer.ipc.Request, now_ns: u64) -> gaffer.ipc.ResponseEnvelope needs { std.sys.Fs, std.sys.Stdio } {
     let jobs: std.sync.Channel<WorkerJob> = std.sync.Channel.new<WorkerJob>(0u64)
     let result = handle_request(mut s, 1u64, move req, now_ns, jobs)
     std.sync.Channel.release<WorkerJob>(move jobs)
@@ -110,8 +110,9 @@ test "slow writes coalesce faders and blackout per light without blocking other 
     let tick = DEBOUNCE_NS + 1
     let _ = ask(mut s.world, "a", patch_brightness_set(80), 0)
     flush_dirty(mut s, tick, jobs)
-    let .Ok(.PutState { id, seq, state, .. }) = jobs.try_recv() else { assert false; return }
-    assert id == "a" && state.brightness == 80
+    let .Ok(first) = jobs.try_recv() else { assert false; return }
+    let .Write { state, .. } = first.request else { assert false; return }
+    assert first.id == "a" && state.brightness == 80
     for n in 2..20u64 {
         let _ = ask(mut s.world, "a", patch_brightness_set(n.to_i32()), n * tick)
         flush_dirty(mut s, (n + 1) * tick, jobs)
@@ -120,17 +121,21 @@ test "slow writes coalesce faders and blackout per light without blocking other 
     assert s.world.next_due(DEBOUNCE_NS).is_none()
     s.world.set_blackout(true, 21 * tick)
     flush_dirty(mut s, 22 * tick, jobs)
-    let .Ok(.PutState { id: other, state: off, .. }) = jobs.try_recv() else { assert false; return }
-    assert other == "b" && !off.on && jobs.try_recv().is_err()
-    handle_reply(mut s, .State { id: "a", seq: seq - 1, pushed: true, ok: true,
-        error: "", partial: PartialState.empty() }, 23 * tick, jobs)
+    let .Ok(other) = jobs.try_recv() else { assert false; return }
+    let .Write { state: off, .. } = other.request else { assert false; return }
+    assert other.id == "b" && !off.on && jobs.try_recv().is_err()
+    let seq = first.seq
+    let old = first.clone()
+    old.seq -= 1
+    let partial = PartialState { brightness: .Some(state.brightness) }
+    handle_reply(mut s, WorkerReply { job: old, result: .Ok(.Report { partial }) }, 23 * tick, jobs)
     assert s.world.next_due(DEBOUNCE_NS).is_none()
-    handle_reply(mut s, .State { id: "a", seq, pushed: true, ok: true,
-        error: "", partial: PartialState.empty() }, 24 * tick, jobs)
+    handle_reply(mut s, WorkerReply { job: first, result: .Ok(.Report { partial }) }, 24 * tick, jobs)
     assert s.world.next_due(DEBOUNCE_NS).is_some()
     flush_dirty(mut s, 24 * tick, jobs)
-    let .Ok(.PutState { id: last, state: final, seq: next, .. }) = jobs.try_recv() else { assert false; return }
-    assert last == "a" && !final.on && final.brightness == 19 && next == seq + 1
+    let .Ok(last) = jobs.try_recv() else { assert false; return }
+    let .Write { state: final, .. } = last.request else { assert false; return }
+    assert last.id == "a" && !final.on && final.brightness == 19 && last.seq == seq + 1
     assert jobs.try_recv().is_err()
 }
 
@@ -140,16 +145,17 @@ test "a failed outstanding write releases the light for its scheduled retry" {
     defer std.sync.Channel.release<WorkerJob>(move jobs)
     let _ = ask(mut s.world, "demo", patch_brightness_set(64), 0)
     flush_dirty(mut s, DEBOUNCE_NS, jobs)
-    let .Ok(.PutState { seq, .. }) = jobs.try_recv() else { assert false; return }
+    let .Ok(job) = jobs.try_recv() else { assert false; return }
+    assert job.request is .Write { .. }
     let _ = ask(mut s.world, "demo", patch_brightness_set(75), DEBOUNCE_NS + 1)
-    handle_reply(mut s, .State { id: "demo", seq, pushed: true, ok: false,
-        error: "timeout", partial: PartialState.empty() }, DEBOUNCE_NS + 2, jobs)
+    handle_reply(mut s, WorkerReply { job, result: .Err("timeout") }, DEBOUNCE_NS + 2, jobs)
     let .Some(at) = s.world.next_due(DEBOUNCE_NS) else { assert false; return }
     assert at == DEBOUNCE_NS + 2 + 250_000_000
     flush_dirty(mut s, at - 1, jobs)
     assert jobs.try_recv().is_err()
     flush_dirty(mut s, at, jobs)
-    let .Ok(.PutState { state, .. }) = jobs.try_recv() else { assert false; return }
+    let .Ok(retry) = jobs.try_recv() else { assert false; return }
+    let .Write { state, .. } = retry.request else { assert false; return }
     assert state.brightness == 75
 }
 
@@ -162,23 +168,26 @@ test "a slow fade skips elapsed steps and refresh cannot race its writes" {
     let _ = s.world.set_option("fade", true)
     let _ = ask(mut s.world, "demo", patch_brightness_set(90), 0)
     flush_dirty(mut s, 0, jobs)
-    let .Ok(.PutState { seq, state, .. }) = jobs.try_recv() else { assert false; return }
+    let .Ok(first) = jobs.try_recv() else { assert false; return }
+    let .Write { state, .. } = first.request else { assert false; return }
+    let seq = first.seq
     assert state.brightness > 50 && state.brightness < 90
     refresh_one(mut s, "demo", jobs)
     let later = 2_000_000_000u64
     flush_dirty(mut s, later, jobs)
     assert jobs.try_recv().is_err() && s.world.next_due(DEBOUNCE_NS).is_none()
-    handle_reply(mut s, .State { id: "demo", seq, pushed: true, ok: true,
-        error: "", partial: PartialState.empty() }, later, jobs)
+    let step = PartialState { brightness: .Some(state.brightness) }
+    handle_reply(mut s, WorkerReply { job: first, result: .Ok(.Report { partial: step }) }, later, jobs)
     flush_dirty(mut s, later, jobs)
-    let .Ok(.PutState { seq: last, state: end, .. }) = jobs.try_recv() else { assert false; return }
-    assert last == seq + 1 && end.brightness == 90
-    handle_reply(mut s, .State { id: "demo", seq: last, pushed: true, ok: true,
-        error: "", partial: PartialState.empty() }, later + 1, jobs)
-    assert !s.world.lights[0].busy() && s.world.lights[0].reported == .Some(end)
+    let .Ok(last) = jobs.try_recv() else { assert false; return }
+    let .Write { state: end, .. } = last.request else { assert false; return }
+    assert last.seq == seq + 1 && end.brightness == 90
+    let partial = PartialState { brightness: .Some(end.brightness) }
+    handle_reply(mut s, WorkerReply { job: last, result: .Ok(.Report { partial }) }, later + 1, jobs)
+    assert !s.world.lights[0].busy() && s.world.lights[0].reported() == .Some(end)
     refresh_one(mut s, "demo", jobs)
-    let .Ok(.GetState { seq: read, .. }) = jobs.try_recv() else { assert false; return }
-    assert read == last && jobs.try_recv().is_err()
+    let .Ok(read) = jobs.try_recv() else { assert false; return }
+    assert read.request is .Refresh && read.seq == seq + 1 && jobs.try_recv().is_err()
 }
 
 test "stale worker replies cannot schedule retries or clear a newer failure" {
@@ -189,25 +198,27 @@ test "stale worker replies cannot schedule retries or clear a newer failure" {
     let old = s.world.take_due(1u64, 0u64)
     assert s.world.set_output(50u8, "", 2u64)
     let latest = s.world.take_due(3u64, 0u64)
-    let old_seq = old[0u64].seq
-    let seq = latest[0u64].seq
-    assert old_seq != seq
-    let report = s.world.lights[0u64].reported
+    let caps = s.world.lights[0].profile.caps.clone()
+    let job = s.world.lights[0].job(.Write { state: latest[0].state, caps: caps.clone() })
+    let late = s.world.lights[0].job(.Write { state: old[0].state, caps })
+    late.seq = old[0].seq
+    let read = s.world.lights[0].job(.Refresh)
+    read.seq = late.seq
+    assert late.seq != job.seq
+    let report = s.world.lights[0u64].reported()
     let rev = s.world.revision
-    for pushed in [true, false] {
-        handle_reply(mut s, .State { id: "demo", seq: old_seq, pushed, ok: false,
-            error: "late timeout", partial: PartialState.empty() }, 4u64, jobs)
+    for stale in [late.clone(), read] {
+        handle_reply(mut s, WorkerReply { job: stale.clone(), result: .Err("late timeout") }, 4u64, jobs)
     }
     assert s.world.revision == rev && !s.world.lights[0u64].busy()
     assert s.world.lights[0u64].consecutive_failures == 0u8
-    handle_reply(mut s, .State { id: "demo", seq, pushed: true, ok: false,
-        error: "retry", partial: PartialState.empty() }, 5u64, jobs)
+    handle_reply(mut s, WorkerReply { job, result: .Err("retry") }, 5u64, jobs)
     let retry_at = s.world.lights[0u64].retry_at_ns
     assert retry_at.is_some()
-    handle_reply(mut s, .State { id: "demo", seq: old_seq, pushed: true, ok: true, error: "",
-        partial: PartialState { brightness: .Some(40u8), ..PartialState.empty() } }, 6u64, jobs)
+    let partial = PartialState { brightness: .Some(40) }
+    handle_reply(mut s, WorkerReply { job: late, result: .Ok(.Report { partial }) }, 6u64, jobs)
     assert s.world.lights[0u64].retry_at_ns == retry_at
-    assert s.world.lights[0u64].last_error == "retry" && s.world.lights[0u64].reported == report
+    assert s.world.lights[0u64].last_error == "retry" && s.world.lights[0u64].reported() == report
     let retry = s.world.take_due(retry_at ?? 0u64, 0u64)
     assert retry.len() == 1u64 && retry[0u64].state.brightness == 25u8
 }
@@ -238,7 +249,7 @@ test "Studio recall skips offline lights and an update preserves their original 
         s.world = two_world()
         assert ipc_live_call(mut s, .SaveSceneOnline { name: "Desk", update: false }, 1u64).ok
         assert !ipc_live_call(mut s, .SaveSceneOnline { name: "desk", update: false }, 2u64).ok
-        s.world.lights[1u64].reported = .None
+        s.world.lights[1u64].feedback = .Offline
         s.world.lights[1u64].desired.brightness = 88u8
         s.world.lights[0u64].desired.brightness = 51u8
         assert ipc_live_call(mut s, .SaveSceneOnline { name: "Desk", update: true }, 3u64).ok
@@ -246,13 +257,13 @@ test "Studio recall skips offline lights and an update preserves their original 
         assert ipc_live_call(mut s, .ApplySceneOnline { name: "Desk" }, 4u64).ok
         assert s.world.lights[0u64].desired.brightness == 51u8
         assert s.world.lights[1u64].desired.brightness == 88u8 && !s.world.lights[1u64].busy()
-        s.world.lights[1u64].reported = .Some(s.world.lights[1u64].desired)
+        s.world.lights[1u64].feedback = .Reported { state: s.world.lights[1u64].desired }
         assert ipc_live_call(mut s, .ApplySceneOnline { name: "Desk" }, 5u64).ok
         assert s.world.lights[1u64].desired.brightness == 60u8
         let _ = s.world.link(["a", "b"])
         assert ipc_live_call(mut s, .SaveSceneOnline { name: "Linked", update: false }, 6u64).ok
         assert !ipc_live_call(mut s, .SaveSceneOnline { name: "Desk", update: true }, 7u64).ok
-        s.world.lights[1u64].reported = .None
+        s.world.lights[1u64].feedback = .Offline
         let before = snapshot(s, true)
         assert !ipc_live_call(mut s, .SaveSceneOnline { name: "Linked", update: true }, 8u64).ok
         assert snapshot(s, true) == before
@@ -266,7 +277,7 @@ test "Studio recall cannot split an existing offline gang or silently link an of
         s.world.save_scene("Separate")
         let _ = s.world.link(["a", "b"])
         s.world.save_scene("Paired")
-        s.world.lights[1].reported = .None
+        s.world.lights[1].feedback = .Offline
         let linked = snapshot(s, true)
         assert !ipc_live_call(mut s, .ApplySceneOnline { name: "Separate" }, 1).ok
         assert snapshot(s, true) == linked
@@ -278,7 +289,7 @@ test "Studio recall cannot split an existing offline gang or silently link an of
         assert s.world.links.is_empty()
         assert s.world.lights[0].desired.brightness == linked.lights[0].state.brightness
         assert s.world.lights[1].desired.brightness == 92 && !s.world.lights[1].busy()
-        s.world.lights[0].reported = .None
+        s.world.lights[0].feedback = .Offline
         let disconnected = snapshot(s, true)
         assert !ipc_live_call(mut s, .ApplySceneOnline { name: "Separate" }, 3).ok
         assert snapshot(s, true) == disconnected

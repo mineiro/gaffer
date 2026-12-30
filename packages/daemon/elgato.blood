@@ -33,92 +33,39 @@ pub fn ElgatoError.message(e: ElgatoError) -> str {
     }
 }
 
-/// State read back from a light. Every field is optional because a missing
-/// field must stay missing until merged into a known-complete state.
-@derive(Copy, Eq, Show)
-pub struct PartialState {
-    pub on: Option<bool>,
-    pub brightness: Option<u8>,
-    pub kelvin: Option<u16>,
-    pub color_mode: Option<gaffer.core.state.ColorMode>,
-    pub hue: Option<u16>,
-    pub saturation: Option<u8>
-}
-
-pub fn PartialState.empty() -> PartialState {
-    PartialState {
-        on: .None,
-        brightness: .None,
-        kelvin: .None,
-        color_mode: .None,
-        hue: .None,
-        saturation: .None
+fn Discovered.device(found: Discovered) -> DriverDevice {
+    DriverDevice {
+        id: found.id.clone(), name: if found.name.is_empty() { "Elgato Light" } else { found.name.clone() },
+        model: found.model.clone(), endpoint: .Elgato { ip: found.address, port: found.port }
     }
 }
 
-/// Overlay whatever the device reported onto a known-complete state.
-pub fn PartialState.merge_into(p: PartialState, base: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
-    let on = match p.on {
-        .Some(v) => v,
-        .None => base.on
+fn elgato_profile(board: u16) -> DriverProfile {
+    DriverProfile {
+        caps: gaffer.core.accessory.capabilities_for_board(board),
+        info: true, settings: true, identify: true, temperature: .ElgatoMired
     }
-    let brightness = match p.brightness {
-        .Some(v) => v,
-        .None => base.brightness
-    }
-    let mode = match p.color_mode {
-        .Some(m) => m,
-        .None => base.color_mode
-    }
-    let kelvin = match p.kelvin {
-        .Some(v) => v,
-        .None => base.kelvin
-    }
-    let hue = match p.hue {
-        .Some(v) => v,
-        .None => base.hue
-    }
-    let saturation = match p.saturation {
-        .Some(v) => v,
-        .None => base.saturation
-    }
-    gaffer.core.state.LightState {
-        on: on,
-        brightness: brightness,
-        kelvin: kelvin,
-        color_mode: mode,
-        hue: hue,
-        saturation: saturation
-    }.clamped()
 }
 
-/// Identity, firmware and accessory details. Every field is optional so an
-/// older or newer firmware that omits one still yields a usable record.
-pub struct AccessoryInfo {
-    pub display_name: Option<str> = .None,
-    pub product_name: Option<str> = .None,
-    pub hardware_board_type: Option<u16> = .None,
-    pub firmware_version: Option<str> = .None,
-    pub firmware_build_number: Option<u32> = .None,
-    pub serial_number: Option<str> = .None,
-    pub led_count: Option<u32> = .None,
-    pub wifi: Option<gaffer.core.settings.WifiInfo> = .None,
-    pub power_info: Option<gaffer.core.settings.PowerInfo> = .None,
-    pub remote_info: Option<gaffer.core.settings.RemoteInfo> = .None
+fn elgato_report(partial: PartialState, pushed: bool) -> DriverResponse fails { ElgatoError } {
+    if partial != PartialState.empty() { return .Report { partial } }
+    if pushed { return .Unconfirmed }
+    fail .BadResponse { msg: "missing light state" }
 }
 
-pub fn AccessoryInfo.empty() -> AccessoryInfo {
-    AccessoryInfo {
-        display_name: .None,
-        product_name: .None,
-        hardware_board_type: .None,
-        firmware_version: .None,
-        firmware_build_number: .None,
-        serial_number: .None,
-        led_count: .None,
-        wifi: .None,
-        power_info: .None,
-        remote_info: .None
+fn elgato_request(ip: str, port: u16, request: DriverRequest) -> DriverResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
+    match request {
+        .Refresh => elgato_report(get_state(ip, port)?, false)?,
+        .Write { state, caps } => elgato_report(put_state(ip, port, state, caps)?, true)?,
+        .Info => .Info { info: get_info(ip, port)? },
+        .GetSettings => .Settings { settings: get_settings(ip, port)? },
+        .PutSettings { settings, caps } => .Settings { settings: put_settings(ip, port, settings, caps)? },
+        .Battery => .Battery { battery: get_battery(ip, port)? },
+        .Identify => {
+            identify(ip, port)?
+            .Identified
+        }
     }
 }
 
@@ -926,7 +873,10 @@ priv fn parse_response_impl(bytes: [u8], eof: bool) -> HttpParse {
         }
     }
     let body_start = marker + 4u64
-    if chunked {
+    if status == 204 {
+        // No Content ends at the headers, even on a persistent connection.
+        .Complete { response: HttpResponse { status, body: "" }, consumed: body_start }
+    } else if chunked {
         match decode_chunked(bytes, body_start, eof) {
             .Ok(pair) => .Complete {
                 response: HttpResponse { status: status, body: pair.0 },
@@ -1203,7 +1153,12 @@ pub fn put_state(
 ) -> PartialState needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ElgatoError } {
     let body = put_state_body(state, caps)
     let resp = http_request(addr, port, "PUT", "/elgato/lights", body)?
+    parse_write_response(resp)?
+}
+
+fn parse_write_response(resp: HttpResponse) -> PartialState fails { ElgatoError } {
     require_ok(resp)?
+    if resp.body.is_empty() { return PartialState.empty() }
     parse_lights_json(resp.body)?
 }
 

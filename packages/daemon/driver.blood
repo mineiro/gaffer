@@ -1,0 +1,171 @@
+// Compile-time driver registry. Only the worker calls execute; discovery,
+// profiles and addressing are pure. A route is never a client-supplied URL.
+namespace gafferd
+
+@derive(Eq)
+pub enum Endpoint {
+    Elgato { ip: std.sys.Ipv4Addr, port: u16 }
+    SimPanel { path: str }
+    LitraGlow { route: GlowRoute }
+}
+
+/// Discovery supplies a stable, normalized ID independently of the route.
+struct DriverDevice {
+    id: str,
+    name: str,
+    model: str,
+    endpoint: Endpoint
+}
+
+/// The shared capability DTO plus constraints and optional worker operations.
+struct DriverProfile {
+    caps: gaffer.core.accessory.Capabilities,
+    info: bool = false,
+    settings: bool = false,
+    identify: bool = false,
+    serial_io: bool = false,
+    temperature: Temperature
+}
+
+fn white_profile(name: str, min: u16, max: u16, step: u16) -> DriverProfile {
+    DriverProfile {
+        temperature: .Kelvin { min, max, step },
+        caps: gaffer.core.accessory.Capabilities {
+            kind: .Unknown, board_type: 0, model_name: name.clone(),
+            min_brightness: 0, supports_cct: true, supports_color: false,
+            supports_battery: false, supports_scenes: false, supports_js_scenes: false,
+            supports_remote: false, supports_wifi_led: false, supports_fav_leds: false,
+            supports_power_info: false
+        }
+    }
+}
+
+@derive(Copy)
+enum Temperature {
+    ElgatoMired
+    Kelvin { min: u16, max: u16, step: u16 }
+}
+
+fn Endpoint.profile(e: Endpoint, board: u16) -> DriverProfile {
+    match e {
+        .Elgato { .. } => elgato_profile(board),
+        .SimPanel { .. } => panel_profile(),
+        .LitraGlow { .. } => glow_profile()
+    }
+}
+
+fn Endpoint.same_driver(e: Endpoint, other: Endpoint) -> bool {
+    match e {
+        .Elgato { .. } => other is .Elgato { .. },
+        .SimPanel { .. } => other is .SimPanel { .. },
+        .LitraGlow { .. } => other is .LitraGlow { .. }
+    }
+}
+
+// Only public display addresses go into snapshots. Keep local paths private.
+fn Endpoint.address(e: Endpoint) -> str {
+    match e {
+        .Elgato { ip, .. } => ip.text(),
+        .SimPanel { .. } | .LitraGlow { .. } => ""
+    }
+}
+
+fn DriverProfile.limit(profile: DriverProfile, state: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
+    // Elgato does its rounding and colour fallback in the codec. Retain the
+    // original Kelvin fader, including while waiting for board discovery.
+    let .Kelvin { min, max, step } = profile.temperature else { return state }
+    let kelvin = gaffer.core.color.stepped_kelvin(state.kelvin, min, max, step)
+    if !profile.caps.supports_color {
+        return gaffer.core.state.LightState.cct(state.on, state.brightness, kelvin)
+    }
+    gaffer.core.state.LightState { kelvin, ..state }
+}
+
+fn DriverProfile.same_setting(profile: DriverProfile, a: gaffer.core.state.LightState, b: gaffer.core.state.LightState) -> bool {
+    if profile.temperature is .ElgatoMired { return gaffer.core.hand.same_setting(a, b) }
+    if a.color_mode == .Hsv && profile.caps.supports_color {
+        return gaffer.core.hand.same_setting(a, b)
+    }
+    profile.limit(a) == profile.limit(b)
+}
+
+enum DriverRequest {
+    Refresh
+    Write { state: gaffer.core.state.LightState, caps: gaffer.core.accessory.Capabilities }
+    Info
+    GetSettings
+    PutSettings { settings: gaffer.core.settings.LightSettings, caps: gaffer.core.accessory.Capabilities }
+    Battery
+    Identify
+}
+
+enum DriverResponse {
+    Report { partial: PartialState }
+    // A successful presence probe or transmission without state readback.
+    Unconfirmed
+    Info { info: AccessoryInfo }
+    Settings { settings: gaffer.core.settings.LightSettings }
+    Battery { battery: gaffer.core.settings.BatteryInfo }
+    Identified
+}
+
+fn Endpoint.execute(e: Endpoint, request: DriverRequest) -> Result<DriverResponse, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Fs, GlowHid } {
+    match e {
+        .Elgato { ip, port } => try {
+            .Ok(elgato_request(ip.text(), port, request)?)
+        } catch {
+            err => .Err(err.message())
+        },
+        .SimPanel { path } => panel_request(path, request),
+        .LitraGlow { route } => try {
+            .Ok(glow_request(route, request)?)
+        } catch {
+            GlowError { message } => .Err(message)
+        }
+    }
+}
+
+/// Fields missing from a device report stay missing until reconciliation.
+@derive(Copy, Eq, Show)
+pub struct PartialState {
+    pub on: Option<bool> = .None,
+    pub brightness: Option<u8> = .None,
+    pub kelvin: Option<u16> = .None,
+    pub color_mode: Option<gaffer.core.state.ColorMode> = .None,
+    pub hue: Option<u16> = .None,
+    pub saturation: Option<u8> = .None
+}
+
+pub fn PartialState.empty() -> PartialState {
+    PartialState {}
+}
+
+pub fn PartialState.merge_into(p: PartialState, base: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
+    gaffer.core.state.LightState {
+        on: p.on ?? base.on,
+        brightness: p.brightness ?? base.brightness,
+        kelvin: p.kelvin ?? base.kelvin,
+        color_mode: p.color_mode ?? base.color_mode,
+        hue: p.hue ?? base.hue,
+        saturation: p.saturation ?? base.saturation
+    }.clamped()
+}
+
+/// Optional device identity, firmware and accessory metadata.
+pub struct AccessoryInfo {
+    pub display_name: Option<str> = .None,
+    pub product_name: Option<str> = .None,
+    pub hardware_board_type: Option<u16> = .None,
+    pub firmware_version: Option<str> = .None,
+    pub firmware_build_number: Option<u32> = .None,
+    pub serial_number: Option<str> = .None,
+    pub led_count: Option<u32> = .None,
+    pub wifi: Option<gaffer.core.settings.WifiInfo> = .None,
+    pub power_info: Option<gaffer.core.settings.PowerInfo> = .None,
+    pub remote_info: Option<gaffer.core.settings.RemoteInfo> = .None
+}
+
+pub fn AccessoryInfo.empty() -> AccessoryInfo {
+    AccessoryInfo {}
+}

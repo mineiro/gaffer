@@ -9,5 +9,17 @@ Package {
         Dep { name: "gaffer.ipc", caps: [.Env, .Fs, .Net, .Clock, .Process] }
         Dep { name: "toml", source: .Blood }
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: [
+            "IOHIDManagerCreate", "IOHIDManagerSetDeviceMatching", "IOHIDManagerCopyDevices",
+            "IOHIDDeviceGetProperty", "IOHIDDeviceOpen", "IOHIDDeviceClose",
+            "IOHIDDeviceSetReport", "IOHIDDeviceRegisterInputReportCallback",
+            "IOHIDDeviceScheduleWithRunLoop", "IOHIDDeviceUnscheduleFromRunLoop",
+            "CFSetGetCount", "CFSetGetValues", "CFGetTypeID", "CFRelease",
+            "CFStringGetTypeID", "CFStringCreateWithCString", "CFStringGetCString",
+            "CFNumberGetTypeID", "CFNumberGetValue", "CFRunLoopGetCurrent",
+            "CFRunLoopRunInMode", "gaffer_glow_input"
+        ]
+        macos: Link { frameworks: ["IOKit", "CoreFoundation"] }
+    }
 }
