@@ -1,0 +1,49 @@
+name: Light or accessory support
+description: Request a model, share how it works, or offer to test a driver.
+title: "Device: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A model name and how you connect it are enough to start. If someone has
+        [already requested it](https://github.com/mineiro/gaffer/issues?q=is%3Aissue), add what you know there.
+        For security issues, use [private reporting](https://github.com/mineiro/gaffer/security/advisories/new).
+  - type: input
+    id: model
+    attributes:
+      label: Brand and exact model
+      description: Include a hardware revision or firmware version if known. Leave out serial numbers.
+      placeholder: "Example: Logitech Litra Glow"
+    validations:
+      required: true
+  - type: input
+    id: connection
+    attributes:
+      label: How do you control it today?
+      description: Mention the connection, app or hub, and operating system if known.
+      placeholder: "Example: USB cable, vendor app on macOS"
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: What works, and what would you like Gaffer to do?
+      description: |
+        Examples: power, brightness range, color temperature, RGB, battery.
+        If you turn a knob on the light, does the app show the new value?
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Public references or small, anonymized examples
+      description: |
+        Product pages, protocol documentation, public implementations and short examples are welcome.
+        Remove addresses, network names, serials, tokens and pairing data. Skip raw captures and full logs.
+      placeholder: "Action: set brightness to 50%. Command: … Device reply: …"
+  - type: checkboxes
+    id: help
+    attributes:
+      label: How would you like to help?
+      options:
+        - label: I have this device and can test a change.
+        - label: I can share anonymized examples.
+        - label: I want to work on the adapter.

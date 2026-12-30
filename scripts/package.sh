@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-target=${1:?usage: package.sh macos-arm64|macos-x86_64|linux-arm64|linux-x86_64}
+target=${1:?usage: package.sh macos-arm64|macos-x86_64|linux-arm64|linux-x86_64 [--litra-glow]}
 run=()
 cpu=native
 is_linux=false
@@ -32,6 +32,16 @@ esac
 
 name=gaffer-$target
 dir=build/pkg-$target
+bins=(gafferd gaffer gaffer-tui gaffer-mcp gaffer-sim)
+case "${2:-}" in
+    --litra-glow)
+        # Keep unsigned test kits separate from the release workflow's glob.
+        name=litra-glow-$target
+        dir=build/pkg-$name
+        bins=(gafferd gaffer) ;;
+    "") ;;
+    *) echo "unknown package option: $2" >&2; exit 1 ;;
+esac
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' packages/core/package.blood)
 
 rm -rf "$dir" "build/$name.tar.gz" "build/$name.tar.gz.sha256"
@@ -40,14 +50,18 @@ if [ "$cpu" = generic ]; then export BLOOD_CPU=generic; fi
 
 blood build --release ${build[@]+"${build[@]}"} gafferd.main    -o "$dir/bin/gafferd"
 blood build --release ${build[@]+"${build[@]}"} gaffer.cli.main -o "$dir/bin/gaffer"
-blood build --release ${build[@]+"${build[@]}"} gaffer.tui.main -o "$dir/bin/gaffer-tui"
-blood build --release ${build[@]+"${build[@]}"} gaffer.mcp.main -o "$dir/bin/gaffer-mcp"
-blood build --release ${build[@]+"${build[@]}"} gaffer.sim.main -o "$dir/bin/gaffer-sim"
+if [ "${2:-}" = --litra-glow ]; then
+    cp docs/litra-glow.md "$dir/README.md"
+else
+    blood build --release ${build[@]+"${build[@]}"} gaffer.tui.main -o "$dir/bin/gaffer-tui"
+    blood build --release ${build[@]+"${build[@]}"} gaffer.mcp.main -o "$dir/bin/gaffer-mcp"
+    blood build --release ${build[@]+"${build[@]}"} gaffer.sim.main -o "$dir/bin/gaffer-sim"
+fi
 
 if [ ${#run[@]} -gt 0 ] && ! ${run[@]+"${run[@]}"} /usr/bin/true 2>/dev/null; then
     echo "note: can't run $target here, so binaries are not smoke-tested" >&2
 else
-    for bin in gafferd gaffer gaffer-tui gaffer-mcp gaffer-sim; do
+    for bin in "${bins[@]}"; do
         said=$(${run[@]+"${run[@]}"} "$dir/bin/$bin" --version 2>&1)
         case "$said" in
             "$bin $version"*) ;;
@@ -60,7 +74,7 @@ fi
 
 cp COPYING "$dir/"
 cp -R licenses "$dir/"
-if $is_linux; then
+if $is_linux && [ "${2:-}" != --litra-glow ]; then
     mkdir -p "$dir/data"
     cp data/gaffer.service.in data/io.mineiro.gaffer.service.in data/io.mineiro.gaffer.desktop.in "$dir/data/"
     if [ -d assets/icon/linux ]; then

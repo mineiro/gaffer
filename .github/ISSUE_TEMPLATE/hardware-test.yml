@@ -1,0 +1,50 @@
+name: Hardware test result
+description: Report a real light's behavior with an experimental driver.
+title: "Hardware test: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Litra Glow checklist](https://github.com/mineiro/gaffer/blob/main/docs/litra-glow.md)
+        · [Existing results](https://github.com/mineiro/gaffer/issues?q=is%3Aissue+%22Hardware+test%22)
+
+        Partial results are welcome. Remove serials, IDs, paths, addresses and network names.
+        Leave out full logs, raw captures and config files. Report security issues privately.
+  - type: input
+    id: model
+    attributes:
+      label: Physical model and connection
+      placeholder: Logitech Litra Glow over USB, directly connected
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS version and processor
+      placeholder: macOS 15, Apple silicon
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Test build
+      description: Actions run link, archive checksum or source commit, if known.
+  - type: textarea
+    id: diagnostic
+    attributes:
+      label: Diagnostic result
+      description: Paste only the short diagnostic lines or error. Did a button press change the reading?
+  - type: textarea
+    id: observations
+    attributes:
+      label: What did the lamp do?
+      description: Describe any mismatch between the physical lamp and Gaffer. Mark untried checks as skipped.
+      value: |
+        Power:
+        Brightness:
+        Color temperature:
+        Physical buttons:
+        Unplug and reconnect:
+        Steps to reproduce any issue:
+    validations:
+      required: true
