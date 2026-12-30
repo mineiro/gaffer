@@ -8,6 +8,30 @@ directly from the section matching the tag via `.github/release-notes.sh`.
 Versions follow [semantic versioning](https://semver.org). While gaffer is
 below 1.0 the minor slot carries features and the patch slot carries fixes.
 
+## [Unreleased]
+
+### Studio
+
+- The Mixer, Devices and Inspector show [3D fixtures](assets/fixtures/studio.png) that light up with the mix. The Elgato Key Light MK.2 and Logitech Litra Glow have dedicated models. Other lights use a generic panel or strip. Drag an Inspector model to turn it or click to reset the view.
+- [Devices](assets/fixtures/devices.png) shows the online count above the list. Select a row to inspect a light. Offline lights retain their last known details and the **Hide Light** or **Show Light** action.
+- Devices distinguishes failed output changes from the light’s last report and marks missing readings **Unconfirmed**. Low battery and weak Wi-Fi warnings stay visible in narrow windows.
+- Try `gaffer-gui --demo-glow` to mix the two lights independently without a daemon or hardware. The original `--demo` keeps its linked Elgato pair.
+- The Glow temperature slider uses 100 K steps up to 6500 K. Its Inspector shows the target in lumens, distinguishes the powered 20 lm minimum from Blackout, and lists the lamp’s report separately.
+
+### Experimental hardware
+
+- [Logitech Litra Glow](docs/litra-glow.md): opt in with `gafferd --experimental-litra-glow` for one connected USB light on macOS or Linux. The driver sets power, brightness and 2900–6500 K white temperature, then queries the lamp for confirmation. It is simulator-tested and awaits physical verification.
+- `gafferd --diagnose-litra-glow` queries the light without changing its settings. [Hardware owners can report results](CONTRIBUTING.md#driver-maturity) without sharing serial numbers, addresses or logs.
+
+### Contributors
+
+- [Fixture authoring guide](assets/fixtures/README.md): build an original model in Blender with Baku and export it to Blood. Gaffer builds and runs without Blender.
+- `gafferd` now routes device I/O through [native Blood drivers](packages/daemon/driver.blood). The opt-in `--sim-panel ID=PATH` and `--sim-litra-glow PATH` drivers exercise a write-only binary panel and a USB report simulator alongside Elgato HTTP. Elgato remains the only hardware enabled by default.
+- IPC stays at v2. Use `online` for reachability. A successful write without state feedback leaves `reported` absent, as does a group with any unconfirmed online member. An Elgato GET with no recognized light fields counts as a failed refresh.
+- If a different light advertises a previously used address, Gaffer keeps the previous light offline until it reappears. Adding a static duplicate of a discovered endpoint now returns an error.
+- [Request a device or start a driver](CONTRIBUTING.md) with anonymized examples. `make test-drivers` runs offline checks against the lighting engine.
+- The CLI mock daemon and simulator checks now run in Blood. Use `make e2e` to build and test, or `blood run gaffer.tools.e2e.main -- PATH_TO_BINARIES` to test an existing build. Linux release builds use `unzip` to extract the verified wgpu-native archive.
+
 ## [0.3.0]
 
 ### Breaking change: upgrade the daemon and clients together

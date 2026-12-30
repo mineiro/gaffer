@@ -33,6 +33,11 @@ Because light state should outlive a window. A GUI that owns discovery loses eve
   - Key Light Mini (`202`) & Ring Light Air (`204`) — live `/elgato/battery-info`, Studio Mode (`bypass`), Energy Saving thresholds
   - Ring Light (`201`)
   - Light Strip (`57`/`70`), Light Strip Pro (`206`), Eve Light Strip (`54`) — full CCT **and** HSV/RGB color control (`#rrggbb`, `hue:`, `sat:`)
+- **Logitech Litra Glow** (experimental, unreleased): opt in with `gafferd --experimental-litra-glow` for one wired USB light. Power, brightness and white temperature have simulator coverage. [Help verify a real Glow](docs/litra-glow.md) with a read-only diagnostic.
+
+**Have a different light?** [Tell us about your model](https://github.com/mineiro/gaffer/issues/new?template=device.yml)
+or [contribute a driver](CONTRIBUTING.md). You can volunteer to test, share
+an anonymized device reply, or start with one offline protocol test.
 
 ## Workspace & Binaries
 
@@ -46,6 +51,8 @@ Because light state should outlive a window. A GUI that owns discovery loses eve
 | `gaffer-sim` | `packages/sim` | Cross-platform 5-accessory Elgato HTTP + mDNS simulator with fault/offline/battery injection for hardware-free testing |
 
 Pure libraries: `gaffer.core` (`packages/core`, `caps: []`, zero external deps) and `gaffer.ipc` (`packages/ipc`, shared NDJSON Unix-socket protocol & client).
+
+Drivers compile into `gafferd`. The [driver guide](CONTRIBUTING.md#connecting-a-tested-protocol) walks through the Elgato implementation and a simulated write-only panel. The [generator](CONTRIBUTING.md#write-an-adapter) and [end-to-end tests](packages/tools/e2e.blood) live in `packages/tools` and stay out of release archives.
 
 ## Install
 
@@ -86,8 +93,9 @@ Requires **Blood `0.0.25`** and **Clang 16+** (on macOS, Xcode Command Line Tool
 ```sh
 scripts/check                              # fetch, typecheck, lint, run tests & verify the lockfile
 scripts/audit.sh                           # gitleaks, shellcheck, actionlint & zizmor
+make test-drivers                          # offline device profiles and protocol samples
 make build                                 # builds all 6 binaries into build/release/
-make e2e                                   # builds all clients and runs 17 live simulator checks
+make e2e                                   # builds all clients and runs 20 live simulator checks
 ```
 
 ### macOS
@@ -119,7 +127,14 @@ make DESTDIR=/tmp/root PREFIX=/usr install
 ./build/release/gaffer-gui --demo
 ./build/release/gaffer-gui --demo --light
 ./build/release/gaffer-gui --demo --classic
+./build/release/gaffer-gui --demo-glow
 ```
+
+**New in the development build:** `--demo-glow` puts a warm Elgato Key Light MK.2 beside a cool Logitech Litra Glow. The two faders move independently. The regular `--demo` keeps the linked Elgato pair. Both demos work without hardware.
+
+Click a fixture above its fader to open the [3D Inspector](assets/fixtures/studio.png). Drag the model sideways to see the [rear controls and mount](assets/fixtures/inspector.png), use the arrow buttons for 30° steps, or click the model to reset the view. On short windows, use **…** to open the Inspector. The models also appear in **Devices** when space allows.
+
+The diffuser follows the requested output, including Master, Solo and Blackout. Offline fixtures go dark. A powered Glow at 0% still emits its 20 lm minimum; use its power switch to turn it off. The Glow Inspector shows the target in lumens and, on a live desk, the lamp’s last report separately. Other fixtures currently use [generic panels or strips](assets/fixtures/README.md).
 
 Studio follows the system theme by default. In **Settings** you can switch themes, hide the preview, change the accent, or choose **Use Classic** for horizontal faders. Classic has **Switch to Studio** in its settings.
 
@@ -131,7 +146,9 @@ On macOS, `make macos-app` builds a locally signed bundle. Run `open -n build/Ga
 
 - Drag a fader, scroll over it, or click the percentage to type a level. Hold **Shift** for fine motion. Hold **Option** (Linux: **Alt**) while dragging to trim one linked light and teach the group its new offset.
 - The fader cap shows the chosen level. The dots and **out** readout show the scaled output. **Master** scales the whole mix, **S** solos one light, and **Blackout** holds all lights off until **Restore**. The underlying levels and links stay intact. On narrower desks, page through the lights with the arrows; Master stays visible.
-- Click the temperature or color to edit it. Open **…** for the inspector, or **Devices** for connectivity, telemetry and accessory settings. A green dot means the fixture is online. The label beside its name shows the output: **Off** for its own switch, **Muted** when another light is soloed, **Blackout**, or the scaled percentage when Master is below 100%.
+- Click the temperature or color to edit it. Open **…** for the Inspector, or select a row in [Devices](assets/fixtures/devices.png) with a click or **Tab** and **Enter**.
+- **Devices** counts online lights at the top. A light can be online and switched **Off**. Each row shows the requested output after Master, Solo and Blackout. If a write fails, check **Target** against the last report in the Inspector. **Unconfirmed** means there’s no reading from the light.
+- Select an **Offline** light to see the connection error and last known details. You can still hide or show it while Gaffer is connected to the daemon. Hardware controls return when the light reconnects.
 - **Balance** compares the first two white lights. Pick a ratio or switch between **Current** and **Proposed** to see the lighting change smoothly. With Reduce Motion enabled, the preview updates instantly. Only **Apply** changes the lights. In the demo, applying **2:1** holds Key Left at 78% and trims Key Right to 39%.
 
   The matte sphere shows shading, the chrome sphere shows reflections, and color strips light the backdrop. Light mode adds a pale bounce that fades with output. This illustration uses mixer values only. It has no camera or sensor input and cannot measure room exposure.

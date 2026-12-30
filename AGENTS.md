@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-gaffer is a cross-platform (**macOS and Linux**) studio lighting daemon written in **Blood `0.0.25`** that discovers and controls Elgato lighting accessories on the LAN, and exposes them over a low-latency Unix-domain socket (plus a pure-Blood Linux D-Bus session bus adapter).
+gaffer is a cross-platform (**macOS and Linux**) studio lighting daemon written in **Blood `0.0.25`** for Elgato LAN accessories and opt-in experimental lights. It exposes them over a low-latency Unix-domain socket (plus a pure-Blood Linux D-Bus session bus adapter).
 
 The daemon owns discovery, hardware I/O, gangs, scenes, and dimmer physics once; the CLI, TUI, GUI, status bars, and MCP server are thin clients.
 
@@ -16,8 +16,10 @@ The daemon owns discovery, hardware I/O, gangs, scenes, and dimmer physics once;
 | `packages/gui/` | `gaffer.gui` | `[Env, Fs, Net, Stdio, Clock, Process]` | Native GPU desktop app (`gaffer-gui`) built with `pkg/ui` + `pkg/ui/app` + `pkg/ui/kit` (Metal on macOS, Vulkan/wgpu on Linux) |
 | `packages/mcp/` | `gaffer.mcp` | `[Env, Fs, Net, Stdio, Clock, Process]` | Stdio MCP server (`gaffer-mcp`) built with `pkg/mcp` + `pkg/mcp/stdio` (22 strict-schema tools, 3 resources, prompts) |
 | `packages/sim/` | `gaffer.sim` | `[Net, Fs, Env, Stdio, Clock, Random, Scheduler]` + `ffi` | Cross-platform 5-accessory Elgato HTTP + mDNS simulator (`gaffer-sim`) with fault/offline/battery/external-change injection |
+| `packages/tools/` | `gaffer.tools` | `[Env, Fs, Net, Stdio, Clock, Process, Random, Scheduler]` + `ffi` | Development only: offline driver generator and simulator integration checks using `pkg/pty` |
 | `data/` | — | — | macOS LaunchAgent (`io.mineiro.gaffer.plist.in`), `Info.plist.in`, Linux systemd + D-Bus activation templates, `.desktop`, D-Bus XML contracts (`data/dbus/`) |
 | `assets/icon/` | — | — | Procedural Blender 5.3 scene (`gaffer_icon.blend`, `build_icon.js`), RunPod GPU-rendered `Gaffer.icns`, master PNGs, and Linux hicolor icon pack |
+| `assets/fixtures/` | — | — | Original fixture geometry and reference renders. Edit `build.js` and regenerate `packages/gui/model_*.blood` as described in `assets/fixtures/README.md`. |
 
 `gaffer.core` performs **no I/O** (`caps: []`) and must stay that way.
 
@@ -25,12 +27,14 @@ The daemon owns discovery, hardware I/O, gangs, scenes, and dimmer physics once;
 
 ### Desired vs Reported vs Sent/Flight
 - `desired` — what gaffer is trying to make true. Clients read this for instant responsiveness.
-- `reported` — what the hardware last confirmed. **`None` is the definition of offline.**
+- `feedback` — `.Offline`, `.Unconfirmed` (reachable without state readback), or `.Reported { state }`. Only the last supplies `LightView.reported`. Use `online` for reachability.
+- `packages/daemon/driver.blood` registers native drivers at compile time. A `DriverDevice` binds a stable ID to a typed `Endpoint`. The Elgato route stores a parsed IPv4 address; the opt-in simulated panel uses a private Unix socket. Route changes invalidate outstanding replies.
+- `--experimental-litra-glow` opts in to one USB Glow (IOKit or hidraw). Its HID transactions are serialized per device. For automated tests use only the private `--sim-litra-glow PATH` transport; never invoke a physical diagnostic or use the regular desk.
 - `sent` and `flight` — last write transmitted and timed fade steps still queued (`pushes` sequence counter prevents stale responses from overwriting newer intent; `settings_seq` does the same for `/elgato/lights/settings`).
 - **Discovery finds lights; it never removes them.** mDNS record lapses trigger an immediate HTTP probe and coalesced active re-query (`1 s`, then `90 s` while lapsed), never removal.
 - **3-strike offline hysteresis** on refresh errors avoids flapping on transient Wi-Fi hiccups; recovery automatically re-runs `GET /elgato/accessory-info`.
 - **Push retries** use exponential backoff (`250 ms`, `750 ms`, `2000 ms`) and cancel remaining fade flight steps on hard failure.
-- **Single-owner event loop (`std.sys.Poll`)**: the daemon owns `World` on one thread and offloads blocking HTTP calls to worker tasks via channels + `Poller.waker()`. No lock-across-await deadlocks.
+- **Single-owner event loop (`std.sys.Poll`)**: the daemon owns `World` on one thread and offloads device I/O to worker tasks via channels + `Poller.waker()`. No lock-across-await deadlocks.
 - **Non-destructive config persistence**: `config.toml` saves atomically via `std.sys.Fs.write_atomic`. If an existing config file fails to parse on startup, `healthy = false` prevents routine saves from clobbering the user's file.
 
 ### Elgato Device Protocol (Control Center 1.9.2 Parity)
@@ -56,13 +60,16 @@ The daemon owns discovery, hardware I/O, gangs, scenes, and dimmer physics once;
 
 Requires **Blood `0.0.25`** and Clang 16+.
 
-- `blood check` — typecheck and capability-check all 8 workspace packages.
-- `blood lint` — run linter across all 8 workspace packages (must stay at 0 findings).
+- `blood check` — typecheck and capability-check all workspace packages.
+- `blood lint` — run linter across all workspace packages (must stay at 0 findings).
 - `blood test` — run the full unit & integration test suite (needs no hardware or LAN).
 - `scripts/check` — runs `blood check`, `blood lint`, and `blood test` (`--quick` skips tests).
 - `scripts/audit.sh` — runs `gitleaks`, `shellcheck`, `actionlint`, and `zizmor --persona pedantic`.
 - `scripts/release.sh VERSION [NAME]` (or `git release VERSION [NAME]`) — checks, packages, commits, tags `vVERSION` (with optional single-line release title `vVERSION — NAME` stored in the annotated tag subject, falling back to `vVERSION`), triggers `.github/workflows/release.yml`, and publishes to Nix and Homebrew.
 - `make build` — compiles all 6 binaries into `build/release/`.
 - `make macos-app` — packages `build/Gaffer.app` with `assets/icon/Gaffer.icns`.
-- `make e2e` — runs 15 live end-to-end checks against `gaffer-sim` (including UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, undo, MCP, TUI PTY, and 3-strike offline recovery).
+- `blood run gaffer.tools.driver.main -- acme_panel` — create a protocol test from the binary driver example.
+- `make test-drivers` — run offline driver generator, capability and protocol tests.
+- `./build/release/gaffer-gui --demo-glow` — offline mixed-brand Studio. Test rotation, lighting and cache reuse with `blood test packages/gui/fixture_tests.blood`.
+- `make e2e` — runs 20 live end-to-end checks against `gaffer-sim`, a simulated binary panel and a Glow report peer (including mixed drivers, UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, undo, MCP, TUI PTY, and 3-strike offline recovery).
 - `make DESTDIR=/tmp/root PREFIX=/usr install` — Linux staged install (`DESTDIR`-safe; `@BINDIR@` always substitutes `$(BINDIR)`).
