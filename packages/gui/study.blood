@@ -2,6 +2,7 @@ namespace gaffer.gui
 
 struct StudyCache {
     host: u64 = 0
+    fixtures: FixtureCache = FixtureCache {}
     shown_fill: Option<f32> = .None
     tone: Vec<u8> = []
     main: gaffer.core.study.StudyBuffer = gaffer.core.study.StudyBuffer {}
@@ -76,16 +77,20 @@ fn sync_study(mut cache: StudyCache, mut sh: ui.Window, mut s: AppState, w: f32,
         cache.host = sh.host_handle()
         s.studio.image = ui.ImageId.none()
         s.studio.comparison = ui.ImageId.none()
+        s.studio.thumbs.clear()
+        s.studio.portrait = FixtureImage {}
     }
     let layout = studio_layout(s, w, h)
     let compare = s.open_panel is .Balance && studio_fill(s).is_some()
     if !compare { cache.shown_fill = .None }
-    if layout.preview <= 0.0 && !compare { return false }
+    let changed = sync_fixtures(mut cache.fixtures, mut sh, mut s, layout)
+    if layout.preview <= 0.0 && !compare { return changed }
     if cache.tone.is_empty() { cache.tone = gaffer.core.study.tone_table() }
-    let changed = false
     if layout.preview > 0.0 {
         let mix = studio_mix(s, false)
-        changed = study_render(mut sh, mut cache.main, cache.tone, mut s.studio.image, layout.body, layout.preview, mix)
+        if study_render(mut sh, mut cache.main, cache.tone, mut s.studio.image, layout.body, layout.preview, mix) {
+            changed = true
+        }
     }
     if compare {
         let mix = if cache.shown_fill.is_some() {

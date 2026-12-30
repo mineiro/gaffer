@@ -95,8 +95,9 @@ fn studio_command(desk: gaffer.ipc.DeskSnapshot, raw: str) -> Option<StudioComma
             label.push(" · ${v}%")
         }
         if kelvin is .Some(v) {
-            patch.kelvin = .Some(gaffer.core.state.Adjust.Set { value: v })
-            label.push(" · ${v} K")
+            let k = kelvin_scale(desk.lights[ix]).setting(v.to_u16())
+            patch.kelvin = .Some(gaffer.core.state.Adjust.Set { value: k.to_i32() })
+            label.push(" · ${k} K")
         }
     }
     if member_of_any_gang(desk, id) { label.push(" · linked") }
@@ -177,8 +178,10 @@ fn studio_results(s: AppState) -> Vec<StudioResult> {
     for i in 0..s.desk.lights.len() {
         let light = s.desk.lights[i].clone()
         let id: str = light.id.clone()
+        if editable && (light.online || s.studio.page is .Devices) {
+            studio_find_add(mut out, query, light.name, if light.online { "Device" } else { "Offline" }, .ToggleInspectorFor { id: id.clone() })
+        }
         if editable && light.online {
-            studio_find_add(mut out, query, light.name, "Device", .ToggleInspectorFor { id: id.clone() })
             let short: str = studio_short(light.name)
             let kind: str = if light.capabilities.supports_color { "Color" } else { "Temperature" }
             studio_find_add(

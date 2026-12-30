@@ -29,6 +29,11 @@ pub struct StudioState {
     pub future: Vec<StudioStep> = []
     pub image: ui.ImageId = ui.ImageId.none()
     pub comparison: ui.ImageId = ui.ImageId.none()
+    thumbs: Vec<FixtureImage> = []
+    portrait: FixtureImage = FixtureImage {}
+    angle: i32 = FIXTURE_ANGLE
+    drag_angle: i32 = FIXTURE_ANGLE
+    turned: bool = false
 }
 
 /// Demo history is local. Live history always belongs to gafferd.
@@ -53,6 +58,14 @@ fn studio_available(s: AppState, id: str) -> bool {
     find_light_index(s.desk, id) is .Some(ix) && s.desk.lights[ix].online
 }
 
+// Only Devices can inspect an unreachable light. All hardware commands
+// continue to require studio_available, including during a disconnect.
+fn studio_can_inspect(s: AppState, id: str) -> bool {
+    if !studio_editable(s) { return false }
+    let .Some(ix) = find_light_index(s.desk, id) else { return false }
+    s.desk.lights[ix].online || s.studio.page is .Devices
+}
+
 fn studio_disconnected(mut s: AppState) {
     if !s.studio.enabled { return }
     s.drag.active = false
@@ -70,10 +83,30 @@ fn studio_scaled_level(s: AppState, value: u8) -> u8 {
     gaffer.core.state.scale_brightness(value, s.studio.scale)
 }
 
+priv fn studio_target(s: AppState, light: gaffer.ipc.LightView) -> gaffer.core.state.LightState {
+    let scale = if !light.online || s.blackout_active { 0u8 } else { s.studio.scale }
+    gaffer.core.state.output_state(light.state, light.id, scale, s.studio.solo)
+}
+
 fn studio_output(s: AppState, light: gaffer.ipc.LightView) -> u8 {
-    if !light.online || s.blackout_active { return 0u8 }
-    let out = gaffer.core.state.output_state(light.state, light.id, s.studio.scale, s.studio.solo)
+    let out = studio_target(s, light)
     if out.on { out.brightness } else { 0u8 }
+}
+
+// A powered Glow at the bottom of its fader still emits 20 lm. Apply
+// power and output masks before converting from desk units to lumens.
+fn glow_target_lumens(s: AppState, light: gaffer.ipc.LightView) -> u16 {
+    let out = studio_target(s, light)
+    if out.on && !(s.mode is .Offline) { gaffer.core.glow.lumens(out.brightness) } else { 0 }
+}
+
+/// Relative light for the diffuser and lit indicators. Fader values and
+/// scene ratios stay on the desk scale, even for a lamp with a nonzero floor.
+fn studio_emission(s: AppState, light: gaffer.ipc.LightView) -> u8 {
+    if s.mode is .Offline { return 0 }
+    if !is_litra_glow(light) { return studio_output(s, light) }
+    let max = gaffer.core.glow.MAX_LUMENS
+    ((glow_target_lumens(s, light) * 100 + max / 2) / max).to_u8()
 }
 
 fn studio_set_output(mut s: AppState, scale: u8, solo: str, record: bool) {
@@ -159,6 +192,8 @@ fn studio_reset(mut s: AppState) {
         garnet: s.studio.garnet
         image: s.studio.image
         comparison: s.studio.comparison
+        thumbs: s.studio.thumbs
+        portrait: s.studio.portrait
     }
 }
 
@@ -177,7 +212,12 @@ fn studio_accept(mut s: AppState, move desk: gaffer.ipc.DeskSnapshot) {
         s.drag.active = false
     }
     if s.studio.enabled && !s.inspector_id.is_empty() && !studio_available(s, s.inspector_id) {
-        reduce(mut s, .CloseInspector)
+        if studio_can_inspect(s, s.inspector_id) {
+            s.renaming_id.clear()
+            if s.open_panel is .None { s.drag.active = false }
+        } else {
+            reduce(mut s, .CloseInspector)
+        }
     }
 }
 

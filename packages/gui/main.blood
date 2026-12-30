@@ -8,6 +8,7 @@ usage: gaffer-gui [options]
 
   --socket PATH   connect to gafferd at PATH
   --demo          run with a five-accessory demo studio desk
+  --demo-glow     demo a Litra Glow beside a Key Light MK.2 without hardware
   --classic       use the horizontal desk for this launch
   --studio        use the Studio mixer for this launch
   --light         start in the light theme
@@ -20,6 +21,7 @@ usage: gaffer-gui [options]
 struct Config {
     socket: str = ""
     demo: bool = false
+    rig: DemoRig = .Elgato
     layout: Option<bool> = .None
     light: bool = false
     accent: Option<u32> = .None
@@ -44,6 +46,10 @@ fn parse_args(args: Vec<str>) -> Config {
         let a: str = args[i].clone()
         if a == "--demo" {
             cfg.demo = true
+            i += 1u64
+        } else if a == "--demo-glow" {
+            cfg.demo = true
+            cfg.rig = .Mixed
             i += 1u64
         } else if a == "--classic" || a == "--studio" {
             cfg.layout = .Some(a == "--studio")
@@ -559,7 +565,7 @@ fn run_gui(cfg: Config) -> u8 needs {
     SystemSys,
 } {
     let state: AppState = if cfg.demo {
-        AppState.for_demo(cfg.light)
+        AppState.for_demo(cfg.light, cfg.rig)
     } else {
         AppState.offline(cfg.light)
     }
@@ -796,6 +802,58 @@ fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     let studio = snapshot_state(true, cfg)
     studio.studio.enabled = true
     studio.studio.garnet = cfg.accent.is_none()
+    let mixed = AppState.for_demo(false, .Mixed)
+    mixed.studio.enabled = true
+    mixed.accent_rgb = studio.accent_rgb
+    mixed.studio.garnet = studio.studio.garnet
+    if !capture_one(mixed, 1100.0, 800.0, "${dir}/fixtures_dark.png") { ok = false }
+    reduce(mut mixed, .ToggleInspectorFor { id: mixed.desk.lights[0].id.clone() })
+    if !capture_one(mixed, 1180.0, 800.0, "${dir}/fixtures_key.png") { ok = false }
+    reduce(mut mixed, .ToggleInspectorFor { id: mixed.desk.lights[1].id.clone() })
+    if !capture_one(mixed, 1180.0, 800.0, "${dir}/fixtures_glow.png") { ok = false }
+    let minimum = mixed.clone()
+    reduce(mut minimum, .SetBrightness { id: minimum.desk.lights[1].id.clone(), value: 0.0 })
+    minimum.insp_show_details = true
+    minimum.insp_show_options = true
+    if !capture_one(minimum, 1180.0, 800.0, "${dir}/fixtures_minimum.png") { ok = false }
+    reduce(mut mixed, .StudioColor { id: mixed.desk.lights[1].id.clone() })
+    if !capture_one(mixed, 940.0, 630.0, "${dir}/fixtures_temperature.png") { ok = false }
+    reduce(mut mixed, .ClosePanel)
+    reduce(mut mixed, .SetTheme { dark: false })
+    reduce(mut mixed, .TurnFixture { degrees: 120 })
+    if !capture_one(mixed, 1180.0, 800.0, "${dir}/fixtures_back.png") { ok = false }
+    reduce(mut mixed, .ToggleInspectorFor { id: mixed.desk.lights[0].id.clone() })
+    if !capture_one(mixed, 1180.0, 800.0, "${dir}/fixtures_key_back.png") { ok = false }
+    reduce(mut mixed, .TurnFixture { degrees: -120 })
+    reduce(mut mixed, .ToggleBlackout)
+    if !capture_one(mixed, 1180.0, 800.0, "${dir}/fixtures_blackout.png") { ok = false }
+    reduce(mut mixed, .ToggleBlackout)
+    reduce(mut mixed, .StudioPageTo { page: .Devices })
+    if !capture_one(mixed, 920.0, 660.0, "${dir}/fixtures_devices.png") { ok = false }
+    reduce(mut mixed, .SetTheme { dark: true })
+    if !capture_one(mixed, 1100.0, 760.0, "${dir}/devices_dark.png") { ok = false }
+    // Simulate a partial outage and missing readback using the demo fixtures.
+    mixed.mode = .Live
+    for i in [0u64, 2, 3] { mixed.desk.lights[i].reported = .Some(mixed.desk.lights[i].state) }
+    mixed.desk.lights[4].online = false
+    mixed.desk.lights[4].last_error = "Connection timed out"
+    refresh_desk(mut mixed.desk)
+    if !capture_one(mixed, 920.0, 580.0, "${dir}/devices_status.png") { ok = false }
+    reduce(mut mixed, .ToggleInspectorFor { id: mixed.desk.lights[1].id.clone() })
+    if !capture_one(mixed, 640.0, 480.0, "${dir}/devices_compact.png") { ok = false }
+    let faults = mixed.clone()
+    faults.desk.lights[0].reported = .Some(gaffer.core.state.LightState.cct(false, 78, 3200))
+    faults.desk.lights[0].last_error = "Write timed out"
+    faults.desk.lights[2].battery = .Some(gaffer.core.settings.BatteryInfo { power_source: 2, level_hundredths: 1200 })
+    faults.desk.lights[2].wifi = .Some(gaffer.core.settings.WifiInfo { ssid: "Studio", rssi: -78 })
+    reduce(mut faults, .ToggleInspectorFor { id: faults.desk.lights[4].id.clone() })
+    if !capture_one(faults, 1100.0, 680.0, "${dir}/devices_offline.png") { ok = false }
+    reduce(mut faults, .SetTheme { dark: false })
+    reduce(mut faults, .ToggleInspectorFor { id: faults.desk.lights[0].id.clone() })
+    if !capture_one(faults, 640.0, 480.0, "${dir}/devices_retry.png") { ok = false }
+    mixed.mode = .Offline
+    studio_disconnected(mut mixed)
+    if !capture_one(mixed, 920.0, 580.0, "${dir}/devices_cached.png") { ok = false }
     if !capture_one(studio, 1100.0, 760.0, "${dir}/studio_dark.png") { ok = false }
     if !capture_one(studio, 640.0, 480.0, "${dir}/studio_small.png") { ok = false }
     let detail = studio.clone()

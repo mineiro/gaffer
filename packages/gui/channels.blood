@@ -40,7 +40,9 @@ fn studio_strip(s: AppState, mut v: ui.View<Msg>, p: Look, ix: u64, w: f32, h: f
     let color_h: f32 = if compact_v { 24.0 } else { 28.0 }
     let deck_h: f32 = 28.0
     let inner_w: f32 = col_w - pad_x * 2.0
-    let fh: f32 = std.num.max<f32>(48.0, col_h - pad_y * 2.0 - head_h - read_h - actual_h - color_h - deck_h - gap * 5.0)
+    let art_h: f32 = if compact_v { 0.0 } else { std.num.min(inner_w * 0.8, std.num.clamp<f32>((col_h - 200.0) * 0.33, 34.0, 64.0)) }
+    let art_slot = if compact_v { 0.0 } else { art_h + gap }
+    let fh: f32 = std.num.max<f32>(48.0, col_h - pad_y * 2.0 - head_h - read_h - actual_h - color_h - deck_h - gap * 5.0 - art_slot)
     let fw: f32 = std.num.clamp(inner_w - 20.0, 44.0, 84.0)
     let read_w: f32 = std.num.clamp(inner_w - 16.0, 38.0, 68.0)
     let color_w: f32 = std.num.min(inner_w, 116.0)
@@ -52,7 +54,7 @@ fn studio_strip(s: AppState, mut v: ui.View<Msg>, p: Look, ix: u64, w: f32, h: f
     let can_edit: bool = studio_editable(s)
     let online_edit: bool = if is_master { can_edit } else { can_edit && s.desk.lights[ix].online }
     let lit = if is_master { !s.blackout_active && s.studio.scale > 0u8 }
-        else { studio_output(s, s.desk.lights[ix]) > 0u8 }
+        else { studio_emission(s, s.desk.lights[ix]) > 0u8 }
     let level: u8 = if is_master { s.studio.scale } else { s.desk.lights[ix].state.brightness }
     let edit_key: str = if is_master { "scale" } else { "b:${id}" }
     let fader_id: str = if is_master { "" } else { id.clone() }
@@ -60,7 +62,9 @@ fn studio_strip(s: AppState, mut v: ui.View<Msg>, p: Look, ix: u64, w: f32, h: f
         "Scale"
     } else {
         let l = s.desk.lights[ix]
-        if !l.online || s.mode is .Offline { "Cached" } else if !l.state.on { "Off" } else { "${studio_output(s, l)}% out" }
+        if !l.online || s.mode is .Offline { "Cached" } else if !l.state.on { "Off" }
+        else if lit && studio_output(s, l) == 0 { "${gaffer.core.glow.MIN_LUMENS} lm min" }
+        else { "${studio_output(s, l)}% out" }
     }
     let root_bg: ui.Color = if is_master { p.master_card } else { p.card }
     let root_st = v.style(ui.Style { bg: .Some(if is_master { p.master_card } else { ui.Color.clear() }), pad: ui.Insets { left: pad_x, top: pad_y, right: pad_x, bottom: pad_y } })
@@ -69,7 +73,7 @@ fn studio_strip(s: AppState, mut v: ui.View<Msg>, p: Look, ix: u64, w: f32, h: f
             let nm_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint_over(root_bg, p.ink, if p.dark { 0.08 } else { 0.05 })), pressed_bg: .Some(tint_over(root_bg, p.ink, if p.dark { 0.14 } else { 0.10 })), corners: .Squircle, radius: 6.0, pad: ui.Insets.xy(4.0, 0.0) })
             if is_master {
                 v.row("name", ui.Box { style: nm_st, w: .Hug, h: .Fixed { pt: head_h - 2.0 }, gap: 5.0, align: .Center }, |mut v| {
-                    desk_icon(mut v, "glyph", .Mixer, 15.0, 12.0, 2u8, p.muted)
+                    if compact_v { desk_icon(mut v, "glyph", .Mixer, 15.0, 12.0, 2u8, p.muted) }
                     studio_text(mut v, "label", "Master", if col_w < 100.0 { 11.6 } else { 13.0 }, ui.FACE_SEMIBOLD, p.ink)
                 })
                 v.on_click(.StudioSelect { id: "" })
@@ -89,6 +93,16 @@ fn studio_strip(s: AppState, mut v: ui.View<Msg>, p: Look, ix: u64, w: f32, h: f
                 }
             }
         })
+        if !compact_v {
+            v.row("fixture", ui.Box { w: .Fill, h: .Fixed { pt: art_h }, align: .Center, justify: .Center }, |mut v| {
+                if is_master { desk_icon(mut v, "glyph", .Mixer, 32.0, 25.0, 2u8, p.muted) }
+                else { fixture_thumb(s, mut v, ix, art_h) }
+            })
+            if !is_master && online_edit {
+                v.on_click(.ToggleInspectorFor { id: id.clone() })
+                v.describe_click_label("Inspect ${s.desk.lights[ix].name}")
+            }
+        }
         v.row("fader", ui.Box { w: .Fill, h: .Fixed { pt: fh }, align: .Center, justify: .Center }, |mut v| {
             studio_fader(s, mut v, p, fader_id.clone(), fw, fh)
         })
@@ -149,11 +163,12 @@ fn studio_strip(s: AppState, mut v: ui.View<Msg>, p: Look, ix: u64, w: f32, h: f
     })
 }
 
-// D7 channel bank: fixed master, paged light strips, 40pt Lights heading with link/fade controls.
-fn studio_bank(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32, height: f32) {
+@derive(Copy)
+struct FixtureBank { slot_w: f32, per: u64, start: u64, paged: bool }
+
+// Page selection is shared with the renderer so we only upload visible channels.
+fn fixture_bank(s: AppState, width: f32) -> FixtureBank {
     let w: f32 = std.num.max<f32>(1.0, width)
-    let h: f32 = std.num.max<f32>(41.0, height)
-    let body_h: f32 = h - 40.0
     let n: u64 = s.desk.lights.len()
 
     let all_w: f32 = if n == 0u64 { w } else { (w - n.to_f32()) / (n + 1u64).to_f32() }
@@ -178,6 +193,16 @@ fn studio_bank(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32, height: f3
             start = std.num.min(selected / per * per, n - per)
         }
     }
+    FixtureBank { slot_w, per, start, paged }
+}
+
+// Fixed master, paged light strips, 40pt Lights heading with link/fade controls.
+fn studio_bank(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32, height: f32) {
+    let w: f32 = std.num.max<f32>(1.0, width)
+    let h: f32 = std.num.max<f32>(41.0, height)
+    let body_h: f32 = h - 40.0
+    let n = s.desk.lights.len()
+    let FixtureBank { slot_w, per, start, paged } = fixture_bank(s, w)
     let prev_off: u64 = if start >= per { start - per } else { 0u64 }
     let next_off: u64 = if start + per < n { start + per } else { start }
 

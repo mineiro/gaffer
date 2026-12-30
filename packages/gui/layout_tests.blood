@@ -327,41 +327,250 @@ test "long scene and light names leave room for desk controls in both layouts" {
     assert update_btn.x + update_btn.w <= more.x && more.x + more.w <= save.x && save.x + save.w <= 820.0
 }
 
-test "compact Devices keeps status, telemetry and settings separate when inspecting long names" {
+test "Devices keeps long names clear of the aligned output and gear across layout thresholds" {
     let s = AppState.for_demo(false)
     s.studio.enabled = true
     s.studio.page = .Devices
     let long = "東京スタジオ · WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
     s.desk.lights[0].name = long.clone()
-    s.desk.lights[0].model = long.clone()
+    s.desk.lights[0].model = "${long} Pro"
     s.desk.lights[0].wifi = .Some(gaffer.core.settings.WifiInfo { ssid: long.clone(), rssi: -51 })
     reduce(mut s, .ToggleBlackout)
     reduce(mut s, .ToggleInspectorFor { id: s.desk.lights[0].id.clone() })
     let root = ui.key("root").child("studio")
     let fixtures = root.child("desk").child("devices_root").child("devices_scroll")
         .child("body_center").child("body").child("fixtures")
-    let row = fixtures.child("fixture_0")
+    let row = fixtures.child("fixture_${s.desk.lights[0].id}")
     let info = row.child("info")
-    let top = info.child("top")
-    for width in [640.0f32, 1100.0] {
+    // With the Inspector open, cross the toolbar, thumbnail and full-size row thresholds.
+    for width in [640.0f32, 740.0, 741.0, 780.0, 781.0, 836.0, 837.0, 1100.0] {
         let w = ui.Scene.open<Msg>(4096, width, 480.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-        let button = if width == 640.0 { "gear" } else { "settings" }
-        let .Some(action) = w.rect_of(row.child(button)) else { assert false; return }
-        let .Some(title) = w.rect_of(top.child("name")) else { assert false; return }
-        let .Some(status) = w.rect_of(top.child("state")) else { assert false; return }
+        let .Some(action) = w.rect_of(row.child("action")) else { assert false; return }
+        let .Some(title) = w.rect_of(info.child("name")) else { assert false; return }
+        let .Some(status) = w.rect_of(row.child("status").child("state")) else { assert false; return }
+        let .Some(meta) = w.rect_of(info.child("meta")) else { assert false; return }
         let .Some(drawer) = w.rect_of(root.child("inspector")) else { assert false; return }
+        assert w.rect_of(row.child("dot")).is_none()
+        assert w.rect_of(row.child("model")).is_some() == (width >= 781.0)
         assert title.w > 60.0 && title.x + title.w < status.x && status.x + status.w < action.x
+        assert meta.w == title.w && meta.x + meta.w < status.x && meta.h < 18.0
+        assert (status.y + status.h * 0.5 - action.y - action.h * 0.5).abs() < 1.0
         assert action.w >= 28.0 && action.x + action.w < drawer.x
-        for key in ["meta", "tel"] {
-            let .Some(line) = w.rect_of(info.child(key)) else { assert false; return }
-            assert line.w > title.w && line.x + line.w < action.x && line.h < 18.0
-        }
-        w.input_with(mut s, .Activate { id: fixtures.child("fixture_1").child(button) }, draw, step_msg)
+        let actions = root.child("desk").child("devices_root").child("devices_header").child("inner").child("actions")
+        let .Some(links) = w.rect_of(actions.child("links")) else { assert false; return }
+        assert links.x + links.w < drawer.x && w.rect_of(actions.child("summary")).is_some() == (width >= 741.0)
+        w.input_with(mut s, .Activate { id: fixtures.child("fixture_${s.desk.lights[1].id}") }, draw, step_msg)
         assert s.inspector_id == s.desk.lights[1].id && s.blackout_active
         reduce(mut s, .ToggleInspectorFor { id: s.desk.lights[0].id.clone() })
+    }
+    // A missing report adds a second line. Leave room for the longest target
+    // and the details icon at the narrowest supported width.
+    s.mode = .Live
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let .Some(title) = w.rect_of(info.child("name")) else { assert false; return }
+    let .Some(status) = w.rect_of(row.child("status")) else { assert false; return }
+    let .Some(action) = w.rect_of(row.child("action")) else { assert false; return }
+    assert title.w > 60.0 && title.x + title.w < status.x && status.x + status.w < action.x
+    assert w.rect_of(row.child("status").child("feedback")).is_some()
+    assert w.a11y.speak(row).contains("Target: Blackout")
+}
+
+test "Devices distinguishes missing readback, an unreachable lamp and a disconnected desk" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    s.studio.page = .Devices
+    let w = ui.Scene.open<Msg>(4096, 920.0, 580.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let desk = ui.key("root").child("studio").child("desk")
+    let page = desk.child("devices_root")
+    let badge = ui.key("root").child("studio").child("rail").child("pages").child("nav_devices").child("trail")
+    let fixtures = page.child("devices_scroll").child("body_center").child("body").child("fixtures")
+    let glow = fixtures.child("fixture_${s.desk.lights[1].id}")
+    let mini = fixtures.child("fixture_${s.desk.lights[2].id}")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(glow.child("status").child("feedback")).is_none()
+    assert w.rect_of(mini.child("action")).is_some()
+    assert w.a11y.speak(mini).contains("Key Light Mini")
+    for _ in 0..32u64 {
+        w.input_with(mut s, .Key { key: .Tab }, draw, step_msg)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        if w.focused() == mini { break }
+    }
+    assert w.focused() == mini
+    s.mode = .Live
+    s.desk.lights[2].online = false
+    s.desk.lights[2].last_error = "Connection timed out"
+    refresh_desk(mut s.desk)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert device_summary(s) == "4 of 5 lights online"
+    assert w.rect_of(badge).is_some()
+    let unavailable = w.a11y.speak(mini)
+    assert unavailable.contains("Key Light Mini") && unavailable.contains("Offline") && unavailable.contains("Connection timed out")
+    assert w.a11y.speak(glow).contains("Unconfirmed")
+    assert w.a11y.speak(glow.child("status").child("state")).contains("Target: On")
+    assert w.a11y.speak(mini.child("info").child("err")).contains("Connection timed out")
+    assert w.rect_of(glow.child("status").child("feedback")).is_some()
+    assert w.rect_of(glow.child("action")).is_some() && w.rect_of(mini.child("action")).is_some()
+    assert w.rect_of(mini.child("info").child("err")).is_some()
+    let .Some(on) = w.rect_of(glow.child("status").child("state")) else { assert false; return }
+    let .Some(offline) = w.rect_of(mini.child("status").child("state")) else { assert false; return }
+    assert (on.x + on.w - offline.x - offline.w).abs() < 1.0
+    assert w.focused() == mini
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.inspector_id == s.desk.lights[2].id && w.a11y.speak(mini).contains("selected")
+    w.input_with(mut s, .Key { key: .Enter }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !s.is_inspector_open()
+    w.input_with(mut s, .Key { key: .Tab }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.focused() == fixtures.child("fixture_${s.desk.lights[3].id}")
+    s.desk.lights[1].reported = .Some(s.desk.lights[1].state)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(glow.child("status").child("feedback")).is_none()
+    s.mode = .Offline
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(glow.child("action")).is_none() && w.rect_of(mini.child("info").child("err")).is_none()
+    assert w.rect_of(glow.child("status")).is_none() && w.rect_of(badge).is_none()
+    assert w.rect_of(desk.child("status").child("reconnect")).is_some()
+    w.input_with(mut s, .Activate { id: mini }, draw, step_msg)
+    assert !s.is_inspector_open() && s.pending_cmds.is_empty()
+    s.desk.lights.clear()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(page.child("devices_header")).is_none()
+}
+
+test "Devices row opens the same Inspector from the name and gear" {
+    let s = AppState.for_demo(true)
+    s.studio.enabled = true
+    s.studio.page = .Devices
+    let w = ui.Scene.open<Msg>(4096, 1100.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let root = ui.key("root").child("studio")
+    let fixtures = root.child("desk").child("devices_root").child("devices_scroll").child("body_center").child("body").child("fixtures")
+    let details = root.child("inspector").child("inspector_scroll").child("inspector_body").child("sec_details").child("details")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let neo = fixtures.child("fixture_${s.desk.lights[4].id}")
+    let .Some(title) = w.rect_of(neo.child("info").child("name")) else { assert false; return }
+    w.input_with(mut s, .Down { x: title.x + 4.0, y: title.y + 6.0 }, draw, step_msg)
+    w.input_with(mut s, .Up { x: title.x + 4.0, y: title.y + 6.0 }, draw, step_msg)
+    ui.dispatch_with(mut w, mut s, .ToggleInspDetails, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.inspector_id == s.desk.lights[4].id
+    for key in ["power", "remote", "fw", "ip"] { assert w.rect_of(details.child(key)).is_some() }
+    let strip = fixtures.child("fixture_${s.desk.lights[3].id}")
+    let .Some(gear) = w.rect_of(strip.child("action")) else { assert false; return }
+    w.input_with(mut s, .Down { x: gear.x + 14.0, y: gear.y + 14.0 }, draw, step_msg)
+    w.input_with(mut s, .Up { x: gear.x + 14.0, y: gear.y + 14.0 }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(details.child("leds")).is_some() && w.rect_of(details.child("remote")).is_none()
+    assert s.pending_cmds.is_empty()
+}
+
+test "Devices keeps offline details and visibility while shutting down hardware edits" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.studio.page = .Devices
+    s.mode = .Live
+    let id = s.desk.lights[2].id.clone()
+    reduce(mut s, .ToggleInspectorFor { id: id.clone() })
+    reduce(mut s, .StartRename { id: id.clone() })
+    let current = s.desk.clone()
+    let lost = current.clone()
+    lost.lights[2].online = false
+    lost.lights[2].last_error = "Timed out"
+    studio_accept(mut s, move lost)
+    assert s.inspector_id == id && s.renaming_id.is_empty()
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let drawer = ui.key("root").child("studio").child("inspector")
+    let head = drawer.child("head")
+    let body = drawer.child("inspector_scroll").child("inspector_body")
+    let offline = body.child("offline_status")
+    let details = body.child("sec_details").child("details")
+    for key in ["identify_head", "rename_pencil", "rename_field"] { assert w.rect_of(head.child(key)).is_none() }
+    for key in ["live_status", "sec_presets", "sec_power", "sec_options"] { assert w.rect_of(body.child(key)).is_none() }
+    for key in ["ip", "model", "bat"] { assert w.rect_of(details.child(key)).is_some() }
+    assert w.a11y.speak(offline.child("err").child("v")).contains("Timed out")
+    reduce(mut s, .StartRename { id: id.clone() })
+    reduce(mut s, .RenameSave { id: id.clone() })
+    reduce(mut s, .Identify { id: id.clone() })
+    reduce(mut s, .SetKelvin { id: id.clone(), value: 4000.0 })
+    reduce(mut s, .ToggleBypassBattery { id: id.clone() })
+    assert s.pending_cmds.is_empty() && s.renaming_id.is_empty()
+    let hide = offline.child("hide_row").child("hide")
+    for hidden in [true, false] {
+        w.input_with(mut s, .Activate { id: hide }, draw, step_msg)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.desk.lights[2].hidden == hidden
+        assert s.pending_cmds.len() == 1 && s.pending_cmds[0] == UiCommand.SetHidden { selector: id.clone(), hidden }
+        s.pending_cmds.clear()
+    }
+    studio_accept(mut s, move current)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.inspector_id == id && w.rect_of(body.child("sec_power")).is_some() && w.rect_of(offline).is_none()
+    let gone = s.desk.clone()
+    gone.lights.clear()
+    studio_accept(mut s, move gone)
+    assert !s.is_inspector_open()
+    reduce(mut s, .ToggleInspectorFor { id })
+    assert !s.is_inspector_open()
+}
+
+test "Devices keeps warnings and the last report distinct from a failed target in a narrow window" {
+    let s = AppState.for_demo(true, .Mixed)
+    s.studio.enabled = true
+    s.studio.page = .Devices
+    s.mode = .Live
+    let id = s.desk.lights[2].id.clone()
+    s.desk.lights[2].model = "An unusually long model name that will not fit into a compact row"
+    s.desk.lights[2].wifi = .Some(gaffer.core.settings.WifiInfo { ssid: "Studio", rssi: -80 })
+    s.desk.lights[2].battery = .Some(gaffer.core.settings.BatteryInfo { power_source: 2, level_hundredths: 900 })
+    s.desk.lights[2].reported = .Some(gaffer.core.state.LightState.cct(true, 75, 4200))
+    s.desk.lights[2].last_error = "Write timed out"
+    reduce(mut s, .ToggleInspectorFor { id: id.clone() })
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root = ui.key("root").child("studio")
+    let row = root.child("desk").child("devices_root").child("devices_scroll")
+        .child("body_center").child("body").child("fixtures").child("fixture_${id}")
+    let live = root.child("inspector").child("inspector_scroll").child("inspector_body").child("live_status")
+    assert w.a11y.speak(row).contains("Target: Off") && w.a11y.speak(row).contains("Last: On")
+    let info = row.child("info")
+    let warnings = w.a11y.speak(info.child("warnings"))
+    assert warnings.contains("Low battery 9%") && warnings.contains("Weak Wi-Fi")
+    let .Some(alert) = w.rect_of(info.child("warnings")) else { assert false; return }
+    let .Some(error) = w.rect_of(info.child("err")) else { assert false; return }
+    let .Some(status) = w.rect_of(row.child("status")) else { assert false; return }
+    assert alert.y + alert.h <= error.y && alert.x + alert.w < status.x
+    assert w.a11y.speak(live.child("state").child("k")).contains("Target")
+    let reading = w.a11y.speak(live.child("reported").child("v"))
+    assert reading.contains("On") && reading.contains("75%") && reading.contains("4200K")
+    assert w.a11y.speak(live.child("err").child("v")).contains("Write timed out")
+    // Only the intentionally long, single-line model caption may ellipsize.
+    let .Some(meta) = w.rect_of(info.child("meta")) else { assert false; return }
+    for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
+        assert f.rule != ui.LayoutRule.CanvasOverflow
+        if f.rule is .ContentOverflow {
+            assert f.target_rect.y == meta.y && f.target_rect.w == meta.w
+        }
     }
 }
 

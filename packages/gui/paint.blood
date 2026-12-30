@@ -262,7 +262,7 @@ pub fn kelvin_color(k: u16) -> ui.Color {
 
 @derive(Copy)
 enum SpectrumKind {
-    Kelvin
+    Kelvin { span: f32 }
     Hue
     Sat { hue: u16 }
 }
@@ -270,8 +270,8 @@ enum SpectrumKind {
 priv fn spectrum_color(kind: SpectrumKind, t: f32, p: Look, lit: bool) -> ui.Color {
     let tt: f32 = ui.clamp01(t)
     let raw: ui.Color = match kind {
-        .Kelvin => {
-            let k: u16 = (2900.0 + 4100.0 * tt).to_u16()
+        .Kelvin { span } => {
+            let k: u16 = (2900.0 + span * tt).to_u16()
             kelvin_color(gaffer.core.color.clamp_kelvin(k))
         }
         .Hue => {
@@ -355,9 +355,10 @@ priv fn paint_spectrum_slider(
     }
 
     // Subtle Kelvin detent notches for all five studio white-balance points.
-    if kind is .Kelvin {
+    if kind is .Kelvin { span } {
         for d in QUICK_KELVINS {
-            let dr: f32 = (d.to_f32() - 2900.0) / 4100.0
+            let dr: f32 = (d.to_f32() - 2900.0) / span
+            if dr > 1.0 { continue }
             let dx: f32 = slider_thumb_x(track_x, track_w, dr)
             ink_line(mut c, dx, inner_y + 1.0, dx, inner_y + 3.6, 1.0, p.shadow.with_alpha(0.32))
             ink_line(
@@ -410,11 +411,13 @@ priv fn paint_spectrum_slider(
     paint_slider_thumb(mut c, kx, cy, p)
 }
 
-/// Seamless Kelvin blackbody capsule (2900K..7000K) with detents and shared thumb.
-pub fn paint_kelvin_bar_ex(mut c: ui.canvas.Ctx, w: f32, h: f32, top_pad: f32, kelvin: u16, p: Look, lit: bool) {
+/// Seamless Kelvin blackbody capsule with detents and shared thumb.
+pub fn paint_kelvin_bar_ex(mut c: ui.canvas.Ctx, w: f32, h: f32, top_pad: f32, kelvin: u16, p: Look, lit: bool,
+    ceiling: u16 = gaffer.core.color.MAX_KELVIN) {
     let k: u16 = gaffer.core.color.clamp_kelvin(kelvin)
-    let kr: f32 = (k.to_f32() - 2900.0) / 4100.0
-    paint_spectrum_slider(mut c, w, h, top_pad, kr, .Kelvin, p, lit)
+    let span = ceiling.to_f32() - 2900.0
+    let kr: f32 = (k.to_f32() - 2900.0) / span
+    paint_spectrum_slider(mut c, w, h, top_pad, kr, .Kelvin { span }, p, lit)
 }
 
 pub fn paint_kelvin_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, kelvin: u16, p: Look) {

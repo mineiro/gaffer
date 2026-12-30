@@ -1,0 +1,193 @@
+namespace gaffer.gui
+
+@derive(Copy, Eq)
+enum FixtureKind { Key, Glow, Panel, Strip }
+
+fn fixture_kind(light: gaffer.ipc.LightView) -> FixtureKind {
+    if light.kind is .KeyLightMk2 { return .Key }
+    if is_litra_glow(light) { return .Glow }
+    if light.kind is .LightStrip || light.kind is .LightStripPro || light.kind is .EveLightStrip { return .Strip }
+    .Panel
+}
+
+fn fixture_model(kind: FixtureKind) -> FixtureModel {
+    match kind {
+        .Key => key_model()
+        .Glow => glow_model()
+        .Strip => FixtureModel { center: 0.0, span: 160.0, parts: [
+            part(.Graphite, (0.0, 0.0, 0.0), (132.0, 15.0, 20.0), (7.0, 3.0, 0.0, 0.0)),
+            part(.Diffuser, (0.0, -6.0, 0.0), (124.0, 7.0, 13.0), (5.0, 3.0, 0.0, 0.0)),
+        ] }
+        .Panel => FixtureModel { center: 0.0, span: 160.0, parts: [
+            part(.Graphite, (0.0, 0.0, 0.0), (110.0, 16.0, 73.0), (11.0, 4.0, 0.0, 0.0)),
+            part(.Rubber, (0.0, -7.0, 0.0), (102.0, 4.0, 65.0), (8.0, 1.5, 0.0, 0.0)),
+            part(.Diffuser, (0.0, -9.0, 0.0), (96.0, 3.0, 59.0), (5.0, 1.4, 0.0, 0.0)),
+        ] }
+    }
+}
+
+@derive(Copy, Eq)
+struct FixtureView {
+    kind: FixtureKind
+    color: gaffer.core.color.Rgb
+    level: u8
+    angle: i32
+}
+
+const FIXTURE_ANGLE: i32 = 26
+
+// At list scale the mounts pull the luminous faces above the row's
+// optical centre. Keep the full silhouettes, with a little extra clearance
+// under the ball joint. Portraits retain their original all-angle framing.
+fn thumbnail_model(kind: FixtureKind) -> FixtureModel {
+    let model = fixture_model(kind)
+    match kind {
+        .Key => {
+            model.center = -28.0
+            model.span = 486.0
+        }
+        .Glow => {
+            model.center = -18.0
+            model.span = 196.0
+        }
+        .Strip => {
+            model.span = 148.0
+            model.center = -1.5
+        }
+        .Panel => model.center = -1.5
+    }
+    model
+}
+
+fn fixture_view(s: AppState, l: gaffer.ipc.LightView, angle: i32) -> FixtureView {
+    FixtureView { kind: fixture_kind(l), color: light_emitted_rgb(l), level: studio_emission(s, l), angle }
+}
+
+// Straight-alpha sRGB for ui.Window. Retain the off-white surface and
+// highlights under the emitted colour; a little spill catches the lip.
+fn light_fixture(plate: FixturePlate, view: FixtureView, mut rgba: Vec<u8>) {
+    let power = std.f32.sqrt(view.level.to_f32() / 100.0)
+    let tint = view.color
+    let rgb = [tint.r.to_f32(), tint.g.to_f32(), tint.b.to_f32()]
+    if rgba.len() != plate.pixels.len() * 4 { rgba.resize_u8(plate.pixels.len() * 4, 0u8) }
+    for i in 0..plate.pixels.len() {
+        let p = plate.pixels[i]
+        let halo = std.num.max(0.0f32, plate.halo[i]) * power
+        let spill = halo * 0.5 * (1.0 - p.alpha)
+        let alpha = p.alpha + spill
+        rgba[4 * i + 3] = (ui.clamp01(alpha) * 255.0 + 0.5).to_u8()
+        if alpha < 0.002 {
+            // Straight-alpha filtering can sample the RGB of a transparent
+            // neighbour. Never let the previous fixture bleed into this one.
+            rgba[4 * i] = 0
+            rgba[4 * i + 1] = 0
+            rgba[4 * i + 2] = 0
+            continue
+        }
+        let emit = p.emit * power
+        let base = p.shade - 85.0 * emit
+        let light = 0.90 * emit + spill + 0.16 * halo * (p.alpha - p.emit)
+        for k in 0..3u64 {
+            let channel = (base + k.to_f32() * 3.0 * p.alpha + light * rgb[k]) / alpha
+            rgba[4 * i + k] = std.num.clamp<f32>(channel + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+}
+
+struct FixtureCache {
+    // One fixed view per shape and one rotating view for the whole desk.
+    thumbs: Vec<(FixtureKind, FixturePlate)> = []
+    portrait: FixturePlate = FixturePlate {}
+    rgba: Vec<u8> = []
+}
+
+@derive(Copy)
+struct FixtureImage {
+    view: Option<FixtureView> = .None
+    image: ui.ImageId = ui.ImageId.none()
+}
+
+priv fn fixture_upload(mut sh: ui.Window, mut cache: FixtureCache, mut slot: FixtureImage,
+    view: FixtureView, large: bool) -> bool needs { ui.WindowHost } {
+    if slot.view == .Some(view) { return false }
+    let width = if large { 360u64 } else { 160u64 }
+    if large {
+        if !(slot.view is .Some(prev) && prev.kind == view.kind && prev.angle == view.angle) {
+            cache.portrait = fixture_plate(fixture_model(view.kind), view.angle.to_f32(), width)
+        }
+        light_fixture(cache.portrait, view, mut cache.rgba)
+    } else {
+        let i = 0u64
+        while i < cache.thumbs.len() && cache.thumbs[i].0 != view.kind { i += 1 }
+        if i == cache.thumbs.len() {
+            cache.thumbs.push((view.kind, fixture_plate(thumbnail_model(view.kind), view.angle.to_f32(), width)))
+        }
+        light_fixture(cache.thumbs[i].1, view, mut cache.rgba)
+    }
+    let image = sh.replace_image(slot.image, cache.rgba, width, width * 4 / 5)
+    if image.is_none() {
+        // The raster may already contain the next pose. Invalidate both the
+        // displayed view and its cache key so a retry cannot mix two poses.
+        let changed = !slot.image.is_none()
+        sh.release_image(slot.image)
+        slot = FixtureImage {}
+        return changed
+    }
+    slot = FixtureImage { view: .Some(view), image }
+    true
+}
+
+fn sync_fixtures(mut cache: FixtureCache, mut sh: ui.Window, mut s: AppState, layout: StudioLayout) -> bool
+    needs { ui.WindowHost } {
+    let changed = false
+    let n = s.desk.lights.len()
+    while s.studio.thumbs.len() > n {
+        if s.studio.thumbs.try_pop() is .Some(old) { sh.release_image(old.image) }
+    }
+    let devices = s.studio.page is .Devices && device_content_width(layout.body) >= 440.0
+    let bank = (s.studio.page is .Mixer || layout.split) && layout.height - layout.preview - 40.0 >= 300.0
+    if devices || bank {
+        let page = fixture_bank(s, layout.body)
+        let first = if devices { 0u64 } else { page.start }
+        let end = if devices { n } else { std.num.min(n, page.start + page.per) }
+        if s.studio.thumbs.len() < end {
+            s.studio.thumbs.reserve(end - s.studio.thumbs.len())
+            while s.studio.thumbs.len() < end { s.studio.thumbs.push(FixtureImage {}) }
+        }
+        for i in first..end {
+            let view = fixture_view(s, s.desk.lights[i], FIXTURE_ANGLE)
+            if fixture_upload(mut sh, mut cache, mut s.studio.thumbs[i], view, false) { changed = true }
+        }
+    }
+    if s.is_inspector_open() && find_light_index(s.desk, s.inspector_id) is .Some(i) {
+        let view = fixture_view(s, s.desk.lights[i], s.studio.angle)
+        if fixture_upload(mut sh, mut cache, mut s.studio.portrait, view, true) { changed = true }
+    }
+    changed
+}
+
+fn fixture_thumb(s: AppState, mut v: ui.View<Msg>, ix: u64, height: f32) {
+    let width = height * 1.25
+    if ix < s.studio.thumbs.len() && s.studio.thumbs[ix].view is .Some(view) &&
+        view.kind == fixture_kind(s.desk.lights[ix]) {
+        v.image("model", ui.Size { w: width, h: height }, s.studio.thumbs[ix].image)
+    } else {
+        v.spacer("model", .Fixed { pt: width }, .Fixed { pt: height })
+    }
+}
+
+fn fixture_portrait(s: AppState, mut v: ui.View<Msg>, p: Look, light: gaffer.ipc.LightView) {
+    let slot = s.studio.portrait
+    v.row("turntable", ui.Box { w: .Fill, h: .Fixed { pt: 144.0 }, align: .Center, justify: .Center, gap: 4.0 }, |mut v| {
+        studio_icon(mut v, p, "left", .Left, "Rotate left", false, .TurnFixture { degrees: -30 })
+        v.row("spin", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 144.0 } }, |mut v| {
+            if slot.view is .Some(view) && view.kind == fixture_kind(light) {
+                v.image("model", ui.Size { w: 180.0, h: 144.0 }, slot.image)
+            }
+        })
+        v.on_click(.TurnFixture { degrees: FIXTURE_ANGLE - s.studio.angle })
+        v.describe_click_label("Reset view of ${light.model}")
+        v.on_drag(|ev| .Some(Msg.DragFixture { event: ev }))
+        studio_icon(mut v, p, "right", .Right, "Rotate right", false, .TurnFixture { degrees: 30 })
+    })
+}

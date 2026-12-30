@@ -238,7 +238,11 @@ test "Devices distinguishes connectivity, saved power and masked output" {
     let key = s.desk.lights[0].clone()
     let fill = s.desk.lights[1].clone()
     let mini = s.desk.lights[2].clone()
+    assert device_summary(s) == "5 lights online"
     assert device_status(s, key) == "On" && device_status(s, mini) == "Off"
+    s.desk.lights[0].hidden = true
+    assert device_status(s, s.desk.lights[0]) == "On"
+    assert device_detail(s.desk.lights[0], true).starts_with("Hidden · ")
     s.studio.solo = key.id.clone()
     s.studio.scale = 50
     assert device_status(s, key) == "39% out" && device_status(s, fill) == "Muted"
@@ -251,7 +255,51 @@ test "Devices distinguishes connectivity, saved power and masked output" {
     s.desk.lights[0].online = false
     assert device_status(s, s.desk.lights[0]) == "Offline"
     s.mode = .Offline
-    assert device_status(s, fill) == "Cached"
+    assert device_status(s, fill).is_empty() && device_summary(s) == "Showing cached lights"
+}
+
+test "Devices gives each light one identity and keeps only useful telemetry in the list" {
+    let s = AppState.for_demo(true, .Mixed)
+    let key = s.desk.lights[0].clone()
+    let glow = s.desk.lights[1].clone()
+    let mini = s.desk.lights[2].clone()
+    assert device_detail(key, true) == key.address
+    key.name = "ELGATO Key Light MK.2"
+    assert device_detail(key, true) == key.address
+    key.name = "Key Light Left"
+    assert device_detail(key, true) == "Key Light MK.2 · ${key.address}"
+    assert device_detail(glow, true) == "USB · Experimental"
+    glow.name = "Fill"
+    assert device_detail(glow, true) == "Logitech Litra Glow · USB · Experimental"
+    assert device_detail(mini, true) == "${mini.address} · Battery 78%"
+    mini.wifi = .Some(gaffer.core.settings.WifiInfo { ssid: "Studio", rssi: -72 })
+    assert device_warnings(mini, true) == "Weak Wi-Fi"
+    mini.battery = .Some(gaffer.core.settings.BatteryInfo { power_source: 2, level_hundredths: 2500 })
+    assert device_warnings(mini, true) == "Low battery 25% · Weak Wi-Fi"
+    assert device_detail(mini, true) == mini.address
+    mini.battery = .Some(gaffer.core.settings.BatteryInfo { power_source: 1, level_hundredths: 2500 })
+    assert device_warnings(mini, true) == "Weak Wi-Fi" && device_warnings(mini, false).is_empty()
+    assert device_detail(mini, false) == mini.address
+}
+
+test "Devices qualifies stale reports until a successful read confirms the output mask" {
+    let s = AppState.for_demo(false)
+    let key = s.desk.lights[0].clone()
+    assert !device_needs_confirmation(s, key)
+    s.mode = .Live
+    assert device_needs_confirmation(s, key)
+    key.reported = .Some(key.state)
+    assert !device_needs_confirmation(s, key)
+    key.last_error = "Write timed out"
+    assert device_needs_confirmation(s, key)
+    key.last_error.clear()
+    s.blackout_active = true
+    assert device_needs_confirmation(s, key)
+    key.reported = .Some(studio_target(s, key))
+    assert !device_needs_confirmation(s, key)
+    key.online = false
+    key.last_error = "Offline"
+    assert !device_needs_confirmation(s, key)
 }
 
 test "the compact inspector keeps its selected channel on screen" {

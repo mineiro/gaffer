@@ -1,6 +1,7 @@
 namespace gaffer.gui
 
 priv fn rail_offline(s: AppState) -> u64 {
+    if s.mode is .Offline { return 0 }
     let n: u64 = 0u64
     for i in 0..s.desk.lights.len() {
         let l = s.desk.lights[i]

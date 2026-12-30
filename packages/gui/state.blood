@@ -207,6 +207,8 @@ pub enum Msg {
     StudioPanel { panel: OpenPanel, opener: ui.Id = ui.Id.none() }
     StudioClassic
     StudioPreview
+    TurnFixture { degrees: i32 }
+    DragFixture { event: ui.DragEvent }
     StudioAccent
     StudioColor { id: str, opener: ui.Id = ui.Id.none() }
     AskDelete { name: str }
@@ -439,6 +441,28 @@ pub fn light_emitted_rgb(l: gaffer.ipc.LightView) -> gaffer.core.color.Rgb {
     state_emitted_rgb(l.state)
 }
 
+fn is_litra_glow(light: gaffer.ipc.LightView) -> bool {
+    // The model name on the profile is driver-owned. The displayed name can
+    // be changed by the owner, and USB lights do not have Elgato board IDs.
+    light.kind is .Unknown && light.capabilities.model_name == gaffer.core.glow.MODEL
+}
+
+@derive(Copy)
+struct KelvinScale {
+    ceiling: u16 = gaffer.core.color.MAX_KELVIN
+    step: u16 = 1
+}
+
+fn kelvin_scale(light: gaffer.ipc.LightView) -> KelvinScale {
+    if is_litra_glow(light) {
+        KelvinScale { ceiling: gaffer.core.glow.MAX_KELVIN, step: gaffer.core.glow.STEP }
+    } else { KelvinScale {} }
+}
+
+fn KelvinScale.setting(scale: KelvinScale, kelvin: u16) -> u16 {
+    gaffer.core.color.stepped_kelvin(kelvin, gaffer.core.color.MIN_KELVIN, scale.ceiling, scale.step)
+}
+
 pub fn light_emitted_color(l: gaffer.ipc.LightView) -> ui.Color {
     let c = light_emitted_rgb(l)
     ui.Color.srgb(c.r, c.g, c.b, 1.0)
@@ -475,7 +499,7 @@ pub fn lit_count(desk: gaffer.ipc.DeskSnapshot) -> u32 {
 fn output_count(s: AppState) -> u32 {
     let n = 0u32
     for light in s.desk.lights {
-        if studio_output(s, light) > 0u8 { n += 1u32 }
+        if studio_emission(s, light) > 0u8 { n += 1u32 }
     }
     n
 }
@@ -837,7 +861,7 @@ pub fn wifi_text(l: gaffer.ipc.LightView) -> str {
 
 pub fn remote_text(l: gaffer.ipc.LightView) -> str {
     match l.remote_info {
-        .Some(r) => if r.paired { "Remote paired" } else { "Remote not paired" }.clone(),
+        .Some(r) => if r.paired { "Paired" } else { "Not paired" }.clone(),
         .None => "No remote",
     }
 }
@@ -868,6 +892,13 @@ pub fn refresh_desk(mut desk: gaffer.ipc.DeskSnapshot) {
     let online: u32 = 0u32
     for i in 0..desk.lights.len() {
         if desk.lights[i].online {
+            // Mirror the driver's limits on local edits (also group and gang
+            // edits). Leave the actual hardware report untouched.
+            if is_litra_glow(desk.lights[i]) {
+                let st = desk.lights[i].state
+                let k = kelvin_scale(desk.lights[i]).setting(st.kelvin)
+                desk.lights[i].state = gaffer.core.state.LightState.cct(st.on, st.brightness, k)
+            }
             states.push(desk.lights[i].state)
             online += 1u32
         }
@@ -1592,10 +1623,30 @@ pub fn look_for(s: AppState) -> Look {
     Look.from_system(s.theme_dark, s.accent_rgb)
 }
 
-pub fn AppState.for_demo(light_start: bool) -> AppState {
+@derive(Copy)
+enum DemoRig { Elgato, Mixed }
+
+pub fn AppState.for_demo(light_start: bool, rig: DemoRig = .Elgato) -> AppState {
     let s = AppState.offline(light_start)
     s.mode = .Demo
     s.desk = build_demo_desk()
+    if rig is .Mixed {
+        // Independent channels so owners can compare two white points.
+        s.desk.links.clear()
+        s.desk.lights[0].gang = .None
+        s.desk.lights[0].name = "Key Light MK.2"
+        s.desk.lights[0].state.kelvin = 3200
+        let caps = gaffer.core.accessory.capabilities_for_board(0)
+        caps.model_name = gaffer.core.glow.MODEL
+        caps.min_brightness = 0
+        s.desk.lights[1] = gaffer.ipc.LightView {
+            id: "SIMLITRAGLOW", name: "Litra Glow", model: caps.model_name.clone(),
+            capabilities: caps, online: true, online_count: 1, is_group: false,
+            state: gaffer.core.state.LightState.cct(true, 55, 6200), led_count: 1,
+            ..gaffer.ipc.LightView.empty_group()
+        }
+        refresh_desk(mut s.desk)
+    }
     // Populate cue names before taking cue snapshots so recalling a cue preserves the cue strip.
     s.desk.scenes.push("Interview")
     s.desk.scenes.push("Product Shot")
@@ -1698,7 +1749,7 @@ priv fn set_rename_text(mut s: AppState, id: str, value: str) {
 }
 
 priv fn toggle_inspector_for(mut s: AppState, id: str) {
-    if s.studio.enabled && !studio_available(s, id) { return }
+    if s.studio.enabled && !studio_can_inspect(s, id) { return }
     if id.is_empty() {
         return
     }
@@ -1726,14 +1777,22 @@ priv fn toggle_inspector_for(mut s: AppState, id: str) {
     s.open_panel = .None
 }
 
+fn slider_scale(desk: gaffer.ipc.DeskSnapshot, target: SliderTarget) -> KelvinScale {
+    if target is .LightKelvin { id } && find_light_index(desk, id) is .Some(ix) {
+        return kelvin_scale(desk.lights[ix])
+    }
+    KelvinScale {}
+}
+
 /// Convert a 0..1 slider ratio to Kelvin with gentle ±1.5pt detents at the five studio presets.
-/// Holding Shift (`fine = true`) disables snapping and uses 10 K resolution.
-pub fn kelvin_from_slider_ratio(raw: f32, width: f32, fine: bool) -> (u16, u16) {
+/// Shift disables snapping. A Glow always moves in full hardware steps.
+pub fn kelvin_from_slider_ratio(raw: f32, width: f32, fine: bool, scale: KelvinScale = KelvinScale {}) -> (u16, u16) {
     let r: f32 = ui.clamp01(raw)
-    let k: f32 = 2900.0 + 4100.0 * r
+    let span = scale.ceiling.to_f32() - 2900.0
+    let k: f32 = 2900.0 + span * r
     if !fine {
         let travel: f32 = std.num.max<f32>(40.0, width - 23.0)
-        let tol_k: f32 = (1.5 / travel) * 4100.0
+        let tol_k: f32 = (1.5 / travel) * span
         for d in QUICK_KELVINS {
             let df: f32 = d.to_f32()
             if (k - df).abs() <= tol_k {
@@ -1741,7 +1800,7 @@ pub fn kelvin_from_slider_ratio(raw: f32, width: f32, fine: bool) -> (u16, u16) 
             }
         }
     }
-    let step: f32 = if fine { 10.0 } else { 50.0 }
+    let step = std.num.max(scale.step.to_f32(), if fine { 10.0 } else { 50.0 })
     let rounded: u16 = clamp_kelvin(2900.0 + std.f32.round((k - 2900.0) / step) * step)
     (rounded, 0u16)
 }
@@ -1829,7 +1888,7 @@ priv fn apply_slider_ratio(
             apply_selected_patch_opt(mut s, id, brightness_patch(b), record_undo)
         }
         .LightKelvin { id } => {
-            let (k, detent) = kelvin_from_slider_ratio(r, width, fine)
+            let (k, detent) = kelvin_from_slider_ratio(r, width, fine, slider_scale(s.desk, target))
             if detent != 0u16 && detent != s.drag.last_detent {
                 s.pending_haptic = true
             }
@@ -1909,7 +1968,9 @@ priv fn apply_slider_wheel(mut s: AppState, target: SliderTarget, delta_steps: i
         }
         .LightKelvin { id } => {
             if find_light_index(s.desk, id) is .Some(ix) {
-                let k: u16 = clamp_kelvin(s.desk.lights[ix].state.kelvin.to_f32() + (delta_steps * 50i32).to_f32())
+                let scale = kelvin_scale(s.desk.lights[ix])
+                let step = std.num.max(scale.step.to_i32(), 50i32)
+                let k = scale.setting(clamp_kelvin(s.desk.lights[ix].state.kelvin.to_f32() + (delta_steps * step).to_f32()))
                 apply_selected_patch(mut s, id, kelvin_patch(k))
             }
         }
@@ -2113,6 +2174,25 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             s.edit_readout_key.clear()
         }
         .StudioPreview => s.studio.preview = !s.studio.preview
+        .TurnFixture { degrees } => s.studio.angle = (s.studio.angle + degrees + 360) % 360
+        .DragFixture { event } => match event.kind {
+            .Start => {
+                s.studio.drag_angle = s.studio.angle
+                s.studio.turned = false
+            }
+            .Cancel => s.studio.angle = s.studio.drag_angle
+            .Move | .End => {
+                // on_drag owns pointer releases, even clicks. A drag that
+                // comes back to its starting point is still a drag.
+                if event.dx.abs() > 3.0 || event.dy.abs() > 3.0 { s.studio.turned = true }
+                if !s.studio.turned {
+                    if event.kind is .End { s.studio.angle = FIXTURE_ANGLE }
+                    return
+                }
+                let delta = std.f32.round(event.dx * 1.5).to_i32() % 360
+                s.studio.angle = (s.studio.drag_angle - delta + 360) % 360
+            }
+        }
         .StudioAccent => s.studio.garnet = !s.studio.garnet
         .StudioColor { id, .. } => {
             if !studio_available(s, id) { return }
@@ -2599,6 +2679,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         .ToggleInspOptions => s.insp_show_options = !s.insp_show_options,
         .ToggleInspDetails => s.insp_show_details = !s.insp_show_details,
         .StartRename { id } => {
+            if s.studio.enabled && !studio_available(s, id) { return }
             let name = light_name(s.desk, id)
             set_rename_text(mut s, id.clone(), name)
             s.renaming_id = id
@@ -2616,6 +2697,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             }
         }
         .RenameSave { id } => {
+            if s.studio.enabled && !studio_available(s, id) { return }
             let new_name: str = match find_rename_slot(s, id) {
                 .Some(ix) => s.rename_slots[ix].field.value.trim().clone(),
                 .None => "",
@@ -2691,6 +2773,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
             set_light_settings(mut s, id, p, q)
         }
         .ToggleHidden { id } => {
+            if s.mode is .Offline { return }
             match find_light_index(s.desk, id) {
                 .Some(ix) => {
                     let next: bool = !s.desk.lights[ix].hidden

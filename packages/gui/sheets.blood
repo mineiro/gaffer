@@ -422,7 +422,7 @@ fn studio_color_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
     let st = light.state
     let can_color: bool = light.capabilities.supports_color
     let is_hsv: bool = can_color && st.color_mode is .Hsv
-    let lit = studio_output(s, light) > 0u8
+    let lit = studio_emission(s, light) > 0u8
     let kelvin: u16 = gaffer.core.color.clamp_kelvin(st.kelvin)
     let hue: u16 = gaffer.core.color.clamp_hue(st.hue)
     let sat: u8 = gaffer.core.color.clamp_saturation(st.saturation)
@@ -623,6 +623,11 @@ fn studio_color_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
             })
         }
         v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End }, |mut v| {
+            if is_litra_glow(light) {
+                let scale = kelvin_scale(light)
+                studio_line(mut v, "range", "${gaffer.core.color.MIN_KELVIN}–${scale.ceiling} K · ${scale.step} K steps",
+                    11.0, ui.FACE_MEDIUM, p.muted)
+            }
             studio_button(mut v, p, "done", "Done", true, .ClosePanel)
         })
     })

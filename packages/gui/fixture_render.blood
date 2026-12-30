@@ -1,0 +1,236 @@
+namespace gaffer.gui
+
+// Small orthographic product renderer. Each part is a rounded XZ section
+// with a separate bevel in depth. Cylinders use a circular section. The
+// camera looks along +Y, ten degrees above the horizon.
+@derive(Copy)
+enum Finish { Black, Graphite, Rubber, Metal, Frost, Diffuser }
+
+@derive(Copy)
+struct FixturePart {
+    finish: Finish
+    pos: (f32, f32, f32)
+    size: (f32, f32, f32)
+    radius: f32
+    bevel: f32
+    pitch: f32
+    yaw: f32
+}
+
+struct FixtureModel {
+    center: f32
+    span: f32
+    parts: Vec<FixturePart>
+}
+
+fn part(finish: Finish, pos: (f32, f32, f32), size: (f32, f32, f32),
+        profile: (f32, f32, f32, f32)) -> FixturePart {
+    let (radius, bevel, pitch, yaw) = profile
+    FixturePart { finish, pos, size, radius, bevel, pitch, yaw }
+}
+
+@derive(Copy)
+priv struct Vertex {
+    x: f32
+    y: f32
+    depth: f32
+    shade: f32
+}
+
+@derive(Copy)
+priv struct Sample {
+    depth: f32 = -10000.0
+    shade: f32 = 0.0
+    emit: f32 = 0.0
+}
+
+priv struct Raster {
+    w: u64
+    h: u64
+    pixels: Vec<Sample>
+}
+
+// Keep the unlit chassis, diffuser response and coverage separate. Moving
+// a fader only recomposites the cached view; it never transforms a vertex.
+@derive(Copy)
+struct FixturePixel {
+    shade: f32
+    emit: f32
+    alpha: f32
+}
+
+struct FixturePlate {
+    pixels: Vec<FixturePixel> = []
+    halo: Vec<f32> = []
+}
+
+@inline
+priv fn edge_x(a: Vertex, b: Vertex, y: f32) -> f32 {
+    a.x + (y - a.y) * ((b.x - a.x) / (b.y - a.y))
+}
+
+// Walk spans between the two active edges. A bevel can cover only a few
+// pixels along a diagonal that spans the entire face of the lamp.
+priv fn triangle(mut dst: Raster, a: Vertex, b: Vertex, c: Vertex, emit: f32) {
+    let bx = b.x - a.x
+    let by = b.y - a.y
+    let cx = c.x - a.x
+    let cy = c.y - a.y
+    let det = bx * cy - by * cx
+    if det >= -0.00001 { return }
+    let (top, mid, bottom) = if a.y <= b.y && a.y <= c.y {
+        if b.y <= c.y { (a, b, c) } else { (a, c, b) }
+    } else if b.y <= c.y {
+        if a.y <= c.y { (b, a, c) } else { (b, c, a) }
+    } else {
+        if a.y <= b.y { (c, a, b) } else { (c, b, a) }
+    }
+    let y0 = std.num.max(0.0f32, std.f32.ceil(top.y - 0.5)).to_u64()
+    let y1 = std.num.min(dst.h, std.num.max(0.0f32, std.f32.ceil(bottom.y - 0.5)).to_u64())
+    if y0 >= y1 { return }
+    let zx = ((b.depth - a.depth) * cy - (c.depth - a.depth) * by) / det
+    let zy = ((c.depth - a.depth) * bx - (b.depth - a.depth) * cx) / det
+    let sx = ((b.shade - a.shade) * cy - (c.shade - a.shade) * by) / det
+    let sy = ((c.shade - a.shade) * bx - (b.shade - a.shade) * cx) / det
+    for j in y0..y1 {
+        let y = j.to_f32() + 0.5
+        let left = edge_x(top, bottom, y)
+        let right = if y < mid.y { edge_x(top, mid, y) } else { edge_x(mid, bottom, y) }
+        let x0 = std.num.max(0.0f32, std.f32.ceil(std.num.min(left, right) - 0.5)).to_u64()
+        let x1 = std.num.min(dst.w, std.num.max(0.0f32, std.f32.ceil(std.num.max(left, right) - 0.5)).to_u64())
+        let depth = a.depth + (y - a.y) * zy
+        let shade = a.shade + (y - a.y) * sy
+        for i in x0..x1 {
+            let x = i.to_f32() + 0.5 - a.x
+            let z = depth + x * zx
+            let k = j * dst.w + i
+            if z <= dst.pixels[k].depth { continue }
+            dst.pixels[k] = Sample { depth: z, shade: shade + x * sx, emit }
+        }
+    }
+}
+
+// Fixed soft key, narrow rim and a cool reflected strip on the graphite.
+priv fn studio_shade(finish: Finish, x: f32, y: f32, z: f32, height: f32) -> f32 {
+    let key = std.num.max(0.0f32, -0.53 * x - 0.44 * y + 0.72 * z)
+    let rim = std.num.max(0.0f32, 0.82 * x + 0.22 * y + 0.52 * z)
+    let band = std.num.max(0.0f32, 1.0 - 7.0 * std.f32.abs(x + 0.34))
+    let spec = 75.0f32 * rim * rim * rim * rim + 32.0 * band
+    let base = 28.0f32 + 46.0 * key + 14.0 * height
+    match finish {
+        .Rubber => base * 0.41 + spec * 0.15
+        .Black => base * 0.76 + spec * 0.82
+        .Graphite => base + spec
+        .Metal => 1.8 * base + 1.6 * spec
+        .Frost => 95.0 + 59.0 * key + 38.0 * height
+        .Diffuser => 80.0 + 41.0 * key + 48.0 * height - 24.0 * x
+    }
+}
+
+priv fn draw_part(mut dst: Raster, p: FixturePart, model: FixtureModel, angle: f32) {
+    // Leave room for the antialiased top corner as a wide panel turns
+    // edge-on below the elevated camera, even on a small thumbnail.
+    let unit = dst.w.to_f32() * 0.97 / model.span
+    let (w, d, h) = p.size
+    let (px, py, pz) = p.pos
+    let (sn, cs) = std.f32.sin_cos(angle)
+    let (s, c) = std.f32.sin_cos(angle - p.yaw * 0.017453293)
+    let (sp, cp) = std.f32.sin_cos(p.pitch * 0.017453293)
+    let emit: f32 = match p.finish { .Diffuser => 1.0, .Frost => 0.68, _ => 0.0 }
+    let steps = if w > 0.25 * model.span { 10u64 } else { 5u64 }
+    let count = steps * 4
+    let vertices: Vec<Vertex> = Vec.with_capacity(count * 8)
+    // Eight rings from back to front, including the two sides of the barrel.
+    for j in 0..8u64 {
+        let t = (if j < 4 { j.to_f32() - 3.0 } else { j.to_f32() - 4.0 }) * 0.52359878
+        let (st, ct) = std.f32.sin_cos(t)
+        let y = (if j < 4 { 1.0f32 } else { -1.0f32 }) * (d * 0.5 - p.bevel) - p.bevel * st
+        let r = p.radius - p.bevel * (1.0 - ct)
+        for k in 0..count {
+            let corner = k / steps
+            let a = (corner.to_f32() + (k % steps).to_f32() / (steps - 1).to_f32()) * 1.57079633
+            let (sa, ca) = std.f32.sin_cos(a)
+            let x = (if corner == 0 || corner == 3 { 1.0f32 } else { -1.0f32 }) * (w * 0.5 - p.radius) + r * ca
+            let z = (if corner < 2 { 1.0f32 } else { -1.0f32 }) * (h * 0.5 - p.radius) + r * sa
+            let side = y * cp - z * sp
+            let up = y * sp + z * cp + pz - model.center
+            let near = sn * px - cs * py + s * x - c * side
+            let ny = -st * cp - sa * ct * sp
+            let nz = -st * sp + sa * ct * cp
+            let shade = studio_shade(p.finish, c * ca * ct + s * ny, c * ny - s * ca * ct, nz, up / model.span)
+            vertices.push(Vertex {
+                x: (cs * px + sn * py + c * x + s * side) * unit + dst.w.to_f32() * 0.5
+                y: (0.173648 * near - 0.984808 * up) * unit + dst.h.to_f32() * 0.5
+                depth: 0.984808 * near + 0.173648 * up, shade
+            })
+        }
+        if j == 0 { continue }
+        for k in 0..count {
+            let i = j * count + k
+            let n = j * count + (k + 1) % count
+            triangle(mut dst, vertices[i - count], vertices[n - count], vertices[n], emit)
+            triangle(mut dst, vertices[i - count], vertices[n], vertices[i], emit)
+        }
+    }
+    let front = 7 * count
+    for k in 1..(count - 1) {
+        triangle(mut dst, vertices[0], vertices[k + 1], vertices[k], emit)
+        triangle(mut dst, vertices[front], vertices[front + k], vertices[front + k + 1], emit)
+    }
+}
+
+// Sliding box blur, transposed on each pass. The halo follows the visible
+// diffuser including its foreshortening, and vanishes on a rear view.
+priv fn blur_mask(mask: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
+    let result: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h {
+        let total: f32 = 0.0
+        for x in 0..(w + radius) {
+            if x < w { total += mask[y * w + x] }
+            if x > 2 * radius { total -= mask[y * w + x - 2 * radius - 1] }
+            if x >= radius { result[(x - radius) * h + y] = total / (2 * radius + 1).to_f32() }
+        }
+    }
+    result
+}
+
+fn fixture_plate(model: FixtureModel, degrees: f32, width: u64) -> FixturePlate {
+    let w = width
+    let h = w * 4 / 5
+    let dst = Raster { w: w * 2, h: h * 2, pixels: Vec.filled(w * h * 4, Sample {}) }
+    for p in model.parts { draw_part(mut dst, p, model, degrees * 0.017453293) }
+    let plate = FixturePlate { pixels: Vec.with_capacity(w * h), halo: Vec.with_capacity(w * h) }
+    for y in 0..h {
+        for x in 0..w {
+            let i = 2 * (y * dst.w + x)
+            let shade: f32 = 0.0
+            let emit: f32 = 0.0
+            let alpha: f32 = 0.0
+            for k in [i, i + 1, i + dst.w, i + dst.w + 1] {
+                let px = dst.pixels[k]
+                if px.depth > -10000.0 {
+                    alpha += 0.25
+                    shade += px.shade * 0.25
+                    emit += px.emit * 0.25
+                }
+            }
+            plate.pixels.push(FixturePixel { shade, emit, alpha })
+            plate.halo.push(emit)
+        }
+    }
+    for radius in [w / 15, w / 24] {
+        let pass = blur_mask(plate.halo, w, h, radius)
+        plate.halo = blur_mask(pass, h, w, radius)
+    }
+    // At steep angles a corner can approach the frame. Fade the spill
+    // before the texture boundary without touching the chassis silhouette.
+    for y in 0..h {
+        let edge = std.num.min(y, h - 1 - y)
+        for x in 0..w {
+            let dist = std.num.min(edge, std.num.min(x, w - 1 - x))
+            let t = ui.clamp01(dist.to_f32() * 16.0 / w.to_f32())
+            plate.halo[y * w + x] *= t * t * (3.0 - 2.0 * t)
+        }
+    }
+    plate
+}

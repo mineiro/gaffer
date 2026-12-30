@@ -1,0 +1,283 @@
+namespace gaffer.gui
+
+test "Glow demo stays local, uses driver identities and keeps both demo scenes coherent" {
+    let cfg = parse_args(["--demo-glow"])
+    assert cfg.error.is_empty() && cfg.demo && cfg.rig is .Mixed
+    let s = AppState.for_demo(false, cfg.rig)
+    assert s.mode is .Demo && s.desk.links.is_empty()
+    assert fixture_kind(s.desk.lights[0]) is .Key
+    assert fixture_kind(s.desk.lights[1]) is .Glow
+    assert fixture_kind(s.desk.lights[2]) is .Panel
+    assert fixture_kind(s.desk.lights[3]) is .Strip
+    for cue in s.desk.scene_previews {
+        assert cue.swatches[1].id == s.desk.lights[1].id && cue.swatches[1].gang_group == -1
+    }
+    let l = s.desk.lights[1].clone()
+    assert l.settings.is_none() && l.address.is_empty() && l.wifi.is_none()
+    l.name = "Left"
+    l.model = ""
+    assert fixture_kind(l) is .Glow
+    l.name = "Logitech Litra Glow"
+    l.capabilities.model_name = "Unknown panel"
+    assert fixture_kind(l) is .Panel
+}
+
+test "Glow edits use the lamp's range in the color sheet, Quick Find and mixed groups" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    let id = s.desk.lights[1].id.clone()
+    let target = SliderTarget.LightKelvin { id: id.clone() }
+    let scale = slider_scale(s.desk, target)
+    assert kelvin_from_slider_ratio(0.0, 210.0, true, scale).0 == 2900
+    assert kelvin_from_slider_ratio(0.51, 210.0, true, scale).0 == 4700
+    assert kelvin_from_slider_ratio(1.0, 210.0, false, scale).0 == 6500
+    reduce(mut s, .SliderWheel { target, delta_steps: -1 })
+    assert s.desk.lights[1].state.kelvin == 6100
+    reduce(mut s, .StartEditReadout { key: "k:${id}", initial: "6100" })
+    s.edit_readout_field.set("4150K")
+    reduce(mut s, .CommitEditReadout)
+    assert s.desk.lights[1].state.kelvin == 4200 && s.desk.lights[0].state.kelvin == 3200
+    let .Some(cmd) = studio_command(s.desk, "2 7000K") else { assert false; return }
+    assert cmd.label.contains("6500 K") && cmd.patch.kelvin == .Some(.Set { value: 6500 })
+    s.desk.lights[1].reported = .Some(gaffer.core.state.LightState.cct(true, 50, 2700))
+    local_apply_patch(mut s.desk, "all", kelvin_patch(7000))
+    assert s.desk.lights[0].state.kelvin == 7000 && s.desk.lights[1].state.kelvin == 6500
+    assert s.desk.lights[1].reported is .Some(rep) && rep.kelvin == 2700
+    provide { std.sys.Host } {
+        let session = new_session()
+        defer close_session(move session)
+        assert !s.pending_cmds.is_empty()
+        let _ = pump_external(mut session, mut s, "/nonexistent/gaffer.sock")
+        assert s.pending_cmds.is_empty() && s.mode is .Demo
+    }
+}
+
+test "the Glow color sheet maps the entire track to the available desk range" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .StudioColor { id: s.desk.lights[1].id.clone() }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let body = ui.key("root").child("color").child("center").child("center_row").child("panel")
+        .child("body_scroll").child("body")
+    assert w.rect_of(body.child("footer").child("range")).is_some()
+    let hit = body.child("params").child("kelvin_row").child("kelvin").child("hit")
+    let .Some(r) = w.rect_of(hit) else { assert false; return }
+    let y = r.y + r.h * 0.5
+    w.input_with(mut s, .Down { x: r.x + 1.0, y }, draw, step_msg)
+    assert s.desk.lights[1].state.kelvin == 2900
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Move { x: r.x + r.w * 0.5, y }, draw, step_msg)
+    assert s.desk.lights[1].state.kelvin == 4700
+    w.input_with(mut s, .Move { x: r.x + r.w - 1.0, y }, draw, step_msg)
+    w.input_with(mut s, .Up { x: r.x + r.w - 1.0, y }, draw, step_msg)
+    assert !s.drag.active && s.desk.lights[1].state.kelvin == 6500
+    assert s.studio.past.len() == 1 && s.desk.lights[0].state.kelvin == 3200
+}
+
+test "fixture illumination follows power, zero, Master, Solo, Blackout and disconnection" {
+    let s = AppState.for_demo(false, .Mixed)
+    let key = s.desk.lights[0].clone()
+    let glow = s.desk.lights[1].clone()
+    assert glow_target_lumens(s, glow) == 147
+    s.studio.scale = 50
+    assert glow_target_lumens(s, glow) == 84
+    assert fixture_view(s, key, 0).level == 39
+    assert fixture_view(s, glow, 0).level == 34
+    s.studio.solo = key.id.clone()
+    assert fixture_view(s, glow, 0).level == 0
+    s.studio.solo.clear()
+    glow.state.brightness = 0
+    assert glow_target_lumens(s, glow) == 20
+    assert fixture_view(s, glow, 0).level == 8
+    assert device_status(s, glow) == "Minimum"
+    s.desk.lights[1].state.brightness = 0
+    assert output_count(s) == 4 && studio_output(s, glow) == 0
+    s.studio.scale = 0
+    assert fixture_view(s, glow, 0).level == 0
+    assert device_status(s, glow) == "0% out" && output_count(s) == 0
+    s.studio.scale = 100
+    s.blackout_active = true
+    assert glow_target_lumens(s, glow) == 0
+    assert fixture_view(s, glow, 0).level == 0 && fixture_view(s, key, 0).level == 0
+    s.blackout_active = false
+    glow.state.on = false
+    assert fixture_view(s, glow, 0).level == 0
+    glow.state.on = true
+    glow.online = false
+    assert fixture_view(s, glow, 0).level == 0
+    s.mode = .Offline
+    assert fixture_view(s, key, 0).level == 0
+}
+
+test "fixture silhouettes fit through a full turn and buffer reuse never leaks the previous lamp" {
+    let rgba: Vec<u8> = []
+    for kind in [FixtureKind.Glow, .Key, .Panel, .Strip] {
+        let model = fixture_model(kind)
+        for step in 0..12u64 {
+            let plate = fixture_plate(model, (step * 30).to_f32(), 80)
+            let view = FixtureView { kind, level: 100, angle: (step * 30).to_i32(),
+                color: gaffer.core.color.Rgb { r: 255, g: 64, b: 0 } }
+            light_fixture(plate, view, mut rgba)
+            assert rgba.len() == 80 * 64 * 4
+            let covered = 0u64
+            for i in 0..plate.pixels.len() {
+                if plate.pixels[i].alpha > 0.0 { covered += 1 }
+                if i < 80 || i >= 63 * 80 || i % 80 == 0 || i % 80 == 79 {
+                    assert rgba[4 * i + 3] == 0
+                }
+                if rgba[4 * i + 3] == 0 {
+                    assert rgba[4 * i] == 0 && rgba[4 * i + 1] == 0 && rgba[4 * i + 2] == 0
+                }
+            }
+            assert covered > 40
+        }
+    }
+}
+
+test "Devices thumbnails leave clearance around mounts and lit edges" {
+    for kind in [FixtureKind.Key, .Glow, .Panel, .Strip] {
+        let plate = fixture_plate(thumbnail_model(kind), FIXTURE_ANGLE.to_f32(), 160)
+        for i in 0..plate.pixels.len() {
+            let x = i % 160
+            let y = i / 160
+            if x < 3 || x >= 157 || y < 3 || y >= 125 {
+                assert plate.pixels[i].alpha == 0.0
+            }
+            if x == 0 || x == 159 || y == 0 || y == 127 { assert plate.halo[i] == 0.0 }
+        }
+        assert plate.pixels[64 * 160 + 80].emit > 0.0
+    }
+}
+
+test "turning a fixture reveals an opaque rear and lit faces retain a neutral unlit surface" {
+    let s = AppState.for_demo(false, .Mixed)
+    for i in 0..2u64 {
+        let l = s.desk.lights[i].clone()
+        let model = fixture_model(fixture_kind(l))
+        let front = fixture_plate(model, 26.0, 100)
+        let rear = fixture_plate(model, 180.0, 100)
+        let middle = 30 * 100u64 + 50
+        assert front.pixels[middle].emit == 1.0
+        assert rear.pixels[middle].emit == 0.0 && rear.pixels[middle].alpha == 1.0
+        let rgba: Vec<u8> = []
+        l.state = gaffer.core.state.LightState.cct(true, 95, 3000)
+        light_fixture(front, fixture_view(s, l, 26), mut rgba)
+        let k = middle * 4
+        let warm = rgba[k]
+        let blue = rgba[k + 2]
+        assert warm.to_u16() > blue.to_u16() + 60 && rgba[k + 3] == 255
+        for x in 0..100u64 {
+            assert rgba[x * 4 + 3] == 0 && rgba[(7900 + x) * 4 + 3] == 0
+        }
+        l.state.kelvin = 6500
+        light_fixture(front, fixture_view(s, l, 26), mut rgba)
+        assert rgba[k + 2].to_u16() > blue.to_u16() + 60
+        l.state.brightness = 20
+        light_fixture(front, fixture_view(s, l, 26), mut rgba)
+        let dim = rgba[k]
+        assert dim < warm
+        l.state.on = false
+        light_fixture(front, fixture_view(s, l, 26), mut rgba)
+        assert rgba[k] < dim && rgba[k] > 60 && rgba[k + 3] == 255
+    }
+}
+
+test "mixer thumbnail opens the Glow inspector; drag, arrows and reset change only the camera" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    s.insp_show_options = true
+    s.insp_show_details = true
+    let initial = s.desk.clone()
+    let w = ui.Scene.open<Msg>(4096, 1180.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root = ui.key("root").child("studio")
+    let thumb = root.child("desk").child("bank").child("bank_body").child("lights_page")
+        .child("strip_1").child("strip_SIMLITRAGLOW").child("fixture")
+    w.input_with(mut s, .Activate { id: thumb }, draw, step_msg)
+    assert s.is_inspector_open() && s.inspector_id == "SIMLITRAGLOW"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let inspector = root.child("inspector")
+    let body = inspector.child("inspector_scroll").child("inspector_body")
+    let table = body.child("turntable")
+    assert w.rect_of(inspector.child("head").child("identify_head")).is_none()
+    assert w.rect_of(body.child("live_status").child("driver")).is_some()
+    assert w.rect_of(body.child("live_status").child("output")).is_some()
+    assert w.rect_of(body.child("live_status").child("reported")).is_none()
+    assert w.rect_of(body.child("sec_details").child("details").child("ip")).is_none()
+    assert w.rect_of(body.child("sec_options").child("options_group").child("power_on")).is_none()
+    let .Some(r) = w.rect_of(table.child("spin")) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut s, .Down { x, y }, draw, step_msg)
+    w.input_with(mut s, .Move { x: x - 60.0, y }, draw, step_msg)
+    assert s.studio.angle == FIXTURE_ANGLE + 90
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Up { x: x - 120.0, y }, draw, step_msg)
+    assert s.studio.angle == FIXTURE_ANGLE + 180
+    w.input_with(mut s, .Activate { id: table.child("right") }, draw, step_msg)
+    assert s.studio.angle == FIXTURE_ANGLE + 210
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Down { x, y }, draw, step_msg)
+    w.input_with(mut s, .Move { x: x + 60.0, y }, draw, step_msg)
+    w.input_with(mut s, .Cancel, draw, step_msg)
+    assert s.studio.angle == FIXTURE_ANGLE + 210
+    w.input_with(mut s, .Down { x, y }, draw, step_msg)
+    w.input_with(mut s, .Up { x, y }, draw, step_msg)
+    assert s.studio.angle == FIXTURE_ANGLE
+    w.input_with(mut s, .Activate { id: table.child("left") }, draw, step_msg)
+    assert s.studio.angle == 356
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: table.child("spin") }, draw, step_msg)
+    assert s.studio.angle == FIXTURE_ANGLE
+    assert s.desk == initial && s.pending_cmds.is_empty() && s.studio.past.is_empty()
+    s.mode = .Live
+    s.desk.lights[1].reported = .Some(gaffer.core.state.LightState.cct(true, 50, 2700))
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(body.child("live_status").child("reported")).is_some()
+}
+
+test "fixture textures are independent of the sphere preview and refresh only for changed views" {
+    provide { ui.WindowHost } {
+        let s = AppState.for_demo(true, .Mixed)
+        s.studio.enabled = true
+        s.studio.preview = false
+        let sh = ui.Window.open(1100.0, 760.0, "Fixtures", .Light, .Headless {})
+        if !std.os.macos() && !sh.is_open() { return }
+        assert sh.is_open()
+        defer sh.close()
+        let cache = StudyCache {}
+        assert sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        assert s.studio.image.is_none() && cache.fixtures.thumbs.len() == 4
+        let glow = s.studio.thumbs[1].image
+        assert !glow.is_none() && !sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        s.desk.lights[1].name = "My fill"
+        assert !sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        s.desk.lights[1].state.brightness = 80
+        assert sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        assert s.studio.thumbs[1].image == glow
+        reduce(mut s, .ToggleInspectorFor { id: s.desk.lights[1].id.clone() })
+        assert sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        let portrait = s.studio.portrait.image
+        assert !portrait.is_none() && portrait != glow
+        reduce(mut s, .TurnFixture { degrees: 90 })
+        assert sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        assert s.studio.portrait.image == portrait
+        assert s.studio.thumbs[1].view is .Some(v) && v.angle == FIXTURE_ANGLE
+        assert !sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        // 787pt with an inspector leaves 470pt for Devices, 446pt after padding.
+        s.studio.page = .Devices
+        s.desk.lights[1].state.on = false
+        assert sync_study(mut cache, mut sh, mut s, 787.0, 760.0)
+        assert s.studio.thumbs[1].view is .Some(v) && v.level == 0
+        s.desk.lights.clear()
+        let _ = sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
+        assert s.studio.thumbs.is_empty()
+    }
+}

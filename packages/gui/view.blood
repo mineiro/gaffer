@@ -819,15 +819,16 @@ priv fn kelvin_widget(
     target: SliderTarget,
 ) {
     let drag_active: bool = s.drag.active
-    let k: u16 = gaffer.core.color.clamp_kelvin(kelvin)
-    let kr: f32 = (k.to_f32() - 2900.0) / 4100.0
+    let ceiling = slider_scale(s.desk, target).ceiling
+    let k = std.num.min(gaffer.core.color.clamp_kelvin(kelvin), ceiling)
+    let kr: f32 = (k.to_f32() - 2900.0) / (ceiling.to_f32() - 2900.0)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
         v.canvas_static("paint", ui.Size { w, h }, |mut c| {
-            paint_kelvin_bar_ex(mut c, w, h, top_pad, k, p, lit)
+            paint_kelvin_bar_ex(mut c, w, h, top_pad, k, p, lit, ceiling)
         })
         let hit_st = transparent_style(mut v)
         v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: hit_st })
-        attach_slider_input(mut v, drag_active, target, kr, 0.0, w, row, label, k.to_f32(), 2900.0, 7000.0)
+        attach_slider_input(mut v, drag_active, target, kr, 0.0, w, row, label, k.to_f32(), 2900.0, ceiling.to_f32())
     })
 }
 
@@ -1515,7 +1516,7 @@ priv fn draw_gang_row(s: AppState, gi: u64, row_num: u64, selected: bool, mut v:
     for m in g.members {
         match find_light_index(s.desk, m.id) {
             .Some(ix) => {
-                if studio_output(s, s.desk.lights[ix]) > 0u8 {
+                if studio_emission(s, s.desk.lights[ix]) > 0u8 {
                     any_lit = true
                 }
             }
@@ -1702,7 +1703,7 @@ priv fn draw_color_subrow(
 ) {
     let light = s.desk.lights[li]
     let id: str = light.id.clone()
-    let lit = studio_output(s, light) > 0u8
+    let lit = studio_emission(s, light) > 0u8
     let is_hsv: bool = light.state.color_mode is .Hsv
     let hex: str = light_hex(light)
     let fill: ui.Color = light_emitted_color(light)
@@ -1777,7 +1778,7 @@ priv fn draw_color_subrow(
 priv fn draw_loose_row(s: AppState, li: u64, row_num: u64, selected: bool, mut v: ui.View<Msg>, p: Look, content_w: f32) {
     let light = s.desk.lights[li]
     let id: str = light.id.clone()
-    let lit = studio_output(s, light) > 0u8
+    let lit = studio_emission(s, light) > 0u8
     let fill: ui.Color = light_emitted_color(light)
     let is_hsv: bool = light.capabilities.supports_color && light.state.color_mode is .Hsv
     let show_sub: bool = light.capabilities.supports_color && (selected || s.pro_mode)
@@ -2049,14 +2050,59 @@ priv fn draw_wb_presets(
     })
 }
 
+priv fn draw_visibility(mut v: ui.View<Msg>, p: Look, light: gaffer.ipc.LightView) {
+    v.row("hide_row", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+        let lab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+        v.text("label", "Visibility", lab)
+        v.space()
+        pill_sized(mut v, p, "hide", if light.hidden { "Show Light" } else { "Hide Light" },
+            PillTone.Neutral, 24.0, 8.0, 10.5, .ToggleHidden { id: light.id.clone() })
+    })
+}
+
+priv fn draw_device_details(mut v: ui.View<Msg>, p: Look, light: gaffer.ipc.LightView) {
+    let group = settings_group_style(mut v, p)
+    v.col("details", ui.Box { style: group, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+        meta_line(mut v, p, "model", "Model", if light.model.is_empty() { "Not reported" } else { light.model })
+        if is_litra_glow(light) {
+            if !light.online { meta_line(mut v, p, "driver", "Driver", "USB · Experimental") }
+        } else {
+            if light.board_type > 0 { meta_line(mut v, p, "board", "Board", "${light.board_type}") }
+            if !light.firmware.is_empty() {
+                meta_line(mut v, p, "fw", "Firmware", "${light.firmware} (${light.firmware_build})")
+            }
+            let serial = if light.serial_number.is_empty() { "Not reported" } else { light.serial_number.clone() }
+            meta_line(mut v, p, "serial", "Serial", serial)
+            if !light.address.is_empty() { meta_line(mut v, p, "ip", "IP", light.address) }
+        }
+        if light.power_info is .Some(_) { meta_line(mut v, p, "power", "Power", power_text(light)) }
+        if light.remote_info is .Some(_) { meta_line(mut v, p, "remote", "Remote", remote_text(light)) }
+        if light.led_count > 1 { meta_line(mut v, p, "leds", "LEDs", "${light.led_count}") }
+        if light.battery is .Some(_) { meta_line(mut v, p, "bat_d", "Charge", battery_charge_text(light)) }
+        if !light.online {
+            if light.battery is .Some(_) { meta_line(mut v, p, "bat", "Battery", battery_text(light)) }
+            if light.wifi is .Some(w) { meta_line(mut v, p, "wifi", "Wi-Fi", "${w.ssid} · ${w.rssi} dBm") }
+        }
+    })
+}
+
+priv fn inspector_reading(state: gaffer.core.state.LightState) -> str {
+    let power = if state.on { "On" } else { "Off" }
+    let color = if state.color_mode is .Hsv { "${state.hue}°" } else { "${state.kelvin}K" }
+    "${power} · ${state.brightness}% · ${color}"
+}
+
 priv fn draw_inspector_header_actions(
     s: AppState,
     mut v: ui.View<Msg>,
     p: Look,
     identify_selector: str,
     identify_label: str,
+    identify: bool = true,
 ) {
-    icon_button(mut v, p, "identify_head", .Identify, 24.0, 12.5, p.muted, identify_label, .Identify { id: identify_selector.clone() })
+    if identify {
+        icon_button(mut v, p, "identify_head", .Identify, 24.0, 12.5, p.muted, identify_label, .Identify { id: identify_selector.clone() })
+    }
     let pin_ink: ui.Color = if s.inspector_pinned { p.accent_ink } else { p.muted }
     icon_button(
         mut v,
@@ -2188,15 +2234,18 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                     return
                 }
                 let light = s.desk.lights[ix]
+                let glow = is_litra_glow(light)
+                let cached = s.studio.enabled && !light.online
+                let uncertain = s.studio.enabled && device_needs_confirmation(s, light)
                 let lid: str = light.id.clone()
                 let settings = settings_of(light)
                 let output = studio_output(s, light)
-                let lit = output > 0u8
+                let lit = studio_emission(s, light) > 0u8
                 let fill: ui.Color = light_emitted_color(light)
                 let k_c: u16 = gaffer.core.color.clamp_kelvin(light.state.kelvin)
-                let is_renaming: bool = s.renaming_id == lid
+                let is_renaming: bool = !cached && s.renaming_id == lid
                 v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, w: .Fill, gap: 5.0, align: .Center }, |mut v| {
-                    status_orb(mut v, p, "orb", fill, lit, light.online)
+                    if !cached { status_orb(mut v, p, "orb", fill, lit, light.online) }
                     if is_renaming {
                         match rename_field_value(s, lid.clone()) {
                             .Some(fld) => {
@@ -2219,36 +2268,61 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                         let title = if v.measure_text(light.name, font) > 123.0 { studio_short(light.name) } else { light.name.clone() }
                         v.text_box("title", title, .Fill, .Fixed { pt: 19.0 }, ts)
                         v.describe(0u8, light.name)
-                        icon_button(mut v, p, "rename_pencil", .Edit, 22.0, 11.0, p.muted, "Rename ${light.name}", .StartRename { id: lid.clone() })
+                        if !cached {
+                            icon_button(mut v, p, "rename_pencil", .Edit, 22.0, 11.0, p.muted, "Rename ${light.name}", .StartRename { id: lid.clone() })
+                        }
                     }
-                    draw_inspector_header_actions(s, mut v, p, lid.clone(), "Identify ${light.name}")
+                    draw_inspector_header_actions(s, mut v, p, lid.clone(), "Identify ${light.name}", !glow && !cached)
                 })
-                let state_summary: str = if !light.online {
-                    "Offline"
-                } else {
-                    let pwr: str = if light.state.on { "On" } else { "Off" }
-                    if light.capabilities.supports_color && light.state.color_mode is .Hsv {
-                        "${pwr} · ${light.state.brightness}% · ${light.state.hue}°"
-                    } else {
-                        "${pwr} · ${light.state.brightness}% · ${k_c}K"
-                    }
-                }
+                let state_summary = if !light.online { "Offline" } else { inspector_reading(light.state) }
                 let scroll_st = v.style(ui.Style { bg: .Some(p.deck) })
                 v.scroll("inspector_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }, |mut v| {
                     v.col("inspector_body", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 } }, |mut v| {
+                        if s.studio.enabled { fixture_portrait(s, mut v, p, light) }
+                        if cached {
+                            // The daemon can still save visibility. Never build a
+                            // hardware control from the last known settings.
+                            let group = settings_group_style(mut v, p)
+                            v.col("offline_status", ui.Box { style: group, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                meta_line(mut v, p, "connection", "Connection", "Offline")
+                                if !light.last_error.is_empty() { meta_line(mut v, p, "err", "Error", light.last_error) }
+                                if studio_editable(s) { draw_visibility(mut v, p, light) }
+                            })
+                            v.col("sec_details", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                                section_label(mut v, p, "cached", "LAST KNOWN DETAILS")
+                                draw_device_details(mut v, p, light)
+                            })
+                            return
+                        }
                         // 1. LIVE TELEMETRY FIRST (State, Battery, Wi-Fi, Errors)
                         let g0 = settings_group_style(mut v, p)
                         v.col("live_status", ui.Box { style: g0, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                             let scaled = light.online && (s.blackout_active || s.studio.scale != 100u8 || !s.studio.solo.is_empty())
-                            meta_line(mut v, p, "state", if scaled { "Mix" } else { "State" }, state_summary)
-                            if scaled { meta_line(mut v, p, "output", "Output", "${output}%") }
+                            let label = if scaled || (glow && uncertain) { "Mix" } else if uncertain { "Target" } else { "State" }
+                            meta_line(mut v, p, "state", label, state_summary)
+                            if glow && light.online && !(s.mode is .Offline) {
+                                let lm = glow_target_lumens(s, light)
+                                let target = if lm == gaffer.core.glow.MIN_LUMENS { "${lm} lm · minimum" }
+                                    else if scaled { "${output}% · ${lm} lm" } else { "${lm} lm" }
+                                meta_line(mut v, p, "output", "Target", target)
+                            } else if scaled { meta_line(mut v, p, "output", if uncertain { "Target" } else { "Output" }, "${output}%") }
+                            if glow {
+                                meta_line(mut v, p, "driver", "Driver", "USB · Experimental")
+                            }
+                            if (glow || uncertain) && s.mode is .Live && light.online {
+                                let reading = match light.reported {
+                                    .Some(rep) => inspector_reading(rep)
+                                    .None => "Unconfirmed"
+                                }
+                                meta_line(mut v, p, "reported", if uncertain && light.reported.is_some() { "Last report" } else { "Reported" }, reading)
+                            }
                             if light.battery is .Some(_) {
                                 meta_line(mut v, p, "bat", "Battery", battery_text(light))
                             }
                             if light.wifi is .Some(w) {
                                 meta_line(mut v, p, "wifi_top", "Wi-Fi", "${w.ssid} · ${w.rssi} dBm")
                             }
-                            if !light.online && !light.last_error.is_empty() {
+                            if (!light.online || uncertain) && !light.last_error.is_empty() {
                                 meta_line(mut v, p, "err", "Error", light.last_error)
                             }
                         })
@@ -2323,53 +2397,27 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                             if s.insp_show_options {
                                 let g2 = settings_group_style(mut v, p)
                                 v.col("options_group", ui.Box { style: g2, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                                    v.row("power_on", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 4.0, align: .Center }, |mut v| {
-                                        let lab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
-                                        v.text("label", "Power-On", lab)
-                                        v.space()
-                                        let last_used: bool = settings.power_on_behavior == 2u8
-                                        let wrap_st = seg_wrap_style(mut v, p)
-                                        v.row("power_on_seg", ui.Box { style: wrap_st, w: .Hug, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
-                                            seg_button_sized(mut v, p, "pon_defaults", "Default", !last_used, 9.8, 19.0, 7.0, .SetPowerOnBehavior { id: lid.clone(), last_used: false })
-                                            seg_button_sized(mut v, p, "pon_last", "Last Used", last_used, 9.8, 19.0, 7.0, .SetPowerOnBehavior { id: lid.clone(), last_used: true })
+                                    if !glow {
+                                        v.row("power_on", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 4.0, align: .Center }, |mut v| {
+                                            let lab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+                                            v.text("label", "Power-On", lab)
+                                            v.space()
+                                            let last_used: bool = settings.power_on_behavior == 2u8
+                                            let wrap_st = seg_wrap_style(mut v, p)
+                                            v.row("power_on_seg", ui.Box { style: wrap_st, w: .Hug, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
+                                                seg_button_sized(mut v, p, "pon_defaults", "Default", !last_used, 9.8, 19.0, 7.0, .SetPowerOnBehavior { id: lid.clone(), last_used: false })
+                                                seg_button_sized(mut v, p, "pon_last", "Last Used", last_used, 9.8, 19.0, 7.0, .SetPowerOnBehavior { id: lid.clone(), last_used: true })
+                                            })
                                         })
-                                    })
-                                    v.row("hide_row", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
-                                        let lab = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
-                                        v.text("label", "Visibility", lab)
-                                        v.space()
-                                        pill_sized(
-                                            mut v,
-                                            p,
-                                            "hide",
-                                            if light.hidden { "Show Light" } else { "Hide Light" },
-                                            PillTone.Neutral,
-                                            24.0,
-                                            8.0,
-                                            10.5,
-                                            .ToggleHidden { id: lid.clone() },
-                                        )
-                                    })
+                                    }
+                                    draw_visibility(mut v, p, light)
                                 })
                             }
                         })
                         // 5. COLLAPSIBLE DEVICE DETAILS
                         v.col("sec_details", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
                             collapsible_section_header(mut v, p, "details", "DEVICE DETAILS", s.insp_show_details, .ToggleInspDetails)
-                            if s.insp_show_details {
-                                let g4 = settings_group_style(mut v, p)
-                                v.col("details", ui.Box { style: g4, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                                    let serial_v: str = if light.serial_number.is_empty() { "Not reported" } else { light.serial_number.clone() }
-                                    meta_line(mut v, p, "model", "Model", light.model)
-                                    meta_line(mut v, p, "board", "Board", "${light.board_type}")
-                                    meta_line(mut v, p, "fw", "Firmware", "${light.firmware} (${light.firmware_build})")
-                                    meta_line(mut v, p, "serial", "Serial", serial_v)
-                                    meta_line(mut v, p, "ip", "IP", light.address)
-                                    if light.battery is .Some(_) {
-                                        meta_line(mut v, p, "bat_d", "Charge", battery_charge_text(light))
-                                    }
-                                })
-                            }
+                            if s.insp_show_details { draw_device_details(mut v, p, light) }
                         })
                     })
                 })
@@ -3426,7 +3474,7 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
                         for li in 0..s.desk.lights.len() {
                             let light = s.desk.lights[li]
                             let lid: str = light.id.clone()
-                            let lit = studio_output(s, light) > 0u8
+                            let lit = studio_emission(s, light) > 0u8
                             let fill: ui.Color = light_emitted_color(light)
                             let row_st = v.style(ui.Style {
                                 bg: .Some(p.card)
