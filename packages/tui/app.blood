@@ -12,8 +12,12 @@ pub fn flush_pending(mut state: AppState, cmd_sink: std.sync.Sink<gaffer.ipc.Req
         match state.pending_cmds.try_remove(0) {
             .Some(req) => {
                 let planning = req is .PlanScene { .. }
-                if cmd_sink.try_send(req).is_err() && planning {
-                    state.comparison.error = "Command queue full"
+                let applying = req is .ApplyReview { .. }
+                let checking = req is .CheckReview { .. }
+                if cmd_sink.try_send(req).is_err() {
+                    if planning { state.comparison.error = "Command queue full" }
+                    if applying { reject_compare(mut state, "Queue full · not applied") }
+                    if checking { state.comparison.apply.interrupted() }
                 }
             },
             .None => break
@@ -193,7 +197,7 @@ priv enum CommandOutcome {
     Done,
     Review { pub review: gaffer.ipc.SceneReview },
     Desk { pub desk: gaffer.ipc.DeskSnapshot },
-    Failed { pub msg: str }
+    Failed { pub msg: str, pub uncertain: bool = false }
 }
 
 priv fn classify_payload(move payload: gaffer.ipc.ResponsePayload) -> CommandOutcome {
@@ -210,7 +214,7 @@ priv fn classify_payload(move payload: gaffer.ipc.ResponsePayload) -> CommandOut
 priv fn send_request(
     sock_path: str,
     move req: gaffer.ipc.Request,
-) -> CommandOutcome needs { std.sys.Net, std.sys.Unix } {
+) -> CommandOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
     let connect_error: str = ""
     let connected: Option<gaffer.ipc.Client> = try {
         .Some(gaffer.ipc.Client.connect(sock_path)?)
@@ -221,13 +225,16 @@ priv fn send_request(
         }
     }
     let .Some(client) = connected else {
-        return CommandOutcome.Failed { msg: connect_error }
+        return CommandOutcome.Failed { msg: connect_error, uncertain: true }
     }
     let outcome: CommandOutcome = try {
-        let payload: gaffer.ipc.ResponsePayload = gaffer.ipc.Client.call(mut client, move req)?
+        let payload = if req is .ApplyReview { .. } | .CheckReview { .. } {
+            client.call_review(move req)?
+        } else { client.call(move req)? }
         classify_payload(move payload)
     } catch {
-        e => CommandOutcome.Failed { msg: e.message() }
+        gaffer.ipc.IpcError.Remote { msg } => .Failed { msg }
+        e => CommandOutcome.Failed { msg: e.message(), uncertain: true }
     }
     gaffer.ipc.Client.close(move client)
     outcome
@@ -240,18 +247,31 @@ pub fn worker_commands(
     sink: std.sync.Sink<Msg>,
     waker: terminal.Waker,
     stop_ch: std.sync.Channel<u8>,
-) needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks, terminal.TermWakeSys } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
     while !stop_ch.is_closed() && !cmd_ch.is_closed() {
         let got = cmd_ch.try_recv()
         match got {
             .Ok(req) => {
+                let key = match req {
+                    .ApplyReview { ticket } | .CheckReview { ticket } => ticket.clone()
+                    _ => ""
+                }
+                if !key.is_empty() {
+                    let reply: Msg = match send_request(sock_path, move req) {
+                        .Desk { desk } => .ReviewAck { ticket: key, desk }
+                        .Failed { msg, uncertain } => .ReviewError { ticket: key, reason: msg, uncertain }
+                        _ => .ReviewError { ticket: key, reason: "Unexpected reply", uncertain: true }
+                    }
+                    send_msg(sink, waker, move reply)
+                    continue
+                }
                 let plan: Option<(str, Vec<gaffer.ipc.SceneEdit>)> = if req is .PlanScene { name, edits } {
                     .Some((name.clone(), edits.clone()))
                 } else { .None }
                 match send_request(sock_path, move req) {
                     .Review { review } => send_msg(sink, waker, .SceneReview { review }),
                     .Desk { desk } => send_msg(sink, waker, Msg.DeskSnapshot { desk: desk }),
-                    .Failed { msg } => {
+                    .Failed { msg, .. } => {
                         if plan is .Some((name, edits)) {
                             send_msg(sink, waker, .ReviewFailed { name, edits, text: msg })
                         } else { send_msg(sink, waker, Msg.CommandFailed { text: msg }) }

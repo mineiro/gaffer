@@ -56,7 +56,7 @@ test "Studio scrubs only the right picture and edits only a private draft, by mo
     assert s.studio.rehearsal.draft.edits.is_empty()
 }
 
-test "a live mix draft follows fresh snapshots, discards old plans and cannot become a write" {
+test "a live mix draft follows fresh snapshots and stays private on a planning-only daemon" {
     let s = AppState.for_demo(false, .Mixed)
     s.studio.enabled = true
     s.mode = .Live
@@ -104,6 +104,144 @@ test "a live mix draft follows fresh snapshots, discards old plans and cannot be
     assert s.studio.rehearsal.draft.progress == 100 && s.blackout_active
     reduce(mut s, .Escape)
     assert s.desk == new && s.pending_cmds.is_empty()
+}
+
+priv fn ready_studio() -> AppState {
+    let s = AppState.for_demo(false, .Mixed)
+    s.mode = .Live
+    s.studio.enabled = true
+    s.desk.can_plan_scene = true
+    s.desk.can_apply_review = true
+    s.desk.scenes.clear()
+    reduce(mut s, .Rehearse { name: "" })
+    s.pending_cmds.clear()
+    let draft = gaffer.ipc.SceneDraft { from_mix: true, edits: [
+        gaffer.ipc.SceneEdit { id: s.desk.lights[1].id.clone(), state: gaffer.core.state.LightState.cct(true, 8, 4000) }
+    ] }
+    s.studio.rehearsal.draft = draft.clone()
+    let .Some(r) = draft.local_mix(s.desk, 100, "") else { assert false; return s }
+    r.ticket = "one"
+    handle_payload(mut s, .SceneReview { review: r })
+    s
+}
+
+test "Studio requires separate, visible Apply and Confirm buttons on the final B and checks a lost reply once" {
+    let s = ready_studio()
+    let before = s.desk.clone()
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let page = ui.key("root").child("rehearsal")
+    let start = page.child("foot").child("apply")
+    let finish = page.child("header").child("confirm")
+    reduce(mut s, .Scrub { progress: 40 })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(start).is_none() && w.rect_of(finish).is_none()
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: false })
+    assert s.studio.rehearsal.apply is .Idle
+    w.input_with(mut s, .Key { key: .Char { ch: '=' } }, draw, step_msg)
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: true })
+    assert s.pending_cmds.is_empty()
+    let .Some(plan) = s.studio.rehearsal.plan else { assert false; return }
+    assert s.studio.rehearsal.draft.ready(plan, s.desk, "")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let .Some(button) = w.rect_of(start) else { assert false; return }
+    let x = button.x + button.w * 0.5
+    let y = button.y + button.h * 0.5
+    w.input_with(mut s, .Down { x, y }, draw, step_msg)
+    w.input_with(mut s, .Up { x, y }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let .Some(confirm) = w.rect_of(finish) else { assert false; return }
+    assert confirm.y + confirm.h < button.y && confirm.x + confirm.w <= 624.0 && w.rect_of(start).is_none()
+    reduce(mut s, .ApplyReview { ticket: "stale", confirm: true })
+    reduce(mut s, .DraftReset)
+    assert s.pending_cmds.is_empty() && s.studio.rehearsal.apply is .Confirm { .. }
+    w.input_with(mut s, .Down { x: confirm.x + 5.0, y: confirm.y + 5.0 }, draw, step_msg)
+    w.input_with(mut s, .Up { x: confirm.x + 5.0, y: confirm.y + 5.0 }, draw, step_msg)
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: true })
+    reduce(mut s, .Escape)
+    assert s.pending_cmds == [UiCommand.ReviewCommit { ticket: "one", check: false }]
+    assert s.desk == before && s.studio.page is .Rehearsal
+    apply_event(mut s, .Shutdown)
+    assert s.pending_cmds.is_empty() && s.studio.rehearsal.apply is .Uncertain { .. }
+    apply_event(mut s, .Snapshot { desk: before.clone() })
+    apply_event(mut s, .Snapshot { desk: before.clone() })
+    assert s.pending_cmds == [UiCommand.ReviewCommit { ticket: "one", check: true }]
+    s.pending_cmds.clear()
+    review_ack(mut s, "stale", .Desk { desk: before.clone() })
+    assert s.studio.page is .Rehearsal && !s.studio.rehearsal.draft.edits.is_empty()
+    let after = before.clone()
+    after.revision += 1
+    after.lights[1].state.brightness = 8
+    review_ack(mut s, "one", .Desk { desk: after.clone() })
+    assert s.studio.page is .Mixer && s.desk == after && s.studio.rehearsal.draft.edits.is_empty()
+    assert s.pending_cmds.is_empty() && s.toast.contains("confirmed")
+}
+
+test "Studio cancels confirmation on Escape or a fresh desk and keeps the draft after rejection" {
+    let s = ready_studio()
+    let edits = s.studio.rehearsal.draft.edits.clone()
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: false })
+    reduce(mut s, .Escape)
+    assert s.studio.page is .Rehearsal && s.studio.rehearsal.apply is .Idle && s.pending_cmds.is_empty()
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: false })
+    let desk = s.desk.clone()
+    desk.blackout = true
+    desk.revision += 1
+    apply_event(mut s, .Snapshot { desk })
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: true })
+    assert s.studio.rehearsal.apply is .Rejected { .. } && s.studio.rehearsal.plan.is_none()
+    assert s.pending_cmds.is_empty() && s.studio.rehearsal.draft.edits == edits
+    reduce(mut s, .RetryReview)
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "", edits: edits.clone() }]
+    s.pending_cmds.clear()
+    reject_review(mut s, "Review expired")
+    assert s.studio.rehearsal.draft.edits == edits && s.pending_cmds.is_empty()
+    reduce(mut s, .Escape)
+    assert s.blackout_active && s.studio.page is .Mixer
+}
+
+test "Studio sends one Apply on the wire and checks only its receipt on reconnection" {
+    provide { std.sys.Host } {
+        let s = ready_studio()
+        reduce(mut s, .ApplyReview { ticket: "one", confirm: false })
+        reduce(mut s, .ApplyReview { ticket: "one", confirm: true })
+        let cmd = s.pending_cmds.pop()?
+        for check in [false, true] {
+            let (fd, peer) = std.sys.Unix.pair()?
+            let session = Session { client: .Some(gaffer.ipc.Client.from_fd(move fd)), sub: .None, sub_fd: .None }
+            defer close_session(move session)
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer, true)?
+            if !check {
+                // Accept the request, but close the response stream.
+                std.sys.Net.shutdown_write(peer)?
+                execute_command(mut session, mut s, cmd.clone())
+                assert s.mode is .Offline && s.auto_reconnect && s.studio.rehearsal.apply is .Uncertain { .. }
+                assert s.pending_cmds.is_empty()
+            } else {
+                let after = gaffer.ipc.DeskSnapshot.empty()
+                after.pid = s.desk.pid
+                after.revision = s.desk.revision + 1
+                after.can_plan_scene = true
+                after.can_apply_review = true
+                apply_event(mut s, .Snapshot { desk: after.clone() })
+                let sent = try gaffer.ipc.send_json(peer, gaffer.ipc.ResponseEnvelope.ok(1, .Desk { desk: after }))
+                assert sent.is_ok()
+                // A delayed duplicate from the old session must be ignored.
+                execute_command(mut session, mut s, cmd.clone())
+                let status = s.pending_cmds.pop()?
+                execute_command(mut session, mut s, move status)
+                assert s.studio.page is .Mixer && s.toast.contains("confirmed") && s.pending_cmds.is_empty()
+            }
+            let rx = gaffer.ipc.LineBuffer.new()
+            let .Some(line) = gaffer.ipc.try_recv_line(peer, mut rx)? else { assert false; return }
+            let req = std.json.decode<gaffer.ipc.RequestEnvelope>(line)?
+            if check { assert req.req == .CheckReview { ticket: "one" } }
+            else { assert req.req == .ApplyReview { ticket: "one" } }
+            assert rx.buf.len() == 0 && std.sys.Net.readable(peer)? == 0
+        }
+    }
 }
 
 test "Rehearsal blocks live controls and stale activations, including Escape during Solo" {

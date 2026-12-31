@@ -749,6 +749,142 @@ test "name_anchored_selection_survives_snapshot_reorder" {
 // ---------------------------------------------------------------------------
 // Modals
 
+priv fn ready_compare() -> AppState {
+    let desk = demo_desk()
+    desk.can_plan_scene = true
+    desk.can_apply_review = true
+    desk.scenes.clear()
+    let state = AppState.empty(desk, .Connected)
+    let _ = reduce(mut state, .OpenCompare)
+    state.pending_cmds.clear()
+    let draft = gaffer.ipc.SceneDraft { from_mix: true, edits: [
+        gaffer.ipc.SceneEdit { id: desk.lights[0].id.clone(), state: gaffer.core.state.LightState.cct(true, 12, 4200) }
+    ] }
+    state.comparison.draft = draft.clone()
+    let .Some(review) = draft.local_mix(desk, 100, "") else { assert false; return state }
+    review.ticket = "one"
+    let _ = reduce(mut state, .SceneReview { review })
+    state
+}
+
+test "Compare confirms only final B, filters stale clicks and keeps newer snapshots while resolving a lost reply" {
+    let state = ready_compare()
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let before = state.desk.clone()
+    let premature: Vec<u32> = ['y', terminal.KEY_ENTER, 'e', 'a', 'y', 'r', '0', 'a', 'y']
+    for code in premature {
+        let _ = press_key(mut app, mut state, code, 0)
+    }
+    assert state.comparison.apply is .Idle && state.pending_cmds.is_empty()
+    let _ = press_key(mut app, mut state, '=', 0)
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert app.contains("a Apply B")
+    assert click_msg(mut app, mut state, .ApplyReview { ticket: "one", confirm: false })
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert app.contains("y Apply live") && app.contains("Esc Cancel") && app.contains("One undo step")
+    assert app.rt.node_rect(tui.Id.root().child("compare").child("review_footer").child("confirm")).is_some()
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    let _ = reduce(mut state, .ApplyReview { ticket: "one", confirm: true })
+    assert state.modal is .Compare && state.pending_cmds.is_empty() && state.comparison.apply is .Idle
+    let _ = press_key(mut app, mut state, 'a', 0)
+    let _ = reduce(mut state, .ApplyReview { ticket: "other", confirm: true })
+    let locked: Vec<u32> = ['a', terminal.KEY_ENTER, 'x', 'm', 'e', ' ']
+    for code in locked {
+        let _ = press_key(mut app, mut state, code, 0)
+    }
+    assert state.pending_cmds.is_empty()
+    let repeats: Vec<u32> = ['y', 'y', terminal.KEY_ESCAPE, 'a', 'y']
+    for code in repeats { let _ = press_key(mut app, mut state, code, 0) }
+    assert state.pending_cmds == [gaffer.ipc.Request.ApplyReview { ticket: "one" }] && state.desk == before
+    state.pending_cmds.clear()
+    let _ = reduce(mut state, .ReviewError { ticket: "one", reason: "lost", uncertain: true })
+    let _ = reduce(mut state, .ReviewAgain)
+    assert state.pending_cmds == [gaffer.ipc.Request.CheckReview { ticket: "one" }]
+    state.pending_cmds.clear()
+    let other = before.clone()
+    other.revision += 2
+    other.master_scale = 23
+    let _ = reduce(mut state, .DeskSnapshot { desk: other.clone() })
+    let _ = reduce(mut state, .ReviewAck { ticket: "old", desk: before.clone() })
+    assert state.modal is .Compare && state.pending_cmds.is_empty()
+    let _ = reduce(mut state, .ReviewAck { ticket: "one", desk: before })
+    assert state.modal is .None && state.desk == other && state.toast.contains("confirmed")
+}
+
+test "Compare requires a new review after a changed desk, rejection, disconnection or a full command queue" {
+    for n in 0..4 {
+        let state = ready_compare()
+        let edits = state.comparison.draft.edits.clone()
+        let app = tui.TestApp.new<Msg>(72, 20)
+        let _ = press_key(mut app, mut state, 'a', 0)
+        if n == 0 {
+            let desk = state.desk.clone()
+            desk.revision += 1
+            desk.solo_id = desk.lights[0].id.clone()
+            let _ = reduce(mut state, .DeskSnapshot { desk })
+        } else if n == 1 {
+            let _ = reduce(mut state, .Disconnected { reason: "offline" })
+            let _ = press_key(mut app, mut state, 'y', 0)
+            assert state.pending_cmds.is_empty() && state.comparison.apply is .Idle
+            let _ = reduce(mut state, .DeskSnapshot { desk: state.desk.clone() })
+        } else {
+            let _ = press_key(mut app, mut state, 'y', 0)
+            if n == 2 {
+                state.pending_cmds.clear()
+                let _ = reduce(mut state, .ReviewError { ticket: "one", reason: "Desk changed", uncertain: false })
+            } else {
+                let ch = std.sync.Channel.new<gaffer.ipc.Request>(1)
+                let sink = ch.sink()
+                assert sink.try_send(.Ping).is_ok()
+                flush_pending(mut state, sink)
+                std.sync.Sink.release(move sink)
+                std.sync.Channel.release(move ch)
+            }
+        }
+        if n != 1 {
+            let _ = press_key(mut app, mut state, 'y', 0)
+            assert state.comparison.apply is .Rejected { .. } && state.pending_cmds.is_empty()
+            let _ = redraw(mut app, state)
+            assert_layout_clean(app)
+            assert app.contains("r Review") && !app.contains("y Apply live")
+            let _ = press_key(mut app, mut state, 'r', 0)
+        }
+        assert state.comparison.draft.edits == edits
+        assert state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "", edits }]
+    }
+}
+
+test "Compare waits for the command worker across a subscription disconnect, then checks a lost Apply" {
+    let state = ready_compare()
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = press_key(mut app, mut state, 'a', 0)
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, .ApplyReview { ticket: "one", confirm: true })
+    assert state.pending_cmds == [gaffer.ipc.Request.ApplyReview { ticket: "one" }]
+    state.pending_cmds.clear()
+    let _ = reduce(mut state, .Disconnected { reason: "lost subscription" })
+    assert state.comparison.apply is .Sending { .. } && state.pending_cmds.is_empty()
+    let _ = reduce(mut state, .ReviewError { ticket: "one", reason: "lost reply", uncertain: true })
+    assert state.comparison.apply is .Uncertain { .. } && state.pending_cmds.is_empty()
+    let _ = reduce(mut state, .DeskSnapshot { desk: state.desk.clone() })
+    let _ = reduce(mut state, .Connected)
+    let _ = reduce(mut state, .Connected)
+    assert state.pending_cmds == [gaffer.ipc.Request.CheckReview { ticket: "one" }]
+    state.pending_cmds.clear()
+    let _ = reduce(mut state, .ReviewError { ticket: "one", reason: "lost status", uncertain: true })
+    let _ = redraw(mut app, state)
+    assert app.contains("r Check") && state.pending_cmds.is_empty()
+    let _ = press_key(mut app, mut state, 'r', 0)
+    assert state.pending_cmds == [gaffer.ipc.Request.CheckReview { ticket: "one" }]
+    state.pending_cmds.clear()
+    let _ = reduce(mut state, .ReviewError { ticket: "one", reason: "Apply unconfirmed", uncertain: false })
+    let _ = press_key(mut app, mut state, 'y', 0)
+    assert state.comparison.apply is .Rejected { .. } && state.pending_cmds.is_empty()
+    assert state.comparison.draft.edits.len() == 1
+}
+
 test "TUI private draft keeps live controls disabled and scrubs without another request" {
     let desk = demo_desk()
     // A small move near full brightness is a single immediate step. At
@@ -1917,6 +2053,11 @@ test "shortcut pages fit the minimum desk and never send live commands" {
         assert app.contains("READ ONLY") && app.contains("Wipe / move split") && app.contains("Scrub fade / end")
         assert app.contains("Saturation ±5%") && app.contains("Discard and exit") && app.contains("Esc cancel")
         assert !app.contains("…")
+        state.desk.can_apply_review = true
+        let _ = redraw(mut app, state)
+        assert_layout_clean(app)
+        assert app.contains("a Apply, y confirm") && !app.contains("…")
+        state.desk.can_apply_review = false
         let keys: Vec<u32> = ['B', 'X', 'e', ' ', '1', terminal.KEY_F1, terminal.KEY_ENTER]
         for code in keys {
             let _ = press_key(mut app, mut state, code, 0)

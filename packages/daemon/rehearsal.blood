@@ -44,3 +44,120 @@ fn World.plan_scene(w: World, pid: i32, name: str, edits: [gaffer.ipc.SceneEdit]
     }
     d.plan(name, plan.detach, formed, plan.values(), edits, true)
 }
+
+// Only the daemon can turn a plan into a live move. Keep the checked
+// values, never accept a replacement list of levels or links from a client.
+// Tickets are scoped to one daemon and consumed before any side effect.
+priv const REVIEW_TTL_NS: u64 = 120_000_000_000
+priv const REVIEW_LIMIT: u64 = 32
+
+priv struct GuardedLight {
+    id: str, name: str, route: u64, profile: DriverProfile,
+    state: gaffer.core.state.LightState
+}
+
+priv struct Permit {
+    ticket: str, created: u64, name: str, edited: bool,
+    source: Option<gaffer.core.scene.Scene>,
+    lights: Vec<GuardedLight>,
+    scale: u8, solo: str, blackout: bool, options: gaffer.core.hand.Options, still: bool,
+    look: ReviewedMove
+}
+
+struct ReviewBook {
+    enabled: bool = false,
+    pending: Vec<Permit> = [],
+    receipts: Vec<str> = []
+}
+
+fn ReviewBook.expire(mut b: ReviewBook, now: u64) {
+    while !b.pending.is_empty() {
+        let created = b.pending[0].created
+        if now >= created && now - created < REVIEW_TTL_NS { break }
+        let _ = b.pending.try_remove(0)
+    }
+}
+
+fn ReviewBook.issue(mut b: ReviewBook, w: World, mut r: gaffer.ipc.SceneReview, now: u64) needs { std.sys.Random } {
+    if !b.enabled || !r.apply_block().is_empty() { return }
+    // Unrelated clients share the socket. Only the requesting client sees
+    // this identifier, even when two clients review identical drafts.
+    let id = std.Uuid.v4() ?? return
+    let lights: Vec<GuardedLight> = []
+    let look = ReviewedMove { from: w.links.clone() }
+    for row in r.rows {
+        if row.saved.is_none() && !row.link_changed { continue }
+        let .Some(i) = w.find(row.id) else { return }
+        let lamp = w.lights[i]
+        let .Some(route) = lamp.route_revision else { return }
+        look.members.push(row.id.clone())
+        lights.push(GuardedLight {
+            id: row.id.clone(), name: lamp.name(), route, profile: lamp.profile.clone(), state: lamp.desired
+        })
+        if row.link_changed && look.links.is_none() { look.links = .Some(r.after.clone()) }
+        if row.saved is .Some(next) && row.setting_changed() { look.values.push((row.id.clone(), next)) }
+    }
+    b.expire(now)
+    if b.pending.len() >= REVIEW_LIMIT { let _ = b.pending.try_remove(0) }
+    r.ticket = id.text()
+    b.pending.push(Permit {
+        ticket: r.ticket.clone(), created: now, name: r.name.clone(), edited: !r.edits.is_empty(),
+        source: w.scene_named(r.name), lights, scale: w.master_scale,
+        solo: w.solo_id.clone(), blackout: w.blackout, options: w.options, still: w.still, look
+    })
+}
+
+// A readback, battery update or unrelated fader move does not invalidate a
+// review. Check the actual inputs, including routes and the named source,
+// in the same event-loop turn that commits the values.
+priv fn Permit.current(p: Permit, w: World) -> bool {
+    if p.scale != w.master_scale || p.solo != w.solo_id || p.blackout != w.blackout ||
+        p.options != w.options || p.still != w.still || !p.look.compatible(w) || p.source != w.scene_named(p.name) { return false }
+    for old in p.lights {
+        let .Some(i) = w.find(old.id) else { return false }
+        let lamp = w.lights[i]
+        if lamp.route_revision != .Some(old.route) ||
+            lamp.desired != old.state || lamp.profile != old.profile || lamp.name() != old.name { return false }
+    }
+    true
+}
+
+priv fn ReviewBook.take(mut b: ReviewBook, ticket: str) -> Option<Permit> {
+    for i in 0..b.pending.len() {
+        if b.pending[i].ticket == ticket { return b.pending.try_remove(i) }
+    }
+    .None
+}
+
+fn reviewed_request(
+    mut s: RuntimeState, id: u64, ticket: str, check: bool, now: u64, jobs: std.sync.Channel<WorkerJob>
+) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio } {
+    s.reviews.expire(now)
+    if s.reviews.receipts.contains(ticket) {
+        // A lost acknowledgement may be queried, even after an undo.
+        if check { return ok_result(id, .Desk { desk: snapshot(s, true) }) }
+        return err_result(id, "Already applied")
+    }
+    let .Some(p) = s.reviews.take(ticket) else {
+        return err_result(id, if check { "Apply unconfirmed · check the desk" } else { "Review expired · review again" })
+    }
+    // If a status request overtook the write, revoke the unused ticket so
+    // that a delayed command cannot apply after the user sees this result.
+    if check { return err_result(id, "Not applied · review again") }
+    if !s.reviews.enabled || !p.current(s.world) {
+        return err_result(id, "Desk changed · review again")
+    }
+    let previous: Option<World> = if p.look.links.is_some() { .Some(s.world.clone()) } else { .None }
+    let name = if p.edited { "" } else { p.name.clone() }
+    let changes = s.world.commit_review(move p.look, name, now)
+    if move previous is .Some(old) {
+        if !persist_config(mut s) {
+            s.world = old
+            return err_result(id, "Not applied · could not save links")
+        }
+    }
+    if s.reviews.receipts.len() >= REVIEW_LIMIT { let _ = s.reviews.receipts.try_remove(0) }
+    s.reviews.receipts.push(ticket.clone())
+    plan_moves(mut s, ids_of(changes), now, true, jobs)
+    ok_result(id, .Desk { desk: snapshot(s, true) })
+}

@@ -23,6 +23,8 @@ fn run_desk(
     let scratch: [u8; 4096] = [0; 4096]
     let events: Vec<terminal.Event> = []
     let failed = false
+    let shown = ""
+    let confirm = tui.Id.root().child("compare").child("review_footer").child("confirm")
     while !state.quit && host.is_tty() {
         let count = 0u64
         while count < 64 {
@@ -39,6 +41,11 @@ fn run_desk(
         if rt.is_dirty() {
             let _ = rt.render(host.now()) { mut v => draw(state, mut v) }
             if !rt.flush(mut host) { failed = true; break }
+            // Do not accept a second keystroke in the same input batch,
+            // or a hidden prompt below the minimum terminal dimensions.
+            shown = if state.comparison.apply is .Confirm { ticket } && rt.node_rect(confirm).is_some() {
+                ticket.clone()
+            } else { "" }
             pictures.frame(mut bytes, rt, state)
         }
         if bytes.len() > 0 {
@@ -51,6 +58,7 @@ fn run_desk(
         let ready = rt.poll_host(mut host, wake, deadline, mut scratch)
         if ready < 0 { failed = true; break }
         if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            shown.clear()
             pictures.clear(mut bytes)
             rt.mark_dirty()
         }
@@ -66,7 +74,7 @@ fn run_desk(
             }
             // In-band resizes can arrive without SIGWINCH (including a
             // change in pixel dimensions with an unchanged character grid).
-            if ev is .Resize { .. } { rt.mark_dirty() }
+            if ev is .Resize { .. } { shown.clear(); rt.mark_dirty() }
             // Rebuild hit targets after a view switch in the same input batch.
             // Do not advance the diff encoder until the final frame.
             if rt.layout_dirty && ev is .Mouse { .. } | .Key { .. } {
@@ -78,6 +86,10 @@ fn run_desk(
                 .None => event_to_msg(ev)
             }
             let .Some(m) = msg else { continue }
+            if state.comparison.apply is .Confirm { ticket } &&
+                (m is .Key { code: 'y', .. } | .ApplyReview { confirm: true, .. }) &&
+                shown != ticket { continue }
+            if !(state.comparison.apply is .Confirm { .. }) { shown.clear() }
             match on(mut state, move m) {
                 .Redraw => rt.mark_dirty(),
                 .Quit => break,

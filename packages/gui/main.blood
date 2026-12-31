@@ -224,7 +224,8 @@ fn handle_payload(mut state: AppState, move payload: gaffer.ipc.ResponsePayload)
     }
     match payload {
         .SceneReview { review } => {
-            if state.studio.page is .Rehearsal && state.mode is .Live && state.desk.can_plan_scene &&
+            if state.studio.page is .Rehearsal && state.studio.rehearsal.apply is .Idle &&
+                state.mode is .Live && state.desk.can_plan_scene &&
                 state.studio.rehearsal.draft.accepts(review, state.desk, state.studio.rehearsal.name) {
                 if review.duration_ms == 0 { state.studio.rehearsal.draft.progress = 100 }
                 state.studio.rehearsal.error.clear()
@@ -288,11 +289,12 @@ fn disconnect(mut session: Session, mut state: AppState, reason: str) needs { st
     }
 }
 
-fn execute_command(mut session: Session, mut state: AppState, move cmd: UiCommand) needs { std.sys.Net } {
+fn execute_command(mut session: Session, mut state: AppState, move cmd: UiCommand) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let saved = cmd is .SaveScene { .. } || cmd is .SaveSceneOnline { .. }
     let planning = cmd is .PlanScene { .. }
     let refresh = saved || cmd is .DeleteScene { .. }
-    let req: gaffer.ipc.Request = match cmd {
+    let key = if cmd is .ReviewCommit { ticket, .. } { ticket.clone() } else { "" }
+    let req: gaffer.ipc.Request = match move cmd {
         .Patch { selector, patch } => gaffer.ipc.Request.ApplyPatch { selector, patch }
         .BrightnessAlone { id, brightness } => gaffer.ipc.Request.SetBrightnessAlone { id, brightness }
         .Identify { selector } => gaffer.ipc.Request.Identify { selector }
@@ -309,6 +311,11 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
         .SaveScene { name } => gaffer.ipc.Request.SaveScene { name }
         .SaveSceneOnline { name, update } => .SaveSceneOnline { name, update }
         .PlanScene { name, edits } => .PlanScene { name, edits }
+        .ReviewCommit { ticket, check } => {
+            let apply = state.studio.rehearsal.apply
+            if !apply.expects(ticket) || check != (apply is .Checking { .. }) { return }
+            if check { gaffer.ipc.Request.CheckReview { ticket } } else { gaffer.ipc.Request.ApplyReview { ticket } }
+        }
         .ApplyScene { name } => .ApplyScene { name }
         .ApplySceneOnline { name } => .ApplySceneOnline { name }
         .DeleteScene { name } => gaffer.ipc.Request.DeleteScene { name }
@@ -323,10 +330,12 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
         Option<gaffer.ipc.Client>.None,
     )
     match move old_client {
-        .None => {}
+        .None => {
+            if !key.is_empty() { state.studio.rehearsal.apply.interrupted() }
+        }
         .Some(client) => {
             let res: Result<gaffer.ipc.ResponsePayload, gaffer.ipc.IpcError> = try {
-                let reply = gaffer.ipc.Client.call(mut client, move req)?
+                let reply = if key.is_empty() { client.call(move req)? } else { client.call_review(move req)? }
                 if refresh {
                     .Desk { desk: gaffer.ipc.Client.get_desk(mut client, true)? }
                 } else { reply }
@@ -338,11 +347,14 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
                         .Some(old_c) => gaffer.ipc.Client.close(move old_c),
                         .None => {}
                     }
-                    handle_payload(mut state, move payload)
+                    if !key.is_empty() {
+                        review_ack(mut state, key, move payload)
+                    } else { handle_payload(mut state, move payload) }
                     if saved { set_toast(mut state, "Scene saved", .Ok) }
                     else if refresh { set_toast(mut state, "Scene deleted", .Info) }
                 }
                 .Err(gaffer.ipc.IpcError.Remote { msg }) => {
+                    if !key.is_empty() { reject_review(mut state, msg) }
                     // A rejected command leaves the transport intact. Reconcile
                     // optimistic controls, even if the revision did not change.
                     match try gaffer.ipc.Client.get_desk(mut client, true) {
@@ -446,6 +458,7 @@ fn pump_external(mut session: Session, mut state: AppState, sock: str) -> bool n
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Poll,
     std.sys.Unix,
     std.sys.Clock,
     std.sys.Process,
@@ -579,6 +592,7 @@ fn run_gui(cfg: Config) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Poll,
     std.sys.Unix,
     std.sys.Clock,
     std.sys.Process,
@@ -835,6 +849,20 @@ fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     reduce(mut review, .DraftEdit { change: .Tone { up: true } })
     reduce(mut review, .Scrub { progress: 40 })
     if !capture_one(review, 1100.0, 760.0, "${dir}/rehearsal_draft.png") { ok = false }
+    // Simulate the daemon's acknowledgement in the headless demo. There
+    // is no client or command pump in snapshot mode.
+    reduce(mut review, .DraftSelect { id: "" })
+    review.mode = .Live
+    review.desk.can_plan_scene = true
+    review.desk.can_apply_review = true
+    let .Some(plan) = review.studio.rehearsal.plan.clone() else { return 1 }
+    plan.ticket = "snapshot"
+    handle_payload(mut review, .SceneReview { review: plan })
+    if !capture_one(review, 1100.0, 760.0, "${dir}/rehearsal_ready.png") { ok = false }
+    reduce(mut review, .ApplyReview { ticket: "snapshot", confirm: false })
+    if !(review.studio.rehearsal.apply is .Confirm { .. }) { return 1 }
+    if !capture_one(review, 640.0, 480.0, "${dir}/rehearsal_confirm.png") { ok = false }
+    if !capture_mini(review, "${dir}/rehearsal_mini.png") { ok = false }
     let small = studio.clone()
     reduce(mut small, .SetTheme { dark: false })
     reduce(mut small, .Rehearse { name: "Product Shot" })

@@ -71,13 +71,15 @@ priv fn draw_comparison_table(
     v.text_untrusted("Mix links    ${now}", width: .Fill, foreground: th.text.foreground, cut: .Right)
     let side = if draft.from_mix || !draft.edits.is_empty() { "Draft" } else { "Saved" }
     v.text_untrusted("${side} links  ${saved}", width: .Fill, foreground: th.accent.foreground, cut: .Right)
-    let hint = if offline { "Last snapshot · draft controls paused" }
+    let hint = if state.comparison.apply is .Confirm { .. } { "One undo step · keeps output controls and saved scenes" }
+        else if offline { "Last snapshot · draft controls paused" }
         else if pending { "Waiting for the updated plan…" }
         else if selected.blocked { "Link blocked · reconnect or unhide all members. Mix held." }
         else if selected.limited { "Device limit · saved setting adjusted for this fixture." }
         else if !review.complete { "Swatches only · saved link modes and offsets unavailable" }
         else if !selected.online { "${selected.issue()} · choose an online light to edit B" }
         else if draft.editing { "B only: +/− level · Space power · [ ] tone · ; ' saturation" }
+        else if comparison_ready(state) { "Final B · uses live Hand settings · e edit B" }
         else if !draft.edits.is_empty() { "Private draft · e edit B · x reset · Esc discard" }
         else if state.desk.scenes.is_empty() { "Δ change · ! unavailable · e edit B" }
         else { "Δ change · ! unavailable · e edit B · m switch mix/scene" }
@@ -103,16 +105,20 @@ fn draw_compare(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan
     let index = scene_index(desk, name)
     let offline = state.status is .Reconnecting
     let edited = state.comparison.edited()
+    let apply = state.comparison.apply
     let exit = if edited { "Esc Discard" } else { "Esc Back" }
     v.col_keyed("compare", width: .Fill, height: .Fill, padding: .x(1), background: th.base) { v =>
         if plan.too_small {
             v.text("READ ONLY · Scene comparison", width: .Fill, foreground: th.accent.foreground, cut: .Right)
             v.text_untrusted(if draft.from_mix { "Current mix" } else { name }, width: .Fill, foreground: th.text.foreground, cut: .Right)
-            v.text("${exit} · Resize to 72×20 · q quit", width: .Fill, foreground: th.quiet.foreground, cut: .Right)
+            let action = if apply is .Confirm { .. } { "Esc Cancel" } else if apply.waiting() { apply.message() } else { exit.clone() }
+            v.text("${action} · Resize to 72×20 · q quit", width: .Fill, foreground: th.quiet.foreground, cut: .Right)
         } else {
             v.row_keyed("review_header", width: .Fill, height: .fixed(1), gap: 2, background: th.raised) { v =>
                 v.text("GAFFER", foreground: th.text.foreground, bold: true)
-                v.text("READ ONLY", foreground: th.accent.foreground, bold: true)
+                let title = if !desk.can_apply_review || state.status is .Demo { "READ ONLY" }
+                    else if apply is .Confirm { .. } { "CONFIRM" } else { "COMPARE" }
+                v.text(title, foreground: th.accent.foreground, bold: true)
                 if state.status is .Reconnecting {
                     v.text("RECONNECTING · last snapshot", foreground: th.warn.foreground)
                 } else {
@@ -133,8 +139,8 @@ fn draw_compare(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan
                     v.text("Updated", foreground: th.warn.foreground)
                 }
                 if edited {
-                    v.text(if offline { "Private draft" } else { "Private draft · x reset" }, foreground: th.accent.foreground)
-                } else if !offline && !draft.from_mix && (desk.scenes.len() > 1 || (index.is_none() && desk.scenes.len() > 0)) {
+                    v.text(if offline || !(apply is .Idle) { "Private draft" } else { "Private draft · x reset" }, foreground: th.accent.foreground)
+                } else if !offline && apply is .Idle && !draft.from_mix && (desk.scenes.len() > 1 || (index.is_none() && desk.scenes.len() > 0)) {
                     draw_btn(mut v, "previous", "← Prev", .CompareScene { delta: -1 }, false, th)
                     draw_btn(mut v, "next", "Next →", .CompareScene { delta: 1 }, false, th)
                 }
@@ -143,7 +149,10 @@ fn draw_compare(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan
             if desk.options.tungsten { output.push(" · Tungsten") }
             v.text_untrusted(output, width: .Fill, foreground: th.quiet.foreground, cut: .Right)
             let notice = state.preview_notice()
-            if !draft.from_mix && index.is_none() {
+            if apply is .Rejected { .. } {
+                v.text("Review the desk again with your draft.", foreground: th.quiet.foreground)
+                v.spacer(.Fill, .Fill)
+            } else if !draft.from_mix && index.is_none() {
                 v.text(if !offline && (desk.can_plan_scene || state.status is .Demo) && !edited { "Scene removed. Press m to start from the mix." }
                     else if !offline && edited { "Scene removed. Reset B with x or discard with Esc." }
                     else if name.is_empty() { "No scenes yet. Use s on the desk to save one." }
@@ -169,14 +178,41 @@ fn draw_compare(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan
             }
             if !notice.is_empty() { draw_preview_notice(mut v, notice, th) }
             v.row_keyed("review_footer", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { v =>
+                if apply is .Confirm { ticket } {
+                    draw_btn(mut v, "confirm", "y Apply live", .ApplyReview { ticket: ticket.clone(), confirm: true }, true, th)
+                    v.text(apply.message(), width: .Fill, foreground: th.warn.foreground)
+                    draw_btn(mut v, "cancel", "Esc Cancel", .CloseModal, false, th)
+                    return
+                }
+                if !(apply is .Idle) {
+                    v.text_untrusted(apply.message(), width: .Fill, foreground: th.warn.foreground, cut: .Right)
+                    if !apply.waiting() {
+                        if !offline {
+                            let again = if apply is .Uncertain { .. } { "r Check" } else { "r Review" }
+                            draw_btn(mut v, "again", again, .ReviewAgain, true, th)
+                        }
+                        draw_btn(mut v, "exit", exit, .CloseModal, false, th)
+                    }
+                    return
+                }
                 let hint = if state.preview.has_images() && (draft.from_mix || preview_index(desk, name).is_some()) {
                     if state.comparison.wipe { "w pair" } else { "w wipe" }
-                } else { "Live controls disabled" }
+                } else if desk.can_apply_review { "Preview" } else { "Live controls disabled" }
                 let action = if offline { "Paused" }
                     else if !desk.can_plan_scene && !(state.status is .Demo) && edited { "x reset" }
                     else if draft.editing { "r review" }
                     else if edited || draft.from_mix { "e edit B" } else { "←/→ scene" }
-                v.text("${action} · ↑/↓ light · ${hint}", width: .Fill, foreground: th.text.foreground)
+                let keys = "${action} · ↑/↓ light · ${hint}"
+                if !offline && desk.can_apply_review && !draft.editing && state.comparison.review is .Some(r) {
+                    let block = r.apply_block()
+                    if !block.is_empty() { keys = "${block} · ${hint}" }
+                    else if draft.progress < 100 { keys = "= Final B · ${hint}" }
+                    else if r.ticket.is_empty() { keys = "Apply unavailable · ${hint}" }
+                }
+                v.text(keys, width: .Fill, foreground: th.text.foreground, cut: .Right)
+                if comparison_ready(state) && state.comparison.review is .Some(r) {
+                    draw_btn(mut v, "apply", "a Apply B…", .ApplyReview { ticket: r.ticket.clone(), confirm: false }, true, th)
+                }
                 draw_btn(mut v, "close", exit, .CloseModal, true, th)
             }
         }

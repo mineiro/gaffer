@@ -207,7 +207,48 @@ pub fn Client.call(mut c: Client, move req: Request) -> ResponsePayload needs { 
     c.next_id += 1
     let envelope: RequestEnvelope = RequestEnvelope { id: id, req: req }
     send_json(c.fd, envelope)?
-    let line: str = recv_line_blocking(c.fd, mut c.rx)?
+    decode_response(id, recv_line_blocking(c.fd, mut c.rx)?)?
+}
+
+/// A silent or partial reply to a live Apply is ambiguous. Bound the wait,
+/// close the session on transport failure and check the receipt on a fresh
+/// connection. A partially sent request must never be retransmitted.
+pub fn Client.call_review(mut c: Client, move req: Request, timeout_ns: u64 = 3_000_000_000) -> ResponsePayload
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { IpcError } {
+    if !(req is .ApplyReview { .. } | .CheckReview { .. }) {
+        fail IpcError.Protocol { msg: "expected a review ticket" }
+    }
+    let id = c.next_id
+    c.next_id += 1
+    let start = std.sys.Clock.now()
+    let line: str = try {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, std.os.Fd.borrow(c.fd), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Net.set_nonblocking(c.fd, true)?
+        send_json(c.fd, RequestEnvelope { id, req })?
+        let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        loop {
+            if try_recv_line(c.fd, mut c.rx)? is .Some(reply) {
+                std.sys.Net.set_nonblocking(c.fd, false)?
+                break reply
+            }
+            let elapsed = std.sys.Clock.now() - start
+            if elapsed >= timeout_ns { fail IpcError.Io { msg: "Timed out waiting for Apply" } }
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(timeout_ns - elapsed))?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail IpcError.Io { msg: kind.message() }
+        e => fail e
+    }
+    let payload = decode_response(id, line)?
+    if !(payload is .Desk { .. }) {
+        fail IpcError.Protocol { msg: "expected a desk acknowledgement for Apply" }
+    }
+    payload
+}
+
+priv fn decode_response(id: u64, line: str) -> ResponsePayload fails { IpcError } {
     let decoded: Option<ResponseEnvelope> = try {
         .Some(std.json.decode<ResponseEnvelope>(line)?)
     } catch {

@@ -11,7 +11,7 @@ fn ipc_live_state() -> RuntimeState {
         next_refresh_ns: 0u64, next_battery_ns: 0u64, rescan_requested: false
     }
 }
-fn ipc_live_call(mut s: RuntimeState, move req: gaffer.ipc.Request, now_ns: u64) -> gaffer.ipc.ResponseEnvelope needs { std.sys.Fs, std.sys.Stdio } {
+fn ipc_live_call(mut s: RuntimeState, move req: gaffer.ipc.Request, now_ns: u64) -> gaffer.ipc.ResponseEnvelope needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let jobs: std.sync.Channel<WorkerJob> = std.sync.Channel.new<WorkerJob>(0u64)
     let result = handle_request(mut s, 1u64, move req, now_ns, jobs)
     std.sync.Channel.release<WorkerJob>(move jobs)

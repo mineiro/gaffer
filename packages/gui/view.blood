@@ -3244,9 +3244,14 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
             style: v.style(ui.Style { bg: .Some(p.deck), radius: MINI_RADIUS, corners: .Squircle }) }, |mut v| {
             let draft = s.studio.rehearsal.draft
             let name = if draft.from_mix { "Current mix" } else { s.studio.rehearsal.name.clone() }
-            studio_text(mut v, "title", "Rehearsal · Read only", 14.0, ui.FACE_SEMIBOLD, p.ink)
+            let apply = s.studio.rehearsal.apply
+            let title = if apply is .Idle { "Rehearsal · Read only" } else { apply.message() }
+            studio_text(mut v, "title", title, 14.0, ui.FACE_SEMIBOLD, p.ink, 300.0)
             studio_text(mut v, "scene", name, 12.0, ui.FACE_MEDIUM, p.muted, 270.0)
-            studio_button(mut v, p, "done", if draft.edits.is_empty() { "End rehearsal" } else { "Discard draft & exit" }, false, .EndRehearsal)
+            if !apply.waiting() {
+                let action = if apply is .Confirm { .. } { "Cancel Apply" } else if draft.edits.is_empty() { "End rehearsal" } else { "Discard draft & exit" }
+                studio_button(mut v, p, "done", action, false, .EndRehearsal)
+            }
             studio_button(mut v, p, "close", "Close Mini Desk", false, .CloseMiniDesk)
         })
         return

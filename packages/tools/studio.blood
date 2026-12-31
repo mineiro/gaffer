@@ -38,13 +38,23 @@ fn Peer.call(mut p: Peer, move request: gaffer.ipc.Request) -> gaffer.ipc.Respon
     reply.payload
 }
 
-priv fn Peer.snapshot(mut p: Peer, revision: u64) -> gaffer.ipc.DeskSnapshot
+priv fn Peer.reject(mut p: Peer, ticket: str) needs { std.sys.Net, std.sys.Clock }
+    fails { gaffer.ipc.IpcError, std.json.Bad, Failure } {
+    p.id += 1
+    gaffer.ipc.send_json(p.fd, gaffer.ipc.RequestEnvelope { id: p.id, req: .ApplyReview { ticket: ticket.clone() } })?
+    let reply = std.json.decode<gaffer.ipc.ResponseEnvelope>(p.line(std.sys.Clock.now() + 4_000_000_000)?)?
+    expect(!reply.ok && reply.id == p.id, "duplicate or stale Apply succeeded")?
+}
+
+priv fn Peer.snapshot(mut p: Peer, revision: u64, left_level: Option<u8> = .None) -> gaffer.ipc.DeskSnapshot
     needs { std.sys.Net, std.sys.Clock } fails { gaffer.ipc.IpcError, std.json.Bad, Failure } {
     let end = std.sys.Clock.now() + 4_000_000_000
     loop {
         let event = std.json.decode<gaffer.ipc.Event>(p.line(end)?)?
         let .Snapshot { desk } = event else { fail Failure { message: "expected Snapshot" } }
-        if desk.revision >= revision { return desk }
+        if desk.revision < revision { continue }
+        if left_level is .Some(level) && light(desk, "Left")?.state.brightness != level { continue }
+        return desk
     }
 }
 
@@ -63,7 +73,7 @@ priv struct Step {
 }
 
 fn studio(r: Rig) needs {
-    std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Stdio
+    std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Stdio, std.sys.Fs
 } fails { std.sys.IoError, std.json.Bad, gaffer.ipc.IpcError, Failure } {
     let commands = Peer.connect(r.socket)?
     defer Peer.close(move commands)
@@ -124,6 +134,47 @@ fn studio(r: Rig) needs {
     expect(review.rows.any({ row => row.id == left && row.targets() == "68% → 55%" }),
         "Rehearsal missed the saved fader")?
     expect_output(r, "Key Light Left", true, 68)?
+    expect(desk.can_apply_review && !review.ticket.is_empty(), "reviewed Apply unavailable")?
+    let _ = commands.call(.SetOutput { scale: 50, solo: left.clone() })?
+    expect_output(r, "Key Light Left", true, 34)?
+    expect_output(r, "Key Light Right", false, 15)?
+    let before = snapshot(r)?
+    commands.reject(review.ticket)?
+    let edit = gaffer.ipc.SceneEdit { id: left.clone(), state: gaffer.core.state.LightState.cct(true, 80, 4400) }
+    let .SceneReview { review: fresh } = commands.call(.PlanScene { name: "", edits: [edit] })? else {
+        fail Failure { message: "missing updated review" }
+    }
+    expect(!fresh.ticket.is_empty() && before == snapshot(r)?, "rejection or planning caused side effects")?
+    // Deliberately discard the command response. Wait on the independent
+    // subscription, then recover the receipt over a different connection.
+    let lost = Peer.connect(r.socket)?
+    defer Peer.close(move lost)
+    gaffer.ipc.send_json(lost.fd, gaffer.ipc.RequestEnvelope { id: 1, req: .ApplyReview { ticket: fresh.ticket.clone() } })?
+    // A late readback for the output controls can also advance the revision.
+    let seen = events.snapshot(fresh.revision + 1, .Some(80))?
+    expect(light(seen, "Left")?.state.brightness == 80 && light(seen, "Right")?.state.brightness == 42,
+        "review changed only part of a linked pair")?
+    expect_output(r, "Key Light Left", true, 40)?
+    expect_output(r, "Key Light Right", false, 21)?
+    let applied = snapshot(r)?
+    let .Desk { desk: receipt } = commands.call(.CheckReview { ticket: fresh.ticket.clone() })? else {
+        fail Failure { message: "lost Apply receipt" }
+    }
+    expect(receipt.master_scale == 50 && receipt.solo_id == left && receipt.can_back, "Apply changed output controls")?
+    commands.reject(fresh.ticket)?
+    expect(snapshot(r)? == applied && applied.config == before.config && applied.links == before.links,
+        "duplicate Apply or CheckReview changed output or config")?
+    let _ = commands.call(.Back)?
+    expect_output(r, "Key Light Left", true, 34)?
+    expect_output(r, "Key Light Right", false, 15)?
+    let _ = commands.call(.Redo)?
+    expect_output(r, "Key Light Left", true, 40)?
+    expect_output(r, "Key Light Right", false, 21)?
+    let _ = commands.call(.Back)?
+    let _ = commands.call(.ResetOutput)?
+    expect_output(r, "Key Light Left", true, 68)?
+    expect_output(r, "Key Light Right", true, 30)?
+    passed("reviewed linked Apply, stale rejection, lost reply, duplicate, output masks and history")?
     let _ = commands.call(.ApplySceneOnline { name: "studio-online" })?
     expect_output(r, "Key Light Left", true, 55)?
     let _ = commands.call(.SaveSceneOnline { name: "studio-online", update: true })?

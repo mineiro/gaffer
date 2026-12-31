@@ -70,6 +70,7 @@ fn studio_can_inspect(s: AppState, id: str) -> bool {
 
 fn studio_disconnected(mut s: AppState) {
     if !s.studio.enabled { return }
+    s.studio.rehearsal.apply.interrupted()
     s.drag.active = false
     s.studio.trim = false
     s.edit_readout_key.clear()
@@ -203,7 +204,11 @@ fn studio_accept(mut s: AppState, move desk: gaffer.ipc.DeskSnapshot) {
     s.studio.scale = desk.master_scale
     s.studio.solo = desk.solo_id.clone()
     s.desk = move desk
-    if s.studio.page is .Rehearsal { refresh_rehearsal(mut s) }
+    if s.studio.page is .Rehearsal {
+        if s.studio.rehearsal.apply is .Uncertain { .. } {
+            check_review(mut s)
+        } else { refresh_rehearsal(mut s) }
+    }
     if !s.studio.selected.is_empty() && find_light_index(s.desk, s.studio.selected).is_none() {
         s.studio.selected.clear()
     }

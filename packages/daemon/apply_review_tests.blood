@@ -1,0 +1,343 @@
+namespace gafferd
+
+priv fn review_rig() -> RuntimeState {
+    let s = ipc_live_state()
+    s.reviews.enabled = true
+    s.world = two_world()
+    s
+}
+
+priv fn reviewed(mut s: RuntimeState, name: str = "", edits: Vec<gaffer.ipc.SceneEdit> = []) -> gaffer.ipc.SceneReview
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let env = ipc_live_call(mut s, .PlanScene { name: name.clone(), edits: edits.clone() }, 10)
+    let .SceneReview { review } = env.payload else {
+        assert false
+        return gaffer.ipc.SceneReview { name: "", pid: 0, revision: 0, rows: [], before: [], after: [], complete: false }
+    }
+    review
+}
+
+priv fn edit_a() -> gaffer.ipc.SceneEdit {
+    gaffer.ipc.SceneEdit { id: "a", state: ls(true, 92, 3600) }
+}
+
+test "one reviewed move preserves output, exact mixed colors, clipped offsets and history boundaries" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let _ = s.world.link(["a", "b"])
+        let _ = s.world.set_alone("a", 41, 9)
+        s.world.redo_history.push(.Output { scale: 70, solo: "", blackout: false })
+        s.world.master_scale = 63
+        s.world.solo_id = "a"
+        s.world.blackout = true
+        let before = snapshot(s, true)
+        let r = reviewed(mut s, "", [edit_a()])
+        assert !r.ticket.is_empty() && before.can_apply_review && snapshot(s, true) == before
+        assert r.rows[1].saved == .Some(ls(true, 100, 3600)) && r.rows[0].targets() == "Off → Off"
+        let apply = gaffer.ipc.Request.ApplyReview { ticket: r.ticket.clone() }
+        let .Desk { desk } = ipc_live_call(mut s, apply.clone(), 11).payload else { assert false; return }
+        assert desk.revision == before.revision + 1 && desk.links == before.links
+        assert desk.lights[0].state == edit_a().state && desk.lights[1].state == ls(true, 100, 3600)
+        assert desk.master_scale == 63 && desk.solo_id == "a" && desk.blackout
+        assert s.world.history.len() == 2 && !desk.can_redo && s.world.last_move_ns.is_none()
+        for push in s.world.take_due(1_000_000_000, 0) { assert !push.state.on }
+        assert !ipc_live_call(mut s, apply.clone(), 12).ok
+        assert ipc_live_call(mut s, .CheckReview { ticket: r.ticket.clone() }, 13).ok
+        assert s.world.history.len() == 2 && s.world.revision == desk.revision
+        let _ = s.world.back(14)
+        assert s.world.lights[0].desired == before.lights[0].state
+        assert s.world.lights[1].desired == before.lights[1].state
+        assert !ipc_live_call(mut s, apply, 15).ok && s.world.redo_history.len() == 1
+        let _ = s.world.redo(16)
+        assert s.world.lights[0].desired == edit_a().state && s.world.lights[1].desired == ls(true, 100, 3600)
+        let _ = s.world.set_alone("a", 70, 17)
+        assert s.world.history.len() == 3
+    }
+}
+
+test "review invalidation follows intent, topology, availability, route, limits and scene contents" {
+    provide { std.sys.Host } {
+        for n in 0..14 {
+            let s = review_rig()
+            let _ = s.world.link(["a", "b"])
+            s.world.save_scene("Pair")
+            let r = reviewed(mut s, "Pair", [edit_a()])
+            assert !r.ticket.is_empty()
+            match n {
+                0 => s.world.lights[1].desired.brightness = 33
+                1 => s.world.lights[1].feedback = .Offline
+                2 => s.world.lights[1].hidden = true
+                3 => s.world.lights[1].route_revision = .None
+                4 => s.world.lights[1].route_revision = .Some(1000)
+                5 => s.world.lights[1].profile = panel_profile()
+                6 => s.world.master_scale = 0
+                7 => s.world.solo_id = "b"
+                8 => s.world.blackout = true
+                9 => s.world.options.tungsten = true
+                10 => { let _ = s.world.unlink("b") }
+                11 => s.world.scenes[0].scene.gangs[0].level = 77
+                12 => { let _ = s.world.set_still(true) }
+                _ => { let _ = s.world.forget_scene("Pair") }
+            }
+            let before = snapshot(s, true)
+            let jobs = std.sync.Channel.new<WorkerJob>(8)
+            let answer = handle_request(mut s, 7, .ApplyReview { ticket: r.ticket }, 1_000_000_000, jobs)
+            assert jobs.try_recv().is_err()
+            std.sync.Channel.release(move jobs)
+            assert !answer.envelope.ok && snapshot(s, true) == before
+            assert s.world.history.is_empty() && s.last_asked.is_empty()
+            for l in s.world.lights { assert !l.busy() }
+        }
+    }
+}
+
+test "unrelated changes and confirmations are harmless; checking a lost request cancels late delivery" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let r = reviewed(mut s, "", [edit_a()])
+        let late = reviewed(mut s, "", [edit_a()])
+        assert !ipc_live_call(mut s, .CheckReview { ticket: late.ticket.clone() }, 11).ok
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: late.ticket }, 12).ok
+        s.world.lights[0].feedback = .Reported { state: ls(true, 39, 4000) }
+        s.world.lights[1].desired.brightness = 23
+        s.world.bump()
+        assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket }, 13).ok
+        assert s.world.lights[1].desired.brightness == 23 && !s.world.lights[1].busy()
+        let _ = s.world.back(14)
+        assert s.world.lights[1].desired.brightness == 23 && !s.world.lights[1].busy()
+        let old = reviewed(mut s, "", [edit_a()])
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: old.ticket }, 120_000_000_010).ok
+        assert s.world.history.is_empty() && s.world.redo_history.len() == 1
+    }
+}
+
+test "missing hidden or offline members block the whole reviewed move while unrelated offline lamps do not" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        assert reviewed(mut s).ticket.is_empty()
+        let _ = s.world.link(["b", "a"])
+        s.world.save_scene("Pair")
+        let _ = s.world.unlink("a")
+        s.world.lights[1].hidden = true
+        assert reviewed(mut s, "Pair", [edit_a()]).ticket.is_empty()
+        s.world.lights[1].hidden = false
+        s.world.lights[1].feedback = .Offline
+        assert reviewed(mut s, "Pair", [edit_a()]).ticket.is_empty()
+        assert !reviewed(mut s, "", [edit_a()]).ticket.is_empty()
+        let _ = s.world.lights.try_remove(1)
+        assert reviewed(mut s, "Pair", [edit_a()]).ticket.is_empty()
+        s.reviews.enabled = false
+        assert reviewed(mut s, "", [edit_a()]).ticket.is_empty()
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: "" }, 11).ok
+        assert s.world.history.is_empty() && !s.world.lights[0].busy()
+    }
+}
+
+test "link changes persist atomically or leave the entire review unapplied" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gaffer-review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = review_rig()
+        let _ = s.world.link(["b", "a"])
+        s.world.save_scene("Linked")
+        let _ = s.world.unlink("a")
+        s.cfg_path = dir.join("config.toml")?
+        std.sys.write_text(s.cfg_path, "# protected")?
+        s.cfg_healthy = false
+        let before = snapshot(s, true)
+        let bad = reviewed(mut s, "Linked", [edit_a()])
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: bad.ticket }, 12).ok
+        assert snapshot(s, true) == before && s.world.history.is_empty() && s.last_asked.is_empty()
+        assert !s.world.lights[0].busy() && std.sys.Fs.read_text(s.cfg_path)? == "# protected"
+        s.cfg_healthy = true
+        let r = reviewed(mut s, "Linked", [edit_a()])
+        assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket }, 13).ok
+        assert s.world.links == r.after && s.world.links[0].reference == "b" && s.world.last_scene.is_none()
+        assert s.world.lights[0].desired == edit_a().state && s.world.lights[1].desired == ls(true, 100, 3600)
+        assert snapshot(s, true).scenes == before.scenes && std.sys.Fs.read_text(s.cfg_path)? != "# protected"
+        let committed = snapshot(s, true)
+        s.cfg_healthy = false
+        assert !ipc_live_call(mut s, .Back, 14).ok && snapshot(s, true) == committed
+        assert s.world.history.len() == 1 && s.world.redo_history.is_empty()
+        s.cfg_healthy = true
+        assert ipc_live_call(mut s, .Back, 14).ok && s.world.links == r.before
+        assert s.world.lights[1].desired == before.lights[1].state
+        assert ipc_live_call(mut s, .Redo, 15).ok && s.world.links == r.after
+    }
+}
+
+test "reviewed regrouping and its undo preserve unrelated links and refuse to strand a member" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let _ = s.world.link(["a", "b"])
+        s.world.save_scene("Linked")
+        let _ = s.world.unlink("a")
+        s.world.insert(rec("c", "Rim", ls(true, 50, 4200), true))
+        s.world.insert(rec("d", "Wall", ls(true, 40, 3100), true))
+        let r = reviewed(mut s, "Linked")
+        let _ = s.world.link(["c", "d"])
+        let other = s.world.links[0].clone()
+        assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket }, 11).ok
+        assert s.world.last_scene == .Some("Linked") && s.world.links == [other.clone(), r.after[0].clone()]
+        s.world.lights[1].feedback = .Offline
+        let before = snapshot(s, true)
+        assert !ipc_live_call(mut s, .Back, 12).ok && snapshot(s, true) == before
+        s.world.lights[1].feedback = .Reported { state: ls(true, 60, 4000) }
+        assert ipc_live_call(mut s, .Back, 13).ok && s.world.links == [other.clone()]
+        s.world.lights[0].hidden = true
+        assert !ipc_live_call(mut s, .Redo, 14).ok && s.world.links == [other.clone()]
+        s.world.lights[0].hidden = false
+        assert ipc_live_call(mut s, .Redo, 15).ok && s.world.links.contains(other)
+        let _ = s.world.link(["b", "c"])
+        let linked = snapshot(s, true)
+        assert !ipc_live_call(mut s, .Back, 16).ok && snapshot(s, true) == linked
+    }
+}
+
+test "undo does not recreate an unrelated gang formed after planning and removed after Apply" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let _ = s.world.link(["a", "b"])
+        s.world.save_scene("Pair")
+        let _ = s.world.unlink("a")
+        s.world.insert(rec("c", "Rim", ls(true, 50, 4200), true))
+        s.world.insert(rec("d", "Wall", ls(true, 40, 3100), true))
+        let r = reviewed(mut s, "Pair")
+        let _ = s.world.link(["c", "d"])
+        assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket }, 11).ok
+        let _ = s.world.unlink("c")
+        assert s.world.links == r.after
+        assert ipc_live_call(mut s, .Back, 12).ok && s.world.links.is_empty()
+        assert ipc_live_call(mut s, .Redo, 13).ok && s.world.links == r.after
+    }
+}
+
+test "review permits are bounded, tied to one daemon and never re-execute after receipt eviction" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let oldest = reviewed(mut s, "", [edit_a()])
+        for _ in 0..32 { let _ = reviewed(mut s, "", [edit_a()]) }
+        assert s.reviews.pending.len() == 32
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: oldest.ticket }, 11).ok
+        let first = reviewed(mut s, "", [edit_a()])
+        let other = review_rig()
+        let simultaneous = reviewed(mut other, "", [edit_a()])
+        assert simultaneous.ticket != first.ticket
+        assert !ipc_live_call(mut other, .ApplyReview { ticket: first.ticket.clone() }, 12).ok
+        assert ipc_live_call(mut s, .ApplyReview { ticket: first.ticket.clone() }, 12).ok
+        for i in 0..32 {
+            let edit = edit_a()
+            edit.state.brightness = i.to_u8()
+            let plan = reviewed(mut s, "", [edit])
+            assert ipc_live_call(mut s, .ApplyReview { ticket: plan.ticket }, 13).ok
+        }
+        let current = snapshot(s, true)
+        assert s.reviews.receipts.len() == 32 && s.world.history.len() == 16
+        assert !ipc_live_call(mut s, .CheckReview { ticket: first.ticket.clone() }, 14).ok
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: first.ticket }, 15).ok
+        assert snapshot(s, true) == current
+    }
+}
+
+test "reviewed Apply uses device-limited settings, replacing an older flight without brightening a masked lamp" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        s.world.options.fade = true
+        s.world.master_scale = 60
+        s.world.solo_id = "b"
+        s.world.lights[0].flight = [Due { at_ns: 100, state: ls(true, 80, 3000) }]
+        let edit = gaffer.ipc.SceneEdit { id: "a", state: gaffer.core.state.LightState.hsv(true, 45, 55, 80) }
+        let r = reviewed(mut s, "", [edit])
+        assert r.rows[0].limited && r.rows[0].saved == .Some(ls(true, 45, 4000))
+        assert r.rows[0].target == .Some(ls(false, 27, 4000))
+        assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket }, 11).ok
+        let sent = s.world.take_due(100_000_000, 0)
+        assert sent.len() == 1 && sent[0].state == ls(false, 27, 4000)
+        assert s.world.lights[0].desired == ls(true, 45, 4000)
+        assert s.world.take_due(1_000_000_000, 0).is_empty()
+    }
+}
+
+test "reviewed cue waits for outstanding writes and reaches both projected white and HSV targets" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        s.world.options.fade = true
+        s.world.options.in_turn = true
+        s.world.options.tungsten = true
+        s.world.master_scale = 75
+        let prev = ls(true, 18, 4000)
+        s.world.lights[0].sent = .Some(prev)
+        s.world.lights[0].push_pending = true
+        let older = s.world.lights[0].job(.Write { state: prev, caps: s.world.lights[0].profile.caps.clone() })
+        s.world.lights[1].profile = elgato_profile(206)
+        let strip = gaffer.ipc.SceneEdit { id: "b", state: gaffer.core.state.LightState.hsv(true, 12, 235, 80) }
+        let review = reviewed(mut s, "", [edit_a(), strip.clone()])
+        let jobs = std.sync.Channel.new<WorkerJob>(8)
+        defer std.sync.Channel.release(move jobs)
+        let start = 20u64
+        assert handle_request(mut s, 2, .ApplyReview { ticket: review.ticket }, start, jobs).envelope.ok
+        assert jobs.try_recv().is_err() && s.world.lights[0].flight.len() > 1
+        assert s.world.lights[1].flight[0].at_ns == start + gaffer.core.hand.IN_TURN_MS.to_u64() * 1_000_000
+        handle_reply(mut s, WorkerReply { job: older, result: .Ok(.Report { partial: PartialState {} }) }, 30, jobs)
+        assert s.world.lights[0].desired == edit_a().state && s.world.lights[1].desired == strip.state
+        let final = s.world.take_due(5_000_000_000, 0)
+        assert final.len() == 2 && s.world.history.len() == 1
+        assert final[0].state.kelvin < 3600 && final[0].state.brightness == 69
+        assert final[1].state == gaffer.core.state.LightState.hsv(true, 9, 235, 80)
+        for i in 0..2 {
+            assert final[i].id == review.rows[i].id && review.rows[i].target == .Some(final[i].state)
+        }
+    }
+}
+
+test "a topology-only review and its undo do not schedule device writes" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        s.world.lights[1].desired.kelvin = 4000
+        let _ = s.world.link(["a", "b"])
+        s.world.save_scene("Gang")
+        let _ = s.world.unlink("a")
+        let plan = reviewed(mut s, "Gang")
+        assert plan.rows[0].saved == plan.rows[0].mix && plan.rows[1].saved == plan.rows[1].mix
+        assert ipc_live_call(mut s, .ApplyReview { ticket: plan.ticket }, 11).ok
+        assert s.world.links == plan.after && !s.world.links.is_empty()
+        assert ipc_live_call(mut s, .Back, 12).ok && s.world.links.is_empty()
+        assert s.last_asked.is_empty() && s.world.take_due(1_000_000_000, 0).is_empty()
+        for lamp in s.world.lights { assert !lamp.busy() && lamp.pushes == 0 }
+    }
+}
+
+test "a review cannot install overflowing offsets or edit an ambiguous gang" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let _ = s.world.link(["a", "b"])
+        let scene = s.world.capture_scene()
+        scene.gangs[0].offsets[0].offset = std.i32.MIN
+        s.world.store_scene("Extreme", scene)
+        let _ = s.world.unlink("a")
+        let bad = reviewed(mut s, "Extreme")
+        assert bad.ticket.is_empty() && bad.apply_block().contains("link settings")
+        let _ = s.world.link(["a", "b"])
+        let duplicate = s.world.links[0].clone()
+        s.world.links.push(duplicate)
+        let ambiguous = reviewed(mut s, "", [edit_a()])
+        assert ambiguous.ticket.is_empty() && ambiguous.apply_block().contains("link settings")
+        assert s.world.history.is_empty() && s.reviews.pending.is_empty()
+    }
+}
+
+test "a reviewed move leaves hardware-equivalent whites untouched" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let a = s.world.lights[0].desired
+        let edit = gaffer.ipc.SceneEdit { id: "a", state: gaffer.core.state.LightState { kelvin: a.kelvin + 1, ..a } }
+        assert gaffer.core.hand.same_setting(a, edit.state)
+        assert reviewed(mut s, "", [edit.clone()]).ticket.is_empty()
+        let b = gaffer.ipc.SceneEdit { id: "b", state: ls(true, 88, 3200) }
+        let r = reviewed(mut s, "", [edit, b])
+        assert !r.rows[0].differs() && !r.ticket.is_empty()
+        assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket }, 11).ok
+        assert s.world.lights[0].desired == a && !s.world.lights[0].busy()
+        assert ipc_live_call(mut s, .Back, 12).ok && !s.world.lights[0].busy()
+    }
+}

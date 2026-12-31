@@ -59,6 +59,12 @@ and `rehearsal_small.png`. The linked screenshot is `rehearsal_draft.png`
 scaled to 1475 pixels wide. The small view uses the regular demo’s linked
 pair at 640×480.
 
+`rehearsal_ready.png`, `rehearsal_confirm.png` and `rehearsal_mini.png`
+simulate the final comparison and confirmation using the same demo fixtures.
+Check that **Apply B…** and **Apply live** appear in different places and
+that Mini Desk only offers cancellation or closing. Snapshot mode never
+connects to a daemon.
+
 ## Where the shapes come from
 
 [build.js](build.js) defines original geometry from published dimensions and

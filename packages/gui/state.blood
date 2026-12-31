@@ -46,6 +46,7 @@ pub enum UiCommand {
     SaveScene { name: str }
     SaveSceneOnline { name: str, update: bool }
     PlanScene { name: str, edits: Vec<gaffer.ipc.SceneEdit> = [] }
+    ReviewCommit { ticket: str, check: bool }
     ApplySceneOnline { name: str }
     ApplyScene { name: str }
     DeleteScene { name: str }
@@ -207,6 +208,8 @@ pub enum Msg {
     StudioPageTo { page: StudioPage }
     Rehearse { name: str }
     ReviewScene { forward: bool }
+    ApplyReview { ticket: str, confirm: bool }
+    CheckReview
     RetryReview
     DraftSource
     DraftReset
@@ -2141,6 +2144,19 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
     // Reject delayed clicks, gestures and menu actions from the previous
     // frame. Esc here must never trigger the mixer's End Solo shortcut.
     if s.studio.enabled && s.studio.page is .Rehearsal {
+        let apply = s.studio.rehearsal.apply
+        if msg is .ApplyReview { ticket, confirm } {
+            activate_review(mut s, ticket, confirm)
+            return
+        }
+        if msg is .CheckReview { check_review(mut s); return }
+        if apply is .Confirm { .. } && msg is .Escape | .EndRehearsal {
+            s.studio.rehearsal.apply = .Idle
+            return
+        }
+        if apply.waiting() && msg is .Escape | .EndRehearsal | .CloseMain { return }
+        if !(apply is .Idle) && msg is .ReviewScene { .. } | .DraftReset | .DraftSource |
+            .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } { return }
         match msg {
             .Escape | .EndRehearsal => { end_rehearsal(mut s); return }
             .CloseMain => end_rehearsal(mut s)
@@ -2155,6 +2171,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
     }
     match move msg {
         .Rehearse { name } => begin_rehearsal(mut s, name)
+        .ApplyReview { .. } | .CheckReview => ()
         .ReviewScene { forward } => step_rehearsal(mut s, forward)
         .RetryReview | .DraftReset | .DraftSource | .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } => ()
         .EndRehearsal => ()

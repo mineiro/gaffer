@@ -957,7 +957,7 @@ priv fn qa_click_id(
     mut session: Session,
     sock: str,
     id: ui.Id,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let .Some(rect) = qa_probe_rect(st, id) else { return false }
     let cx: i64 = ((rect.x + rect.w * 0.5) * 16.0).to_i64()
     let cy: i64 = ((rect.y + rect.h * 0.5) * 16.0).to_i64()

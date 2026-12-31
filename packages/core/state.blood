@@ -5,7 +5,7 @@ namespace gaffer.core.state
 pub const MAX_BRIGHTNESS: u8 = 100
 
 /// Desk constraints shared by the driver and read-only scene projection.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Temperature {
     ElgatoMired
     Kelvin { pub min: u16, pub max: u16, pub step: u16 }

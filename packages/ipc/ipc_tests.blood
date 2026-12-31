@@ -292,11 +292,14 @@ test "request envelope survives a json round trip" {
 
 test "scene planning is opt-in on v2 and absolute edits round trip without device metadata" {
     let desk = sample_desk()
-    let legacy = std.json.encode(desk).replace(",\"can_plan_scene\":false", "")
-    assert !legacy.contains("can_plan_scene")
-    assert std.json.decode<DeskSnapshot>(legacy)? == desk && !desk.can_plan_scene
+    let legacy = std.json.encode(desk).replace(",\"can_plan_scene\":false", "").replace(",\"can_apply_review\":false", "")
+    assert !legacy.contains("can_plan_scene") && !legacy.contains("can_apply_review")
+    assert std.json.decode<DeskSnapshot>(legacy)? == desk && !desk.can_plan_scene && !desk.can_apply_review
     desk.can_plan_scene = true
-    assert std.json.decode<DeskSnapshot>(std.json.encode(desk))?.can_plan_scene
+    let planning = std.json.encode(desk).replace(",\"can_apply_review\":false", "")
+    assert std.json.decode<DeskSnapshot>(planning)? == desk
+    desk.can_apply_review = true
+    assert std.json.decode<DeskSnapshot>(std.json.encode(desk))? == desk
     let named = RequestEnvelope { id: 2, req: .PlanScene { name: "evening" } }
     let wire = std.json.encode(named).replace(",\"edits\":[]", "")
     assert std.json.decode<RequestEnvelope>(wire)? == named
@@ -309,6 +312,13 @@ test "scene planning is opt-in on v2 and absolute edits round trip without devic
     let result = ResponseEnvelope.ok(2, .SceneReview { review })
     let data = std.json.encode(result)
     assert std.json.decode<ResponseEnvelope>(data)? == result
+    let old_plan = data.replace(",\"ticket\":\"\"", "")
+    assert !old_plan.contains("\"ticket\"") && std.json.decode<ResponseEnvelope>(old_plan)? == result
+    for req in [Request.ApplyReview { ticket: "test" }, Request.CheckReview { ticket: "test" }] {
+        let request = RequestEnvelope { id: 4, req: req.clone() }
+        let json = std.json.encode(request)
+        assert std.json.decode<RequestEnvelope>(json)? == request && !json.contains("edits")
+    }
     assert !data.contains("SN-123") && !data.contains("192.168.1.20") && !data.contains("ssid")
 }
 
@@ -546,6 +556,36 @@ test "client ping round trips over a unix socket pair" {
     provide { std.sys.Host } {
         let (client_fd, server_fd) = std.sys.Unix.pair()?
         assert round_trip_ping(move client_fd, move server_fd)?
+    }
+}
+
+test "a partial Apply reply times out after sending exactly one request" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair()?
+        let client = Client.from_fd(move fd)
+        defer Client.close(move client)
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, b"{")?
+        let req = Request.ApplyReview { ticket: "once" }
+        let result = try client.call_review(req.clone(), 2_000_000)
+        assert result is .Err(.Io { msg }) && msg.contains("Timed out")
+        std.sys.Net.set_nonblocking(peer, true)?
+        let rx = LineBuffer.new()
+        let .Some(line) = try_recv_line(peer, mut rx)? else { assert false; return }
+        assert decode_request_line(line)?.req == req
+        assert try_recv_line(peer, mut rx)?.is_none() && rx.buf.len() == 0
+    }
+}
+
+test "other successful command replies cannot confirm an Apply" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair()?
+        let client = Client.from_fd(move fd)
+        defer Client.close(move client)
+        defer std.sys.Net.close_quiet(move peer)
+        send_json(peer, ResponseEnvelope.ok(1, .BackResult { desk: DeskSnapshot.empty(), moved: true }))?
+        let result = try client.call_review(.ApplyReview { ticket: "one" })
+        assert result is .Err(.Protocol { .. })
     }
 }
 

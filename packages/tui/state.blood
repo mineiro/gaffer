@@ -94,6 +94,10 @@ pub enum Msg {
     OpenCompare,
     CompareScene { pub delta: i64 },
     CompareLight { pub id: str },
+    ApplyReview { pub ticket: str, pub confirm: bool },
+    ReviewAck { pub ticket: str, pub desk: gaffer.ipc.DeskSnapshot },
+    ReviewError { pub ticket: str, pub reason: str, pub uncertain: bool },
+    ReviewAgain,
     SceneReview { pub review: gaffer.ipc.SceneReview },
     ReviewFailed { pub name: str, pub edits: Vec<gaffer.ipc.SceneEdit>, pub text: str },
     OpenHand,
@@ -1584,12 +1588,16 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         return .Redraw
     }
     // A previous frame can still deliver a widget activation. Only review
-    // controls and worker updates may pass while the desk is read-only.
+    // controls and worker updates may pass while comparing.
     if state.modal is .Compare {
         match msg {
             .Key { .. } | .DeskSnapshot { .. } | .Connected | .Disconnected { .. }
                 | .Toast { .. } | .CommandFailed { .. } => (),
-            .CompareScene { delta } => return step_scene(mut state, delta),
+            .ApplyReview { ticket, confirm } => return apply_compare(mut state, ticket, confirm)
+            .ReviewAck { ticket, desk } => return compare_ack(mut state, ticket, desk)
+            .ReviewError { ticket, reason, uncertain } => return compare_error(mut state, ticket, reason, uncertain)
+            .ReviewAgain => return compare_again(mut state)
+            .CompareScene { delta } if state.comparison.apply is .Idle => return step_scene(mut state, delta),
             .SceneReview { review } => return accept_comparison(mut state, review)
             .ReviewFailed { name, edits, text } => {
                 let draft = state.comparison.draft
@@ -1600,7 +1608,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
                 }
                 return .None
             }
-            .CompareLight { id } => {
+            .CompareLight { id } if state.comparison.apply is .Idle => {
                 state.comparison.light = id.clone()
                 return .Redraw
             },
@@ -1744,6 +1752,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         .ToggleStudio => begin_toggle_studio(mut state),
         .OpenCompare => open_compare(mut state),
         .CompareScene { .. } | .CompareLight { .. } | .SceneReview { .. } | .ReviewFailed { .. } => .None,
+        .ApplyReview { .. } | .ReviewAck { .. } | .ReviewError { .. } | .ReviewAgain => .None
         .OpenScenes => {
             state.modal = .Scenes
             state.modal_cursor = 0
@@ -1813,6 +1822,9 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
             let had_lights: bool = state.desk.lights.len() > 0
             let incoming: u64 = desk.lights.len()
             if state.modal is .Compare {
+                // Keep the last comparison visible while disconnected,
+                // then obtain a new ticket even if the revision is unchanged.
+                if state.status is .Reconnecting { state.comparison.review = .None }
                 compare_snapshot(mut state, desk)
             }
             state.desk = desk
@@ -1843,6 +1855,9 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
                 state.status = .Connected
             }
             state.toast = "Connected to gafferd"
+            if state.modal is .Compare && state.comparison.apply is .Uncertain { .. } {
+                return compare_again(mut state)
+            }
             .Redraw
         },
         .Disconnected { reason } => {
@@ -1851,6 +1866,9 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
                 if state.modal is .Compare {
                     drop_comparison(mut state)
                     state.comparison.queued.clear()
+                    // The command worker owns its own socket and can still
+                    // return a definite answer after the subscription drops.
+                    if state.comparison.apply is .Confirm { .. } { state.comparison.apply = .Idle }
                 }
             }
             state.toast = reason

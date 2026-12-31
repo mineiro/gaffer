@@ -3,6 +3,7 @@ namespace gafferd
 test "PlanScene is read-only even with overdue writes, pending retries and protected config" {
     provide { std.sys.Host } {
         let s = ipc_live_state()
+        s.reviews.enabled = true
         s.world = two_world()
         let _ = s.world.link(["b", "a"])
         s.world.save_scene("Pair")
@@ -24,7 +25,7 @@ test "PlanScene is read-only even with overdue writes, pending retries and prote
         std.sys.write_text(s.cfg_path, "# untouched")?
         s.cfg_healthy = false
         let before = snapshot(s, true)
-        assert before.can_plan_scene
+        assert before.can_plan_scene && before.can_apply_review
         let jobs = std.sync.Channel.new<WorkerJob>(4)
         let reply = handle_request(mut s, 42, .PlanScene { name: "Pair" }, 2_000_000_000, jobs)
         assert jobs.try_recv().is_err()
@@ -33,7 +34,7 @@ test "PlanScene is read-only even with overdue writes, pending retries and prote
         let result = std.json.decode<gaffer.ipc.ResponseEnvelope>(json)?
         assert result.ok && result.id == 42
         let .SceneReview { review } = result.payload else { assert false; return }
-        assert review.matches(before, "Pair") && review.complete
+        assert review.matches(before, "Pair") && review.complete && !review.ticket.is_empty()
         assert review.before.is_empty() && review.after[0].reference == "b"
         assert review.after[0].offset_of("a") == .Some(-20)
         assert review.rows[0].link_changed && review.rows[0].targets() == "38% → 20%"

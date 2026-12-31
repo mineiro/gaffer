@@ -1924,7 +1924,7 @@ priv fn desk_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMode
     }
 }
 
-priv fn panel_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMode) {
+priv fn panel_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMode, live: bool) {
     v.row_keyed("panel_keys", width: .Fill, height: .fixed(14), gap: 2) { v =>
         v.col_keyed("panels", width: .Fill, height: .Fill) { v =>
             shortcuts(mut v, th, "s  SCENES", [
@@ -1946,7 +1946,7 @@ priv fn panel_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMod
             ])
         }
         v.col_keyed("compare", width: .Fill, height: .Fill) { v =>
-            shortcuts(mut v, th, "v  COMPARE · READ ONLY", [
+            shortcuts(mut v, th, if live { "v  COMPARE · a Apply, y confirm" } else { "v  COMPARE · READ ONLY" }, [
                 ("←→ or h/l", "Choose scene"),
                 ("↑↓ or j/k", "Select light"),
                 if preview.has_images() { ("w / , .", "Wipe / move split") } else { ("Esc", "Leave Compare") },
@@ -1991,7 +1991,7 @@ priv fn draw_help_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, vw
                 draw_btn(mut v, "close", "? / Esc Close", .CloseModal, false, th)
             }
             if vh >= 26 { v.spacer(.Fill, .fixed(1)) }
-            if panels { panel_shortcuts(mut v, th, state.preview) }
+            if panels { panel_shortcuts(mut v, th, state.preview, state.desk.can_apply_review) }
             else { desk_shortcuts(mut v, th, state.preview) }
         }
     }

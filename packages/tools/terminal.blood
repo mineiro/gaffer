@@ -3,7 +3,7 @@
 namespace gaffer.tools.e2e
 
 @derive(Copy)
-priv enum TerminalCase { Kitty, Rejected, Silent, Tmux, Monochrome, NoImages, NoColor }
+priv enum TerminalCase { Kitty, Rejected, Silent, Tmux, Monochrome, NoImages, NoColor, Apply }
 
 priv fn open_tui(r: Rig, test_case: TerminalCase) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
     let env = r.environment()
@@ -18,6 +18,7 @@ priv fn open_tui(r: Rig, test_case: TerminalCase) -> pty.Pty needs { pty.PtySys 
         env.push(("TERM", if test_case is .Monochrome { "dumb" } else { "xterm-256color" }))
         if test_case is .Tmux { env.push(("TMUX", "/private/session,1,0")) }
         if test_case is .NoColor { env.push(("NO_COLOR", "1")) }
+        if test_case is .Apply { args = ["--socket", r.socket.clone(), "--no-images"] }
         if test_case is .NoImages { args.push("--no-images") }
     }
     let cols = if test_case is .NoImages { 120u16 } else { 80u16 }
@@ -72,7 +73,7 @@ priv fn compare(mut p: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
     // A pasted block must not execute the live commands inside it.
     p.write_all("\x1b[200~BXi q\x1b[201~v")?
     let review = until(mut p, "\x1b8", 2)?
-    expect(review.contains("READ ONLY") && review.contains("Reported:"), "missing Compare status")?
+    expect(review.contains("COMPARE") && review.contains("Reported:"), "missing Compare status")?
     expect(review.count("a=T,") == 2 && review.contains("test-look"), "missing Compare images or scene")?
     p.write_all("\x1bOP\r BXi[ul")?
     let other = until(mut p, "\x1b8")?
@@ -107,6 +108,30 @@ priv fn run_tui(r: Rig, test_case: TerminalCase) needs { pty.PtySys, std.os.Libc
     defer { let _ = pty.Pty.kill_and_close(move p) }
     match test_case {
         .Kitty => compare(mut p)?
+        .Apply => {
+            let _ = until(mut p, "online 5/5")?
+            p.write_all("vm r")?
+            let _ = until(mut p, "a Apply B")?
+            // The confirmation must actually appear between activations.
+            p.write_all("ay")?
+            let _ = until(mut p, "y Apply live")?
+            p.write_all("\x1b[200~y\x1b[201~n")?
+            let _ = until(mut p, "a Apply B")?
+            p.write_all("a")?
+            let _ = until(mut p, "y Apply live")?
+            // Confirm was previously visible. A smaller viewport must
+            // invalidate it before accepting a key or a stale click.
+            p.resize(pty.WinSize { rows: 19, cols: 72, xpixel: 720, ypixel: 380 })?
+            let _ = until(mut p, "Esc Cancel")?
+            p.write_all("yn")?
+            let _ = until(mut p, "Discard")?
+            p.resize(pty.WinSize { rows: 20, cols: 72, xpixel: 720, ypixel: 400 })?
+            let _ = until(mut p, "a Apply B")?
+            p.write_all("a")?
+            let _ = until(mut p, "y Apply live")?
+            p.write_all("yy")?
+            let _ = until(mut p, "Applied B")?
+        }
         .Rejected => {
             // Even a terminal named "kitty" must actually accept the query.
             let id = probe_id(until(mut p, "\x1b[c")?)?
@@ -167,6 +192,13 @@ fn terminal(r: Rig) needs {
     run_tui(r, .Kitty)?
     expect(before == snapshot(r)?, "Compare changed the desk, history, scenes, settings, simulator counters or config")?
     passed("read-only TUI scene comparison, draft and fade with Kitty graphics")?
+    run_tui(r, .Apply)?
+    let after = snapshot(r)?
+    expect(after.states != before.states && after.links == before.links && after.output == before.output &&
+        after.config == before.config && after.options == before.options, "TUI Apply changed the wrong desk settings")?
+    let _ = r.cli(["back"])?
+    expect(snapshot(r)?.states == before.states, "one Undo did not restore the mix after TUI Apply")?
+    passed("TUI Apply confirmation, cancellation, paste, resize, repeated input and one-step undo")?
     for test_case in [TerminalCase.Rejected, .Silent, .Tmux, .Monochrome, .NoImages, .NoColor] { run_tui(r, test_case)? }
     passed("TUI graphics timeout, fallback notices and explicit opt-outs")?
 }

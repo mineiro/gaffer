@@ -86,7 +86,7 @@ fn mixed_drivers(bin: str, port: u16) needs {
     }
     expect(review.rows.any({ row => row.id == "SIMPANELA" && row.reported.is_none() &&
         row.targets() == "25% → 75%" }), "invalid projection for a write-only panel")?
-    let .Desk { desk } = peer.call(.ApplySceneOnline { name: "Pair" })? else {
+    let .Desk { desk } = peer.call(.ApplyReview { ticket: review.ticket })? else {
         fail Failure { message: "missing mixed scene snapshot" }
     }
     expect(desk.online_count == 2 && desk.group.reported.is_none(), "mixed group claimed a confirmed level")?

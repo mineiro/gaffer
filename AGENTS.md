@@ -9,7 +9,7 @@ The daemon owns discovery, hardware I/O, gangs, scenes, and dimmer physics once;
 | Path | Package | Caps | Responsibility |
 |------|---------|------|----------------|
 | `packages/core/` | `gaffer.core` | `[]` | Pure logic, **zero dependencies, zero I/O**: mired/Kelvin & HSV/RGB/Hex color math, 11-board Elgato accessory capability profiles, `LightState`/`StatePatch`, fixed unit/selector parsing, group aggregation, links/gangs, scenes, The Hand motion planner, settings & battery models, text sanitization |
-| `packages/ipc/` | `gaffer.ipc` | `[Env, Fs, Net, Clock, Process]` | Shared NDJSON Unix-domain socket protocol, DTOs (`DeskSnapshot`, `LightView`, 28 `Request` variants, `Event`), auto-start `Client`, live `Subscription` |
+| `packages/ipc/` | `gaffer.ipc` | `[Env, Fs, Net, Clock, Process]` | Shared NDJSON Unix-domain socket protocol, DTOs (`DeskSnapshot`, `LightView`, `Request`, `SceneReview`, `Event`), auto-start `Client`, live `Subscription` |
 | `packages/daemon/` | `gafferd` | `[Net, Fs, Env, Stdio, Clock, Random, Scheduler, Process]` + `ffi` | Single-owner `std.sys.Poll` daemon: pure-Blood HTTP/1.1 Elgato client, RFC 6762 mDNS browser (UTF-8 safe `\DDD` unescaping), 3-strike liveness + exponential push retries, non-destructive atomic TOML config, offloaded worker tasks, Unix IPC server, Linux D-Bus bridge |
 | `packages/cli/` | `gaffer.cli` | `[Env, Fs, Net, Stdio, Clock, Process]` | Scriptable CLI (`gaffer`): full CCT/HSV control, gang level/mode/alone, `info`, `settings`, `device`, `watch` (`--waybar`, `--sketchybar`, `--json`), `daemon`, `completions` |
 | `packages/tui/` | `gaffer.tui` | `[Env, Fs, Net, Stdio, Clock, Scheduler, Process]` + `ffi` | Full-screen interactive terminal lighting desk (`gaffer-tui`) built with `pkg/tui` |
@@ -35,6 +35,7 @@ The daemon owns discovery, hardware I/O, gangs, scenes, and dimmer physics once;
 - **3-strike offline hysteresis** on refresh errors avoids flapping on transient Wi-Fi hiccups; recovery automatically re-runs `GET /elgato/accessory-info`.
 - **Push retries** use exponential backoff (`250 ms`, `750 ms`, `2000 ms`) and cancel remaining fade flight steps on hard failure.
 - **Single-owner event loop (`std.sys.Poll`)**: the daemon owns `World` on one thread and offloads device I/O to worker tasks via channels + `Poller.waker()`. No lock-across-await deadlocks.
+- **Rehearsal**: `PlanScene` leaves devices, configuration and history untouched. Studio and Compare require separate confirmation of final B. `ApplyReview` consumes one daemon-issued ticket; after an uncertain reply use `CheckReview` only. Checking an unused ticket revokes it.
 - **Non-destructive config persistence**: `config.toml` saves atomically via `std.sys.Fs.write_atomic`. If an existing config file fails to parse on startup, `healthy = false` prevents routine saves from clobbering the user's file.
 
 ### Elgato Device Protocol (Control Center 1.9.2 Parity)
@@ -71,5 +72,5 @@ Requires **Blood `0.0.25`** and Clang 16+.
 - `blood run gaffer.tools.driver.main -- acme_panel` — create a protocol test from the binary driver example.
 - `make test-drivers` — run offline driver generator, capability and protocol tests.
 - `./build/release/gaffer-gui --demo-glow` — offline mixed-brand Studio. Test rotation, lighting and cache reuse with `blood test packages/gui/fixture_tests.blood`.
-- `make e2e` — runs 20 live end-to-end checks against `gaffer-sim`, a simulated binary panel and a Glow report peer (including mixed drivers, UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, undo, MCP, TUI PTY, and 3-strike offline recovery).
+- `make e2e` — runs 23 live end-to-end checks against `gaffer-sim`, a simulated binary panel and a Glow report peer (including mixed drivers, UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, Safe Apply, undo, MCP, TUI PTY, and 3-strike offline recovery).
 - `make DESTDIR=/tmp/root PREFIX=/usr install` — Linux staged install (`DESTDIR`-safe; `@BINDIR@` always substitutes `$(BINDIR)`).

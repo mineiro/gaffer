@@ -18,6 +18,7 @@ struct DriverDevice {
 }
 
 /// The shared capability DTO plus constraints and optional worker operations.
+@derive(Eq)
 struct DriverProfile {
     caps: gaffer.core.accessory.Capabilities,
     info: bool = false,

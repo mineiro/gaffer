@@ -6,6 +6,7 @@ struct Rehearsal {
     plan: Option<gaffer.ipc.SceneReview> = .None
     error: str = ""
     draft: gaffer.ipc.SceneDraft = gaffer.ipc.SceneDraft {}
+    apply: gaffer.ipc.ReviewApply = .Idle
     selected: str = ""
     scrubbing: bool = false
 }
@@ -44,6 +45,44 @@ fn end_rehearsal(mut s: AppState) {
     drop_review_requests(mut s)
 }
 
+fn activate_review(mut s: AppState, ticket: str, confirm: bool) {
+    if !(s.mode is .Live) || s.studio.rehearsal.scrubbing || !s.pending_cmds.is_empty() { return }
+    let .Some(r) = s.studio.rehearsal.plan else { return }
+    if !s.studio.rehearsal.draft.ready(r, s.desk, s.studio.rehearsal.name) { return }
+    if s.studio.rehearsal.apply.activate(r, ticket, confirm) {
+        queue(mut s, .ReviewCommit { ticket: ticket.clone(), check: false })
+    }
+}
+
+fn check_review(mut s: AppState) {
+    if !(s.mode is .Live) { return }
+    let .Uncertain { ticket } = s.studio.rehearsal.apply.clone() else { return }
+    if !s.desk.can_apply_review {
+        reject_review(mut s, "Apply unconfirmed · check the desk")
+        return
+    }
+    s.studio.rehearsal.apply = .Checking { ticket: ticket.clone() }
+    queue(mut s, .ReviewCommit { ticket, check: true })
+}
+
+fn reject_review(mut s: AppState, reason: str) {
+    s.studio.rehearsal.apply = .Rejected { reason: reason.clone() }
+    s.studio.rehearsal.plan = .None
+    drop_review_requests(mut s)
+}
+
+fn review_ack(mut s: AppState, ticket: str, move payload: gaffer.ipc.ResponsePayload) {
+    if !(s.studio.page is .Rehearsal) || !s.studio.rehearsal.apply.expects(ticket) { return }
+    let .Desk { desk } = move payload else {
+        s.studio.rehearsal.apply.interrupted()
+        return
+    }
+    let checked = s.studio.rehearsal.apply is .Checking { .. }
+    end_rehearsal(mut s)
+    studio_accept(mut s, move desk)
+    set_toast(mut s, if checked { "Desk confirmed the earlier Apply" } else { "Applied B to the desk · Undo available" }, .Ok)
+}
+
 fn drop_review_requests(mut s: AppState) {
     let i = s.pending_cmds.len()
     while i > 0 {
@@ -70,6 +109,7 @@ fn step_rehearsal(mut s: AppState, forward: bool) {
 fn rehearsal_input(mut s: AppState, msg: Msg) {
     if s.mode is .Offline { return }
     if msg is .RetryReview {
+        if s.studio.rehearsal.apply is .Rejected { .. } { s.studio.rehearsal.apply = .Idle }
         refresh_rehearsal(mut s)
         return
     }
@@ -128,6 +168,12 @@ priv fn review_focus(s: AppState, r: gaffer.ipc.SceneReview) -> u64 {
 }
 
 fn refresh_rehearsal(mut s: AppState) {
+    if s.studio.rehearsal.apply is .Confirm { .. } {
+        if s.studio.rehearsal.plan is .Some(r) && s.studio.rehearsal.draft.ready(r, s.desk, s.studio.rehearsal.name) { return }
+        reject_review(mut s, "Desk changed · review again")
+        return
+    }
+    if !(s.studio.rehearsal.apply is .Idle) { return }
     drop_review_requests(mut s)
     s.studio.rehearsal.scrubbing = false
     s.studio.rehearsal.error.clear()
@@ -193,7 +239,20 @@ priv fn review_header(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32) {
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 9.0,
         pad: ui.Insets { left: pad, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
         studio_text(mut v, "title", "Rehearsal", 16.0, ui.FACE_SEMIBOLD, p.ink)
-        tag_pill(mut v, "readonly", "Read only", p.accent_ink, p.accent_soft)
+        let apply = s.studio.rehearsal.apply
+        if apply is .Confirm { ticket } {
+            studio_line(mut v, "ask", apply.message(), 12.0, ui.FACE_MEDIUM, p.warn)
+            studio_button(mut v, p, "cancel", "Cancel", false, .EndRehearsal)
+            studio_button(mut v, p, "confirm", "Apply live", true, .ApplyReview { ticket: ticket.clone(), confirm: true })
+            return
+        }
+        if !(apply is .Idle) {
+            studio_line(mut v, "status", apply.message(), 12.0, ui.FACE_MEDIUM, p.warn)
+            if !apply.waiting() { studio_button(mut v, p, "done", "Exit", false, .EndRehearsal) }
+            return
+        }
+        let label = if s.mode is .Live && s.desk.can_apply_review { "Preview" } else { "Read only" }
+        tag_pill(mut v, "readonly", label, p.accent_ink, p.accent_soft)
         v.space()
         if s.mode is .Offline {
             studio_text(mut v, "offline", "Disconnected", 12.0, ui.FACE_MEDIUM, p.warn)
@@ -247,7 +306,7 @@ priv fn review_pair(s: AppState, mut v: ui.View<Msg>, p: Look, size: ui.Size, r:
                         else if !r.edits.is_empty() { "${r.name} · draft" } else { r.name.clone() }
                     studio_line(mut v, "name", label, 12.5, ui.FACE_MEDIUM, p.ink)
                     if saved && r.duration_ms > 0 {
-                        if s.mode is .Offline {
+                        if s.mode is .Offline || !(s.studio.rehearsal.apply is .Idle) {
                             studio_text(mut v, "paused", "Fade ${s.studio.rehearsal.draft.progress}%", 11.0, ui.FACE_MEDIUM, p.muted)
                         } else { review_scrub(s, mut v, p, size.w) }
                     }
@@ -345,7 +404,7 @@ priv fn review_table(s: AppState, mut v: ui.View<Msg>, p: Look, r: gaffer.ipc.Sc
                     review_cell(mut v, "output", row.targets(), detail, p.ink, p.muted)
                     if wide && !(s.mode is .Demo) { studio_line(mut v, "report", report, 12.0, ui.FACE_REGULAR, p.muted) }
                 })
-                if r.complete && !(s.mode is .Offline) {
+                if r.complete && !(s.mode is .Offline) && s.studio.rehearsal.apply is .Idle {
                     studio_click(mut v, "lamp_${i}", .DraftSelect { id: row.id.clone() })
                     v.describe_click_label("Inspect draft for ${row.name}")
                 }
@@ -368,12 +427,13 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
     let width = size.w * 2.0 + 12.0
     let inset = (v.width() - width) * 0.5
     let name = s.studio.rehearsal.name.clone()
+    let apply = s.studio.rehearsal.apply
     v.col("rehearsal", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(inset, 0.0),
         style: v.style(ui.Style { bg: .Some(p.deck) }) }, |mut v| {
         review_header(s, mut v, p, width)
         if s.studio.rehearsal.plan is .Some(r) {
             let draft = s.studio.rehearsal.draft
-            let editable = r.complete && !(s.mode is .Offline) && !r.rows.is_empty()
+            let editable = r.complete && !(s.mode is .Offline) && !r.rows.is_empty() && apply is .Idle
             review_pair(s, mut v, p, size, r)
             v.row("summary", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0 }, |mut v| {
                 studio_line(mut v, "counts", r.summary(), 12.0, ui.FACE_MEDIUM, p.ink)
@@ -392,6 +452,7 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
             let edited = !draft.edits.is_empty()
             let removed = !mix && !s.desk.scenes.contains(name)
             let note = if s.mode is .Offline { "Disconnected. Waiting for the desk…" }
+                else if apply is .Rejected { .. } { "Review the current desk with your draft before applying." }
                 else if !mix && name.is_empty() { "No scenes yet. Save a scene in Mixer to compare it here." }
                 else if removed && edited { "Scene removed. Reset B to choose another source." }
                 else if removed { "Scene removed. Choose another source." }
@@ -400,10 +461,12 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 else if s.desk.can_plan_scene { "Waiting for scene plan…" } else { "Saved values unavailable." }
             v.space()
             studio_text(mut v, "empty", note, 13.0, ui.FACE_REGULAR, p.muted, width)
-            if !removed && s.mode is .Live && !s.studio.rehearsal.error.is_empty() {
+            if apply is .Rejected { .. } && s.mode is .Live {
+                studio_button(mut v, p, "again", "Review again", true, .RetryReview)
+            } else if !removed && s.mode is .Live && !s.studio.rehearsal.error.is_empty() {
                 studio_button(mut v, p, "retry", "Retry", false, .RetryReview)
             }
-            if !mix && !edited && (removed || !s.studio.rehearsal.error.is_empty()) &&
+            if apply is .Idle && !mix && !edited && (removed || !s.studio.rehearsal.error.is_empty()) &&
                 (s.mode is .Demo || (s.mode is .Live && s.desk.can_plan_scene)) {
                 studio_button(mut v, p, "from_mix", "From mix", false, .DraftSource)
             }
@@ -411,11 +474,33 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
         }
         studio_rule(mut v, p, "foot_rule")
         v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 12.0 }, |mut v| {
+            if !(apply is .Idle) {
+                let note = if apply is .Confirm { .. } { "One undo step · keeps output controls and saved scenes · Esc to cancel" }
+                    else if s.mode is .Offline { "Disconnected · waiting to check Apply" }
+                    else if apply.waiting() { "Waiting for the daemon…" } else { "Draft retained" }
+                studio_line(mut v, "note", note, 11.5, ui.FACE_MEDIUM, p.muted)
+                if apply is .Uncertain { .. } && s.mode is .Live {
+                    studio_button(mut v, p, "check", "Check status", false, .CheckReview)
+                }
+                return
+            }
+            let draft = s.studio.rehearsal.draft
+            if s.mode is .Live && s.desk.can_apply_review && !draft.editing &&
+                s.studio.rehearsal.plan is .Some(r) && r.complete {
+                let block = r.apply_block()
+                let text = if !block.is_empty() { block.clone() } else if draft.progress != 100 { "Preview only · press = to see final B" }
+                    else if r.ticket.is_empty() { "Apply unavailable · preview only" }
+                    else { "Final B · uses live Hand settings · saved scenes stay unchanged" }
+                studio_line(mut v, "note", text, 11.5, ui.FACE_MEDIUM, p.muted)
+                if draft.ready(r, s.desk, name) && !s.studio.rehearsal.scrubbing {
+                    studio_button(mut v, p, "apply", "Apply B…", true, .ApplyReview { ticket: r.ticket.clone(), confirm: false })
+                }
+                return
+            }
             let message = if s.mode is .Offline { "Disconnected · last snapshot" }
                 else if s.studio.rehearsal.plan is .Some(r) && !r.complete { "Swatches only · saved link modes and offsets unavailable" }
                 else if s.mode is .Demo { "Demo · simulated output" } else { "Simulated output · no changes sent" }
             studio_line(mut v, "note", message, 11.5, ui.FACE_MEDIUM, if s.mode is .Offline { p.warn } else { p.muted })
-            let draft = s.studio.rehearsal.draft
             let keys = if s.mode is .Offline || !draft.edits.is_empty() || s.desk.scenes.is_empty() { "" }
                 else { "← →  Scene     " }
             if !(s.mode is .Offline) && s.studio.rehearsal.plan is .Some(plan) && plan.duration_ms > 0 {

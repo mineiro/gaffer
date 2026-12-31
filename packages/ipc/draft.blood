@@ -25,6 +25,64 @@ pub fn SceneDraft.accepts(d: SceneDraft, review: SceneReview, desk: DeskSnapshot
     review.complete && review.matches(desk, d.source(scene), d.edits)
 }
 
+/// Only the final, acknowledged B can be confirmed. A preview sample is
+/// never a target. Both activations must refer to the same daemon ticket.
+pub fn SceneDraft.ready(d: SceneDraft, r: SceneReview, desk: DeskSnapshot, scene: str) -> bool {
+    desk.can_plan_scene && desk.can_apply_review && !d.editing && d.progress == 100 &&
+        !r.ticket.is_empty() && d.accepts(r, desk, scene) && r.apply_block().is_empty()
+}
+
+@derive(Eq, Show)
+pub enum ReviewApply {
+    Idle
+    Confirm { pub ticket: str }
+    Sending { pub ticket: str }
+    Uncertain { pub ticket: str }
+    Checking { pub ticket: str }
+    Rejected { pub reason: str }
+}
+
+pub fn ReviewApply.waiting(a: ReviewApply) -> bool {
+    a is .Sending { .. } | .Checking { .. }
+}
+
+pub fn ReviewApply.expects(a: ReviewApply, key: str) -> bool {
+    match a {
+        .Sending { ticket } | .Checking { ticket } => ticket == key,
+        _ => false
+    }
+}
+
+pub fn ReviewApply.activate(mut a: ReviewApply, r: SceneReview, key: str, confirm: bool) -> bool {
+    if key.is_empty() || r.ticket != key { return false }
+    if !confirm && a is .Idle {
+        a = .Confirm { ticket: key.clone() }
+    } else if confirm && a is .Confirm { ticket } && ticket == key {
+        a = .Sending { ticket: key.clone() }
+        return true
+    }
+    false
+}
+
+pub fn ReviewApply.interrupted(mut a: ReviewApply) {
+    match a {
+        .Confirm { .. } => a = .Idle
+        .Sending { ticket } | .Checking { ticket } => a = .Uncertain { ticket: ticket.clone() }
+        _ => ()
+    }
+}
+
+pub fn ReviewApply.message(a: ReviewApply) -> str {
+    match a {
+        .Idle => ""
+        .Confirm { .. } => "Apply final B to the live desk?"
+        .Sending { .. } => "Applying B to the desk…"
+        .Checking { .. } => "Checking the last Apply…"
+        .Uncertain { .. } => "Apply unconfirmed · check the desk"
+        .Rejected { reason } => reason.clone()
+    }
+}
+
 pub fn SceneDraft.change(mut d: SceneDraft, review: SceneReview, id: str, change: DraftChange) -> bool {
     if !d.editing || !review.complete || review.edits != d.edits { return false }
     for row in review.rows {

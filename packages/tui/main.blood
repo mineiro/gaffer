@@ -22,7 +22,8 @@ Keys:
   c               Toggle CCT / HSV colour mode
   i               Identify lamp    B: blackout    X: reset output    u: back    r: rescan
   F1-F9           Instant cue recall on the live desk
-  v               Compare (read-only): ←/→ scene, ↑/↓ light, Esc discard and return
+  v               Compare: ←/→ scene, ↑/↓ light, Esc discard and return
+  a then y        Apply final B after review on a supported daemon. Esc cancels.
   w               In Compare, toggle a wipe. Move the split with comma and period.
   m, e, r, x      In Compare: switch mix/scene, edit B, review or retry, reset B
   Space, -/+      Draft power and brightness. [ ] temperature or hue, ; ' saturation
@@ -103,6 +104,8 @@ priv fn run_console(mut state: AppState, opts: CliOptions, socket_path: str) -> 
     std.sys.Env,
     std.sys.Net,
     std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Poll,
     std.tasks.Tasks,
 } {
     let config: tui.RunConfig = tui.RunConfig {

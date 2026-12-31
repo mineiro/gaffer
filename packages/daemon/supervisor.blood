@@ -95,6 +95,7 @@ fn enqueue_job(jobs: std.sync.Channel<WorkerJob>, move job: WorkerJob) {
 
 pub struct RuntimeState {
     pub world: World,
+    reviews: ReviewBook = ReviewBook {},
     pub tracker: Tracker,
     pub last_asked: Vec<(str, u64)>,
     pub last_broadcast_revision: u64,
@@ -167,7 +168,7 @@ priv fn make_config_snapshot(
     c
 }
 
-priv fn persist_config(mut s: RuntimeState) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+fn persist_config(mut s: RuntimeState) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if s.cfg_path.is_empty() {
         return true
     }
@@ -754,7 +755,9 @@ fn err_result(id: u64, move message: str) -> HandlerResult {
 }
 
 fn snapshot(s: RuntimeState, include_hidden: bool) -> gaffer.ipc.DeskSnapshot {
-    s.world.to_desk_snapshot(s.version, s.build_id, s.pid, include_hidden)
+    let desk = s.world.to_desk_snapshot(s.version, s.build_id, s.pid, include_hidden)
+    desk.can_apply_review = s.reviews.enabled
+    desk
 }
 
 fn version_payload(s: RuntimeState) -> gaffer.ipc.ResponsePayload {
@@ -783,12 +786,18 @@ fn history_result(
     now_ns: u64,
     jobs: std.sync.Channel<WorkerJob>
 ) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio } {
+    let reviewed = s.world.reviewed_history(redo)
+    if reviewed == .Some(false) { return err_result(id, "Check linked lights and availability before undo or redo") }
+    let previous: Option<World> = if reviewed.is_some() { .Some(s.world.clone()) } else { .None }
     let links = s.world.links.clone()
     let entry = if redo { s.world.redo(now_ns) } else { s.world.back(now_ns) }
     let moved = entry.is_some()
     if move entry is .Some(changes) {
+        if links != s.world.links && !persist_config(mut s) && move previous is .Some(old) {
+            s.world = old
+            return err_result(id, "History unchanged · could not save links")
+        }
         plan_moves(mut s, ids_of(changes), now_ns, true, jobs)
-        if links != s.world.links { save_config(mut s) }
     }
     ok_result(id, gaffer.ipc.ResponsePayload.BackResult { moved, desk: snapshot(s, true) })
 }
@@ -799,7 +808,7 @@ fn handle_request(
     move req: gaffer.ipc.Request,
     now_ns: u64,
     jobs: std.sync.Channel<WorkerJob>
-) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio } {
+) -> HandlerResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let online_only = req is .ApplySceneOnline { .. }
     match move req {
         .Ping => ok_result(id, gaffer.ipc.ResponsePayload.Pong),
@@ -809,9 +818,14 @@ fn handle_request(
             ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
         },
         .PlanScene { name, edits } => match s.world.plan_scene(s.pid, name, edits) {
-            .Ok(review) => ok_result(id, .SceneReview { review }),
+            .Ok(review) => {
+                s.reviews.issue(s.world, mut review, now_ns)
+                ok_result(id, .SceneReview { review })
+            },
             .Err(reason) => err_result(id, reason)
         },
+        .ApplyReview { ticket } => reviewed_request(mut s, id, ticket, false, now_ns, jobs),
+        .CheckReview { ticket } => reviewed_request(mut s, id, ticket, true, now_ns, jobs),
         .GetLight { selector } => {
             match first_selected(s, selector) {
                 .Some(lid) => {
@@ -1353,6 +1367,7 @@ priv fn service_conn(
     now_ns: u64,
     jobs: std.sync.Channel<WorkerJob>
 ) -> bool needs {
+    std.sys.Random,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Fs,
@@ -1489,6 +1504,7 @@ fn run_loop(
     jobs: std.sync.Channel<WorkerJob>,
     results: std.sync.Channel<WorkerReply>
 ) -> u8 needs {
+    std.sys.Random,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -1514,6 +1530,7 @@ fn run_loop(
         }
         let now_ns = std.sys.Clock.now()
 
+        s.reviews.expire(now_ns)
         // mDNS expiry
         if mdns_rt.is_enabled() {
             match mdns_rt.next_expiry_ns() {
@@ -1641,6 +1658,7 @@ fn run_loop(
 /// Test harness used by the live Unix IPC round-trip test: runs only the
 /// event loop (no mDNS, no workers) on a listener the caller already bound.
 priv fn run_test_ipc_loop(listener_raw: i32, cfg_path: str) -> u8 needs {
+    std.sys.Random,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -1690,6 +1708,7 @@ priv fn run_test_ipc_loop(listener_raw: i32, cfg_path: str) -> u8 needs {
 
 pub fn run_main() -> u8 needs {
     GlowHid,
+    std.sys.Random,
     std.sys.Stdio,
     std.sys.Env,
     std.sys.Net,
@@ -1707,6 +1726,7 @@ pub fn run_main() -> u8 needs {
 
 pub fn run_daemon(args_vec: Vec<str>) -> u8 needs {
     GlowHid,
+    std.sys.Random,
     std.sys.Stdio,
     std.sys.Env,
     std.sys.Net,
@@ -1833,6 +1853,7 @@ pub fn run_daemon(args_vec: Vec<str>) -> u8 needs {
     let pid = std.sys.Process.pid().to_i32()
     let state = RuntimeState {
         world: world,
+        reviews: ReviewBook { enabled: true },
         tracker: tracker,
         last_asked: Vec.new<(str, u64)>(),
         last_broadcast_revision: 0u64,

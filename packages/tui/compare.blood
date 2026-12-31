@@ -14,6 +14,7 @@ pub struct Comparison {
     pending: Option<gaffer.ipc.SceneReview> = .None,
     queued: Vec<(str, gaffer.ipc.DraftChange)> = [],
     pub draft: gaffer.ipc.SceneDraft = gaffer.ipc.SceneDraft {},
+    apply: gaffer.ipc.ReviewApply = .Idle,
     pub error: str = ""
 }
 
@@ -44,6 +45,12 @@ priv fn drop_comparison(mut state: AppState) {
 }
 
 fn request_comparison(mut state: AppState) {
+    if state.comparison.apply is .Confirm { .. } {
+        if comparison_ready(state) { return }
+        reject_compare(mut state, "Desk changed · review again")
+        return
+    }
+    if !(state.comparison.apply is .Idle) { return }
     let draft = state.comparison.draft.clone()
     let name = draft.source(state.comparison.scene)
     if state.desk.can_plan_scene && state.comparison.review is .Some(r) &&
@@ -70,7 +77,7 @@ priv fn plan_edit(mut state: AppState) {
 }
 
 fn accept_comparison(mut state: AppState, review: gaffer.ipc.SceneReview) -> tui.Action {
-    if !(state.status is .Connected) || !state.desk.can_plan_scene ||
+    if !(state.comparison.apply is .Idle) || !(state.status is .Connected) || !state.desk.can_plan_scene ||
         !state.comparison.draft.accepts(review, state.desk, state.comparison.scene) { return .None }
     state.comparison.review = .Some(review.clone())
     state.comparison.pending = .None
@@ -163,6 +170,11 @@ fn open_compare(mut state: AppState) -> tui.Action {
 }
 
 fn close_compare(mut state: AppState) -> tui.Action {
+    if state.comparison.apply.waiting() { return .None }
+    if state.comparison.apply is .Confirm { .. } {
+        state.comparison.apply = .Idle
+        return .Redraw
+    }
     drop_comparison(mut state)
     state.modal = .None
     if state.comparison.return_scene is .Some(name) {
@@ -173,6 +185,66 @@ fn close_compare(mut state: AppState) -> tui.Action {
         }
     }
     state.comparison = Comparison {}
+    .Redraw
+}
+
+fn comparison_ready(state: AppState) -> bool {
+    let c = state.comparison
+    if !(state.status is .Connected) || c.pending.is_some() || !c.queued.is_empty() || !c.error.is_empty() { return false }
+    let .Some(r) = c.review else { return false }
+    c.draft.ready(r, state.desk, c.scene)
+}
+
+fn apply_compare(mut state: AppState, ticket: str, confirm: bool) -> tui.Action {
+    if !comparison_ready(state) || !state.pending_cmds.is_empty() { return .None }
+    let .Some(r) = state.comparison.review else { return .None }
+    if state.comparison.apply.activate(r, ticket, confirm) {
+        state.pending_cmds.push(.ApplyReview { ticket: ticket.clone() })
+    }
+    .Redraw
+}
+
+fn reject_compare(mut state: AppState, reason: str) {
+    state.comparison.apply = .Rejected { reason: reason.clone() }
+    state.comparison.review = .None
+    drop_comparison(mut state)
+}
+
+fn compare_again(mut state: AppState) -> tui.Action {
+    if !(state.status is .Connected) { return .None }
+    if state.comparison.apply is .Uncertain { ticket } {
+        let key = ticket.clone()
+        if state.desk.can_apply_review {
+            state.comparison.apply = .Checking { ticket: key.clone() }
+            state.pending_cmds.push(.CheckReview { ticket: key })
+        } else { reject_compare(mut state, "Apply unconfirmed · check the desk") }
+    } else if state.comparison.apply is .Rejected { .. } {
+        state.comparison.apply = .Idle
+        request_comparison(mut state)
+    }
+    .Redraw
+}
+
+fn compare_error(mut state: AppState, ticket: str, reason: str, uncertain: bool) -> tui.Action {
+    if !state.comparison.apply.expects(ticket) { return .None }
+    if !uncertain { reject_compare(mut state, reason); return .Redraw }
+    let first = state.comparison.apply is .Sending { .. }
+    state.comparison.apply.interrupted()
+    if first && state.status is .Connected { return compare_again(mut state) }
+    .Redraw
+}
+
+fn compare_ack(mut state: AppState, ticket: str, desk: gaffer.ipc.DeskSnapshot) -> tui.Action {
+    if !state.comparison.apply.expects(ticket) { return .None }
+    let checked = state.comparison.apply is .Checking { .. }
+    state.comparison.apply = .Idle
+    state.comparison.return_scene = .None
+    let _ = close_compare(mut state)
+    if state.status is .Connected && desk.pid == state.desk.pid {
+        let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    }
+    state.toast = if checked { "Desk confirmed the earlier Apply" } else { "Applied B to the desk · u Undo" }
+    state.toast_error = false
     .Redraw
 }
 
@@ -290,6 +362,18 @@ fn compare_key(mut state: AppState, code: u32, mods: u8) -> tui.Action {
     if code == 'q' || code == 'Q' {
         state.quit = true
         return .Quit
+    }
+    if state.comparison.apply is .Confirm { ticket } {
+        if code == 'y' && mods == 0 { return apply_compare(mut state, ticket.clone(), true) }
+        if code == 'n' { return close_compare(mut state) }
+        return .None
+    }
+    if !(state.comparison.apply is .Idle) {
+        if code == 'r' { return compare_again(mut state) }
+        return .None
+    }
+    if code == 'a' && mods == 0 && state.comparison.review is .Some(r) {
+        return apply_compare(mut state, r.ticket.clone(), false)
     }
     if code == terminal.KEY_LEFT || code == 'h' { return step_scene(mut state, -1) }
     if code == terminal.KEY_RIGHT || code == 'l' { return step_scene(mut state, 1) }

@@ -319,6 +319,16 @@ pub struct StaticDevice {
 pub enum DeskMove {
     Scene { pub scene: gaffer.core.scene.Scene }
     Output { pub scale: u8, pub solo: str, pub blackout: bool }
+    Reviewed { pub look: ReviewedMove }
+}
+
+/// Scenes store a gang's lead and offsets. Undo needs the exact per-lamp
+/// values, including clipped levels and different colors within a gang.
+pub struct ReviewedMove {
+    members: Vec<str> = [],
+    values: Vec<(str, gaffer.core.state.LightState)> = [],
+    from: Vec<gaffer.core.link.Link> = [],
+    links: Option<Vec<gaffer.core.link.Link>> = .None
 }
 
 /// Every light gaffer currently knows about, plus user intent.
@@ -1268,12 +1278,101 @@ pub fn World.redo(mut w: World, now_ns: u64) -> Option<Vec<(str, Changed)>> {
     travel(mut w, true, now_ns)
 }
 
+priv fn touches(link: gaffer.core.link.Link, members: Vec<str>) -> bool {
+    for m in link.offsets { if members.contains(m.id) { return true } }
+    false
+}
+
+// A separate gang may have been formed since the review or since Apply.
+// Never overwrite that edit, or split a new gang spanning the two sets.
+fn ReviewedMove.compatible(look: ReviewedMove, w: World) -> bool {
+    for id in look.members {
+        let .Some(i) = w.find(id) else { return false }
+        if !w.lights[i].online() || w.lights[i].hidden || w.lights[i].route_revision.is_none() { return false }
+    }
+    for link in look.from {
+        if touches(link, look.members) && !w.links.contains(link) { return false }
+    }
+    for link in w.links {
+        if touches(link, look.members) && !look.from.contains(link) { return false }
+    }
+    true
+}
+
+priv fn World.install_review(mut w: World, move look: ReviewedMove, now_ns: u64) -> (DeskMove, Vec<(str, Changed)>) {
+    let before = ReviewedMove { members: look.members.clone() }
+    if move look.links is .Some(links) {
+        before.links = .Some(w.links.clone())
+        if w.links == look.from { w.links = links }
+        else {
+            let merged: Vec<gaffer.core.link.Link> = []
+            for link in w.links { if !touches(link, look.members) { merged.push(link.clone()) } }
+            for link in links { if touches(link, look.members) { merged.push(link.clone()) } }
+            w.links = merged
+        }
+    }
+    // The inverse starts at the actual merged topology. Using the
+    // original preview here can resurrect unrelated links on undo.
+    before.from = w.links.clone()
+    let warm = w.options.tungsten
+    let changes: Vec<(str, Changed)> = []
+    for pair in look.values {
+        let .Some(i) = w.find(pair.0) else { continue }
+        if w.lights[i].desired == pair.1 { continue }
+        before.values.push((pair.0.clone(), w.lights[i].desired))
+        if set_light_desired(mut w, i, pair.1, now_ns, warm) is .Some(change) {
+            changes.push((pair.0.clone(), change))
+        }
+    }
+    w.last_scene = .None
+    w.last_scene_revision = 0
+    w.bump()
+    (.Reviewed { look: before }, changes)
+}
+
+/// A reviewed cue has a history boundary on both sides, even if the
+/// preceding or following fader gesture is inside the burst interval.
+fn World.commit_review(mut w: World, move look: ReviewedMove, name: str, now_ns: u64) -> Vec<(str, Changed)> {
+    let (before, changes) = w.install_review(move look, now_ns)
+    push_move(mut w.history, move before)
+    w.redo_history.clear()
+    w.last_move_ns = .None
+    w.last_scale_ns = .None
+    if !name.is_empty() {
+        w.last_scene = .Some(name.clone())
+        w.last_scene_revision = w.revision
+    }
+    changes
+}
+
+fn World.reviewed_history(w: World, redo: bool) -> Option<bool> {
+    let stack = if redo { w.redo_history } else { w.history }
+    if stack.is_empty() { return .None }
+    let .Reviewed { look } = stack[stack.len() - 1] else { return .None }
+    .Some(look.compatible(w))
+}
+
 priv fn travel(mut w: World, redo: bool, now_ns: u64) -> Option<Vec<(str, Changed)>> {
+    if w.reviewed_history(redo) == .Some(false) { return .None }
     let next = if redo { w.redo_history.try_pop() } else { w.history.try_pop() }
     let .Some(entry) = move next else { return .None }
-    let current: DeskMove = if entry is .Output { .. } {
-        output_move(w)
-    } else { .Scene { scene: w.capture_scene() } }
+    let (current, changes) = match move entry {
+        .Reviewed { look } => w.install_review(move look, now_ns)
+        .Output { scale, solo, blackout } => {
+            let before = output_move(w)
+            restore_output(mut w, scale, solo, blackout, now_ns)
+            (before, Vec.new<(str, Changed)>())
+        }
+        .Scene { scene } => {
+            let before = DeskMove.Scene { scene: w.capture_scene() }
+            w.last_scene = .None
+            w.last_scene_revision = 0u64
+            let plan = scene_plan(w, scene, false)
+            let changes = restore_plan(mut w, move plan, now_ns)
+            w.bump()
+            (before, changes)
+        }
+    }
     if redo {
         push_move(mut w.history, move current)
     } else {
@@ -1281,20 +1380,7 @@ priv fn travel(mut w: World, redo: bool, now_ns: u64) -> Option<Vec<(str, Change
     }
     w.last_move_ns = .None
     w.last_scale_ns = .None
-    match move entry {
-        .Output { scale, solo, blackout } => {
-            restore_output(mut w, scale, solo, blackout, now_ns)
-            .Some([])
-        }
-        .Scene { scene } => {
-            w.last_scene = .None
-            w.last_scene_revision = 0u64
-            let plan = scene_plan(w, scene, false)
-            let changes = restore_plan(mut w, move plan, now_ns)
-            w.bump()
-            .Some(changes)
-        }
-    }
+    .Some(changes)
 }
 
 fn follows(followed: [str], id: str) -> bool {

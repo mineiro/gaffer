@@ -45,7 +45,7 @@ an anonymized device reply, or start with one offline protocol test.
 |--------|---------|------|
 | `gafferd` | `packages/daemon` | Single-owner `Poll` daemon: RFC 6762 mDNS, HTTP/1.1 Elgato client, 3-strike liveness, push retry/backoff, atomic non-clobbering TOML config, Unix IPC + Linux D-Bus |
 | `gaffer` | `packages/cli` | Scriptable CLI (`list`, `set`, `on`/`off`/`toggle`, `info`, `settings`, `link`, `unlink`, `scene`, `back`, `output`, `option`, `device`, `watch`, `daemon`, `completions`) |
-| `gaffer-tui` | `packages/tui` | Full-screen terminal desk (`pkg/tui`) with a live mixer, pixel previews and read-only scene comparison |
+| `gaffer-tui` | `packages/tui` | Full-screen terminal desk (`pkg/tui`) with a live mixer, pixel previews and scene rehearsal |
 | `gaffer-gui` | `packages/gui` | Native GPU app (`pkg/ui` + `pkg/ui/app` + `pkg/ui/kit`) — Metal on macOS, Vulkan/wgpu on Linux |
 | `gaffer-mcp` | `packages/mcp` | Stdio MCP server (`pkg/mcp` + `pkg/mcp/stdio`) with 23 strict-schema tools, 3 resources (`gaffer://desk`, `gaffer://scenes`, `gaffer://options`), and prompts |
 | `gaffer-sim` | `packages/sim` | Cross-platform 5-accessory Elgato HTTP + mDNS simulator with fault/offline/battery injection for hardware-free testing |
@@ -95,7 +95,7 @@ scripts/check                              # fetch, typecheck, lint, run tests &
 scripts/audit.sh                           # gitleaks, shellcheck, actionlint & zizmor
 make test-drivers                          # offline device profiles and protocol samples
 make build                                 # builds all 6 binaries into build/release/
-make e2e                                   # builds all clients and runs 20 live simulator checks
+make e2e                                   # builds all clients and runs 23 live simulator checks
 ```
 
 ### macOS
@@ -164,12 +164,17 @@ Press **V** in Studio or choose **Rehearse** beside a saved scene. **A** follows
 2. Select a fixture or choose **Edit B** (**E**) to change power, brightness, white temperature, or an HSV strip’s hue and saturation. Linked lights move together using B’s offsets.
 3. Drag **Fade** to preview a timed transition. **0–9** samples 0–90% and **=** returns to the end. The pictures simulate a simultaneous fade with soft switching, independent of your live timing preferences. The table always shows the final settings and output.
 4. Choose **Review** to return to the final comparison. **Reset B** clears edits and unlocks scene selection. **Esc** discards the private draft and exits.
+5. On a live desk, choose **Apply B…** at 100% and then **Apply live**. **Esc** at the confirmation returns to the comparison with your edits intact. The demo stays in preview.
 
-**Rehearsal has no live Apply.** The daemon calculates the preview for your window or terminal without saving the draft or sharing it with other clients. Reviewing sends no device commands and leaves scenes, output controls, undo history and configuration untouched. Other clients can still change the live desk.
+**Until you confirm**, reviewing and editing send no device commands and leave scenes, output controls, history and configuration untouched. Drafts are private to each window or terminal. Other clients can still change the desk.
+
+**Apply** commits the final settings and links in one undoable move. It keeps Master, Solo, Blackout and saved scenes intact. Live motion follows the desk’s Hand settings. An acknowledgement means the daemon accepted the move; individual devices still respond independently. Check **Last report** for hardware feedback.
 
 The output columns account for Master, Solo, Blackout, Tungsten and device limits. A missing, hidden or offline member blocks changes across the affected current and proposed links. The preview holds those groups at A and still shows changes to independent lights. **Last report** is hardware feedback; **Unconfirmed** means the device is reachable without a reading.
 
-The new daemon advertises `can_plan_scene` on IPC v2. Older daemons support **Swatches only** comparison when previews are available. They lack saved link modes, references and offsets, so draft editing and fade scrubbing are unavailable.
+If any light needed for B is unavailable, the whole Apply is blocked. Reconnect or unhide the light, or start a mix draft that leaves its group untouched. If the desk changes during confirmation or the review expires after two minutes, **Review again** keeps your edits. If the connection drops after confirmation, Gaffer checks the receipt without resending Apply. If you see **Apply unconfirmed**, inspect the live desk before deciding whether to apply again.
+
+IPC v2 advertises `can_plan_scene` and `can_apply_review` separately. A planning-only daemon can preview drafts. Older daemons offer **Swatches only** comparison without link modes, references, offsets, editing or scrubbing. The daemon keeps up to 32 pending reviews and 32 successful receipts in memory. Restarting the daemon clears both.
 
 ### Shared output and upgrades
 
@@ -212,7 +217,7 @@ Press **?** or click **Shortcuts** (**Help** on smaller terminals). **Tab** or *
 
 Press **v** on the desk or **Tab** in Scenes to open **Compare**. Use **←/→** to browse scenes and **↑/↓** to inspect lights. Press **w** for a wipe, then **`,`** and **`.`** to move the divider. **Esc** discards any draft and returns to where you started. On the live desk, **F1–F9 recall scenes immediately**.
 
-Compare uses the same read-only [Rehearsal](#rehearsal-unreleased) plan as Studio. **Mix** and **Saved** or **Draft** show underlying settings. **Targets** shows final projected output. **Reported** shows the last hardware response.
+Compare uses the same [Rehearsal](#rehearsal-unreleased) plan and confirmation rules as Studio. **Mix** and **Saved** or **Draft** show underlying settings. **Targets** shows final projected output. **Reported** shows the last hardware response.
 
 | In Compare | Action |
 |---|---|
@@ -222,6 +227,8 @@ Compare uses the same read-only [Rehearsal](#rehearsal-unreleased) plan as Studi
 | **[** / **]**, **;** / **'** | Adjust white by 100 K or hue by 10°; adjust HSV saturation by 5 points. |
 | **0–9**, **=** | Scrub a timed fade or jump to the end. |
 | **x** | Reset B to its source. |
+| **a**, then **y** | At the end of the preview, open Apply and confirm after the prompt appears. **Esc** cancels. |
+| **r** after an error | Check an uncertain Apply or request a fresh review. |
 
 For high-resolution previews in the Inspector and Compare, run `gaffer-tui` directly in Ghostty or Kitty. Gaffer asks the terminal to confirm Kitty graphics support while the desk opens. If the terminal declines or doesn’t answer within one second, Compare uses colored cells. Gaffer also uses cells inside tmux, GNU Screen and Zellij. Monochrome terminals show the numbers only.
 

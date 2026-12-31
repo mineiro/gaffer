@@ -39,7 +39,41 @@ pub struct SceneReview {
     pub after: Vec<gaffer.core.link.Link>,
     pub complete: bool,
     pub edits: Vec<SceneEdit> = [],
-    pub duration_ms: u32 = 0
+    pub duration_ms: u32 = 0,
+    // Empty for local previews, older daemons, blocked and unchanged looks.
+    pub ticket: str = ""
+}
+
+// Hand-edited config can put a light in two groups, or give it an
+// offset that overflows when converting 0–100% faders to gang levels.
+// Keep those settings inspectable without installing an unsafe link.
+priv fn safe_membership(links: [gaffer.core.link.Link], id: str) -> bool {
+    let found = false
+    for link in links {
+        let .Some(offset) = link.offset_of(id) else { continue }
+        if found || offset < 100 - std.i32.MAX || offset > std.i32.MAX - 100 { return false }
+        found = true
+    }
+    true
+}
+
+/// Fail the whole look if even one saved setting or changed link is
+/// unavailable. Offline lamps outside the proposed move can stay offline.
+pub fn SceneReview.apply_block(r: SceneReview) -> str {
+    if !r.complete { return "Incomplete review" }
+    let changed = false
+    for row in r.rows {
+        if row.saved.is_none() && !row.link_changed { continue }
+        if row.blocked || !row.online || row.hidden || row.mix.is_none() ||
+            (row.saved.is_some() && row.target.is_none()) {
+            return "Apply blocked · check unavailable lights"
+        }
+        if !safe_membership(r.before, row.id) || !safe_membership(r.after, row.id) {
+            return "Apply blocked · check link settings"
+        }
+        if row.differs() { changed = true }
+    }
+    if changed { "" } else { "No changes to apply" }
 }
 
 pub fn SceneReview.matches(r: SceneReview, desk: DeskSnapshot, name: str, edits: [SceneEdit] = []) -> bool {
@@ -48,11 +82,20 @@ pub fn SceneReview.matches(r: SceneReview, desk: DeskSnapshot, name: str, edits:
 }
 
 pub fn ReviewRow.differs(r: ReviewRow) -> bool {
-    if !r.online || r.blocked { return false }
-    if r.link_changed { return true }
+    r.online && !r.blocked && (r.link_changed || r.setting_changed())
+}
+
+/// A different Kelvin spelling of the same mired or an inactive color
+/// field alone shouldn't schedule a write. Tungsten can put two otherwise
+/// equivalent whites on opposite sides of a hardware step.
+pub fn ReviewRow.setting_changed(r: ReviewRow) -> bool {
     let .Some(a) = r.mix else { return false }
     let .Some(b) = r.saved else { return false }
-    !gaffer.core.hand.same_setting(a, b)
+    if !gaffer.core.hand.same_setting(a, b) { return true }
+    if r.current is .Some(from) && r.target is .Some(to) {
+        return !gaffer.core.hand.same_setting(from, to)
+    }
+    false
 }
 
 pub fn ReviewRow.issue(r: ReviewRow) -> str {
@@ -356,7 +399,7 @@ pub fn ReviewDesk.plan(
         let id = lamp.id.clone()
         let raw = wanted.get_cloned_str(id)
         let saved: Option<gaffer.core.state.LightState> = match raw {
-            .Some(st) => Option.Some(lamp.temperature.limit(st, lamp.color)),
+            .Some(st) => Option.Some(display_state(lamp, st)),
             .None => .None
         }
         let link_changed = different_link(r, id)

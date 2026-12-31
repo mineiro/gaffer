@@ -142,6 +142,15 @@ fn glow_desk(bin: str, port: u16) needs {
     expect(review.rows.any({ row => row.glow && row.targets() == "89 lm → 20 lm" && row.limited }),
         "invalid Glow draft limits or masked level")?
     expect(!std.json.encode(review).contains(path), "Glow review exposed its private route")?
+    let _ = peer.call(.ApplyReview { ticket: review.ticket })?
+    lamp.receive(listener, Glow { lumens: 20, ..mix })?
+    let minimum = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 0, 6500)))?
+    expect(minimum.state.brightness == 0 && minimum.state.kelvin == 6500, "Glow Apply missed reviewed limits")?
+    expect_output(rig, "Key Light Left", true, 30)?
+    let _ = peer.call(.Back)?
+    lamp.receive(listener, Glow { lumens: 89, ..mix })?
+    let _ = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 30, 6500)))?
+    passed("reviewed Glow minimum and white limit under Master, with undo")?
     let _ = peer.call(.SetBlackout { on: true })?
     lamp.receive(listener, Glow { on: false, ..mix })?
     expect_output(rig, "Key Light Left", false, 60)?
