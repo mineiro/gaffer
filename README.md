@@ -74,11 +74,12 @@ brew install --cask mineiro/tap/gaffer-app # Signed, notarized universal Gaffer.
 Preview:
 
 ```sh
+brew trust --formula mineiro/tap/gaffer-preview  # Homebrew 7: once before using the alias
 brew install mineiro/tap/gaffer@preview
 brew install --cask mineiro/tap/gaffer-app@preview  # macOS 15+
 ```
 
-`gaffer@preview` is an alias. Homebrew lists the installed formula and service as `gaffer-preview`.
+`gaffer@preview` is an alias. Homebrew 7 requires explicit trust for the underlying formula when using an alias. For a one-command CLI install, use `brew install mineiro/tap/gaffer-preview` directly. Both spellings install the same `gaffer-preview` formula and service. The app cask works on its own.
 
 ### Nix
 
