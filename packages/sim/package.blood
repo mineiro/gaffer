@@ -1,6 +1,6 @@
 Package {
     name: "gaffer.sim"
-    version: "0.3.0"
+    version: "0.4.0-rc.1"
     entry: "gaffer.sim.main"
     caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
     test_caps: [.Net, .Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
