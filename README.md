@@ -95,7 +95,7 @@ scripts/check                              # fetch, typecheck, lint, run tests &
 scripts/audit.sh                           # gitleaks, shellcheck, actionlint & zizmor
 make test-drivers                          # offline device profiles and protocol samples
 make build                                 # builds all 6 binaries into build/release/
-make e2e                                   # builds all clients and runs 23 live simulator checks
+make e2e                                   # builds all clients and runs 24 live simulator checks
 ```
 
 ### macOS
@@ -162,19 +162,24 @@ Press **V** in Studio or choose **Rehearse** beside a saved scene. **A** follows
 
 1. Browse scenes with **←/→** or choose **From mix** (**M**). With no saved scenes, B starts from the mix automatically. In a mix draft, lights you leave untouched keep following A.
 2. Select a fixture or choose **Edit B** (**E**) to change power, brightness, white temperature, or an HSV strip’s hue and saturation. Linked lights move together using B’s offsets.
-3. Drag **Fade** to preview a timed transition. **0–9** samples 0–90% and **=** returns to the end. The pictures simulate a simultaneous fade with soft switching, independent of your live timing preferences. The table always shows the final settings and output.
-4. Choose **Review** to return to the final comparison. **Reset B** clears edits and unlocks scene selection. **Esc** discards the private draft and exits.
-5. On a live desk, choose **Apply B…** at 100% and then **Apply live**. **Esc** at the confirmation returns to the comparison with your edits intact. The demo stays in preview.
+3. Choose a **Transition**. **Hand** follows the desk’s motion settings. Click it or press **T** to cycle through **800 ms**, **2 s**, **5 s**, **Cut** and back to **Hand**. For a fixed fade, choose **Smooth**, **Linear** or **Ease out** with **C**, and **Together** or **In turn** with **S**.
+4. Drag **Fade** to scrub a timed move. **0–9** samples 0–90% and **=** returns to the end. The clock includes any stagger. The table always shows the final settings and output.
+5. Choose **Review** to return to the final comparison. **Reset B** clears edits and timing and unlocks scene selection. **Esc** discards the private draft and exits.
+6. On a live desk, choose **Apply B…** at 100% and then **Apply live**. **Esc** at the confirmation returns to the comparison with your edits intact. The demo stays in preview.
 
 **Until you confirm**, reviewing and editing send no device commands and leave scenes, output controls, history and configuration untouched. Drafts are private to each window or terminal. Other clients can still change the desk.
 
-**Apply** commits the final settings and links in one undoable move. It keeps Master, Solo, Blackout and saved scenes intact. Live motion follows the desk’s Hand settings. An acknowledgement means the daemon accepted the move; individual devices still respond independently. Check **Last report** for hardware feedback.
+**Apply** commits the final settings and links in one undoable move. It keeps Master, Solo, Blackout, Hand settings and saved scenes intact. An acknowledgement means the daemon accepted the move; individual devices still respond independently. Check **Last report** for hardware feedback.
+
+**Timing applies once.** A custom fade schedules the steps you reviewed. **In turn** starts rising instruments first, spacing starts by 180 ms. Linked lights move together. The duration is per instrument; the clock shows the total including stagger. If a light is still moving when you confirm a custom fade, let it settle and review again. **Cut** sends the final output directly. Undo and redo use the desk’s normal Hand settings.
+
+A write-only light without a known starting level goes straight to B on its first move. Network delays and firmware smoothing can affect what you see on the lamps. After a failed write, the daemon retries the final target directly. A daemon started with `GAFFER_REDUCED_MOTION=1` keeps its reduced-motion behavior and disables timing overrides.
 
 The output columns account for Master, Solo, Blackout, Tungsten and device limits. A missing, hidden or offline member blocks changes across the affected current and proposed links. The preview holds those groups at A and still shows changes to independent lights. **Last report** is hardware feedback; **Unconfirmed** means the device is reachable without a reading.
 
 If any light needed for B is unavailable, the whole Apply is blocked. Reconnect or unhide the light, or start a mix draft that leaves its group untouched. If the desk changes during confirmation or the review expires after two minutes, **Review again** keeps your edits. If the connection drops after confirmation, Gaffer checks the receipt without resending Apply. If you see **Apply unconfirmed**, inspect the live desk before deciding whether to apply again.
 
-IPC v2 advertises `can_plan_scene` and `can_apply_review` separately. A planning-only daemon can preview drafts. Older daemons offer **Swatches only** comparison without link modes, references, offsets, editing or scrubbing. The daemon keeps up to 32 pending reviews and 32 successful receipts in memory. Restarting the daemon clears both.
+IPC v2 advertises `can_plan_scene`, `can_apply_review` and `can_time_review` separately. A planning-only daemon can preview drafts. Older daemons offer **Swatches only** comparison without link modes, references, offsets, editing or scrubbing. The daemon keeps up to 32 pending reviews and 32 successful receipts in memory. Restarting the daemon clears both.
 
 ### Shared output and upgrades
 
@@ -225,6 +230,7 @@ Compare uses the same [Rehearsal](#rehearsal-unreleased) plan and confirmation r
 | **e** / **r** | Edit B / review the final draft. |
 | **Space**, **−** / **+** | Toggle draft power or change brightness by 5 points. |
 | **[** / **]**, **;** / **'** | Adjust white by 100 K or hue by 10°; adjust HSV saturation by 5 points. |
+| **t**, **c**, **s** | Cycle transition duration, fade curve and start order. |
 | **0–9**, **=** | Scrub a timed fade or jump to the end. |
 | **x** | Reset B to its source. |
 | **a**, then **y** | At the end of the preview, open Apply and confirm after the prompt appears. **Esc** cancels. |

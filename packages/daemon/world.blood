@@ -1421,14 +1421,19 @@ pub fn World.set_out(
     }
     let turn = options.in_turn && (cue || turn_power)
 
-    let keys: Vec<str> = Vec.new()
-    let groups: Vec<Vec<(str, gaffer.core.state.LightState, gaffer.core.state.LightState)>> = Vec.new()
+    let cues: Vec<gaffer.core.hand.Cue> = []
+    let indices: Vec<u64> = []
     for id in asked {
         let idx_opt = w.find(id)
         let .Some(idx) = idx_opt else { continue }
         if w.lights[idx].route_revision.is_none() { continue }
         let from_opt = w.lights[idx].stands()
-        let .Some(from) = from_opt else { continue }
+        let .Some(from) = from_opt else {
+            // A write-only fixture may be waiting for its very first timed
+            // step. A new edit or undo must cancel it even before first send.
+            w.lights[idx].flight.clear()
+            continue
+        }
         let desired = w.lights[idx].desired
         if overlay_masks(w, id) {
             let _ = w.lights[idx].flight.clear()
@@ -1447,106 +1452,22 @@ pub fn World.set_out(
             }
             continue
         }
-        let gang_key_opt: Option<str> = match World.link_of(w, id) {
-            .Some(link) => .Some(link.reference()),
-            .None => .None
-        }
-        let gang_key = match gang_key_opt {
-            .Some(r) => r,
-            .None => id.clone()
-        }
-        let gi: Option<u64> = .None
-        for k in 0..keys.len() {
-            if keys[k] == gang_key {
-                gi = .Some(k)
-                break
-            }
-        }
-        let group_index = match gi {
-            .Some(k) => k,
-            .None => {
-                keys.push(gang_key.clone())
-                groups.push(Vec.new<(str, gaffer.core.state.LightState, gaffer.core.state.LightState)>())
-                keys.len() - 1u64
-            }
-        }
-        groups[group_index].push((id.clone(), from, target))
+        let key = if w.link_of(id) is .Some(link) { link.reference() } else { id.clone() }
+        indices.push(idx)
+        cues.push(gaffer.core.hand.Cue { key, from, to: target })
     }
+    if cues.is_empty() { return }
+    let paths = gaffer.core.hand.sequence(cues, gaffer.core.hand.Options { in_turn: turn, ..options }, w.still)
+    for i in 0..indices.len() {
+        w.lights[indices[i]].schedule(paths[i], now_ns)
+    }
+}
 
-    // Sort units by gang key for deterministic ordering.
-    let order: Vec<u64> = Vec.new()
-    for i in 0..keys.len() {
-        order.push(i)
-    }
-    // insertion sort by key
-    let oi: u64 = 1u64
-    while oi < order.len() {
-        let cur = order[oi]
-        let pos = oi
-        while pos > 0u64 && std.text.cmp(keys[cur], keys[order[pos - 1u64]]) is std.Ordering.Less {
-            order[pos] = order[pos - 1u64]
-            pos -= 1u64
-        }
-        order[pos] = cur
-        oi += 1u64
-    }
-
-    let leads: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = Vec.new()
-    for p in 0..order.len() {
-        let gi = order[p]
-        let members = groups[gi]
-        let best_idx: u64 = 0u64
-        let best_key: u8 = 0u8
-        for mi in 0..members.len() {
-            let from_b = members[mi].1.brightness
-            let to_b = members[mi].2.brightness
-            let key = std.num.max(from_b, to_b)
-            if mi == 0u64 || key >= best_key {
-                best_key = key
-                best_idx = mi
-            }
-        }
-        if members.len() > 0u64 {
-            let from = members[best_idx].1
-            let to = gaffer.core.hand.shown(members[best_idx].2, options.tungsten)
-            leads.push((from, to))
-        }
-    }
-    let waits: Vec<u32> = if turn && leads.len() == order.len() {
-        gaffer.core.hand.in_turn(leads)
-    } else {
-        let v: Vec<u32> = Vec.new()
-        for _ in 0..order.len() {
-            v.push(0u32)
-        }
-        v
-    }
-
-    for p in 0..order.len() {
-        let gi = order[p]
-        let members = groups[gi].clone()
-        let wait = waits[p]
-        let moves: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = Vec.new()
-        for mi in 0..members.len() {
-            moves.push((members[mi].1, members[mi].2))
-        }
-        let plans = gaffer.core.hand.together(moves, options, w.still)
-        for mi in 0..members.len() {
-            let member_id = members[mi].0.clone()
-            let idx_opt = w.find(member_id)
-            let .Some(idx) = idx_opt else { continue }
-            let step_list = plans[mi].clone()
-            let flight: Vec<Due> = Vec.new()
-            for si in 0..step_list.len() {
-                let step = step_list[si]
-                flight.push(Due {
-                    at_ns: now_ns + (wait.to_u64() + step.at_ms.to_u64()) * 1_000_000u64,
-                    state: step.state
-                })
-            }
-            w.lights[idx].dirty_since_ns = .None
-            w.lights[idx].flight = flight
-        }
+fn LightRecord.schedule(mut light: LightRecord, steps: [gaffer.core.hand.Step], now_ns: u64) {
+    light.flight.clear()
+    light.dirty_since_ns = .None
+    for step in steps {
+        light.flight.push(Due { at_ns: now_ns + step.at_ms.to_u64() * 1_000_000, state: step.state })
     }
 }
 

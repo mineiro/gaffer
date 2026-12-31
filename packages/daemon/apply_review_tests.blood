@@ -7,9 +7,12 @@ priv fn review_rig() -> RuntimeState {
     s
 }
 
-priv fn reviewed(mut s: RuntimeState, name: str = "", edits: Vec<gaffer.ipc.SceneEdit> = []) -> gaffer.ipc.SceneReview
+priv fn reviewed(
+    mut s: RuntimeState, name: str = "", edits: Vec<gaffer.ipc.SceneEdit> = [],
+    transition: gaffer.core.hand.Transition = .Hand,
+) -> gaffer.ipc.SceneReview
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
-    let env = ipc_live_call(mut s, .PlanScene { name: name.clone(), edits: edits.clone() }, 10)
+    let env = ipc_live_call(mut s, .PlanScene { name: name.clone(), edits: edits.clone(), transition }, 10)
     let .SceneReview { review } = env.payload else {
         assert false
         return gaffer.ipc.SceneReview { name: "", pid: 0, revision: 0, rows: [], before: [], after: [], complete: false }
@@ -339,5 +342,159 @@ test "a reviewed move leaves hardware-equivalent whites untouched" {
         assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket }, 11).ok
         assert s.world.lights[0].desired == a && !s.world.lights[0].busy()
         assert ipc_live_call(mut s, .Back, 12).ok && !s.world.lights[0].busy()
+    }
+}
+
+test "Apply schedules the exact private timeline with no change to Hand or saved scenes" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        s.world.master_scale = 80
+        s.world.options.tungsten = true
+        s.world.lights[1].profile = panel_profile()
+        s.world.save_scene("Pair")
+        s.last_asked = [("a", 5), ("b", 6)]
+        let before = snapshot(s, true)
+        let b = gaffer.ipc.SceneEdit { id: "b", state: ls(true, 20, 6800) }
+        let t = gaffer.core.hand.Transition.Fade { ms: 800, curve: .Linear, in_turn: true }
+        let r = reviewed(mut s, "", [edit_a(), b], t)
+        assert before.can_time_review && snapshot(s, true) == before
+        assert r.duration_ms == 980 && r.transition == t && !r.ticket.is_empty()
+        assert r.rows[0].fade[0].at_ms == 100 && r.rows[1].fade[0].at_ms == 280
+        assert r.sample(r.rows[1], 25) == r.rows[1].current
+        let start = 50u64
+        assert ipc_live_call(mut s, .ApplyReview { ticket: r.ticket.clone() }, start).ok
+        assert s.world.history.len() == 1 && s.world.options == before.options
+        assert snapshot(s, true).scenes == before.scenes
+        for i in 0..2 {
+            let flight = s.world.lights[i].flight
+            assert flight.len() == r.rows[i].fade.len() && s.world.lights[i].dirty_since_ns.is_none()
+            for j in 0..flight.len() {
+                let step = r.rows[i].fade[j]
+                assert flight[j] == Due { at_ns: start + step.at_ms.to_u64() * 1_000_000, state: step.state }
+                if i == 1 { assert step.state.kelvin % 100 == 0 && step.state.kelvin <= 5600 }
+            }
+        }
+        for pct in 0..=100 {
+            let now = start + pct * 9_800_000
+            let _ = s.world.take_due(now, DEBOUNCE_NS)
+            for i in 0..2 {
+                let last = s.world.lights[i].sent
+                if last.is_some() { assert last == r.sample(r.rows[i], pct.to_u8()) }
+            }
+        }
+        assert !s.world.lights[0].busy() && !s.world.lights[1].busy()
+        assert ipc_live_call(mut s, .Back, 2_000_000_000).ok
+        assert s.world.history.is_empty() && s.world.lights[0].desired == before.lights[0].state
+        assert s.world.lights[0].flight.is_empty() && s.world.lights[1].flight.is_empty()
+    }
+}
+
+test "a timed review rejects busy or reduced-motion desks, invalid durations and stale timing" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        for ms in [0u32, 199, 5001, std.u32.MAX] {
+            let t = gaffer.core.hand.Transition.Fade { ms, curve: .Linear, in_turn: false }
+            assert s.world.plan_scene(1, "", [edit_a()], t).is_err()
+        }
+        let t = gaffer.core.hand.Transition.Fade { ms: 2000, curve: .Smooth, in_turn: false }
+        let plan = reviewed(mut s, "", [edit_a()], t)
+        s.world.lights[0].push_pending = true
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: plan.ticket.clone() }, 11).ok
+        s.world.lights[0].push_pending = false
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: plan.ticket }, 12).ok
+        let next = reviewed(mut s, "", [edit_a()], t)
+        let _ = s.world.set_still(true)
+        assert !snapshot(s, true).can_time_review
+        assert !ipc_live_call(mut s, .ApplyReview { ticket: next.ticket }, 13).ok
+        assert s.world.plan_scene(1, "", [edit_a()], t).is_err()
+        assert s.world.plan_scene(1, "", [edit_a()], .Cut).is_err()
+        assert s.world.history.is_empty() && s.world.lights[0].flight.is_empty()
+    }
+}
+
+test "cut bypasses live fades and blackout cancels every step of a custom fade" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        s.world.options.fade = true
+        s.world.options.in_turn = true
+        let desk = reviewed(mut s, "", [edit_a()])
+        assert desk.duration_ms > 0
+        let r = reviewed(mut s, "", [edit_a()], .Cut)
+        assert r.duration_ms == 0 && r.rows[0].fade.len() == 1
+        let jobs = std.sync.Channel.new<WorkerJob>(4)
+        defer std.sync.Channel.release(move jobs)
+        assert handle_request(mut s, 1, .ApplyReview { ticket: r.ticket }, 12, jobs).envelope.ok
+        let .Ok(job) = jobs.try_recv() else { assert false; return }
+        assert job.request is .Write { state, .. } && state == edit_a().state
+        assert s.world.lights[0].flight.is_empty() && s.world.options.fade && s.world.options.in_turn
+        let other = review_rig()
+        let fade = gaffer.core.hand.Transition.Fade { ms: 5000, curve: .EaseOut, in_turn: false }
+        let plan = reviewed(mut other, "", [edit_a()], fade)
+        assert ipc_live_call(mut other, .ApplyReview { ticket: plan.ticket }, 42).ok
+        let first = other.world.take_due(500_000_000, 0)
+        assert first.len() == 1 && first[0].state.on && first[0].state.brightness < 92
+        other.world.set_blackout(true, 520_000_000)
+        assert other.world.lights[0].flight.is_empty()
+        for push in other.world.take_due(800_000_000, 0) { assert !push.state.on }
+        assert other.world.take_due(6_000_000_000, 0).is_empty()
+        let dark = reviewed(mut other, "", [gaffer.ipc.SceneEdit { id: "a", state: ls(true, 71, 4200) }], fade)
+        assert dark.duration_ms == 0 && dark.rows[0].fade == [gaffer.core.hand.Step { at_ms: 0, state: ls(false, 71, 4200) }]
+    }
+}
+
+test "first move on a write-only panel goes straight to B and later moves can fade" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        s.world.lights[0].profile = panel_profile()
+        s.world.lights[0].feedback = .Unconfirmed
+        s.world.lights[0].desired = gaffer.core.state.LightState.default()
+        s.world.options.soft_switch = true
+        let fade = gaffer.core.hand.Transition.Fade { ms: 800, curve: .Linear, in_turn: false }
+        let hand = reviewed(mut s, "", [edit_a()])
+        assert hand.duration_ms == 0 && hand.rows[0].unknown_start
+        let plan = reviewed(mut s, "", [edit_a()], fade)
+        assert plan.duration_ms == 0 && plan.rows[0].issue().contains("Instant")
+        assert plan.rows[0].fade == [gaffer.core.hand.Step { at_ms: 0, state: edit_a().state }]
+        let jobs = std.sync.Channel.new<WorkerJob>(4)
+        defer std.sync.Channel.release(move jobs)
+        assert handle_request(mut s, 1, .ApplyReview { ticket: plan.ticket }, 12, jobs).envelope.ok
+        let .Ok(job) = jobs.try_recv() else { assert false; return }
+        assert job.request is .Write { state, .. } && state == edit_a().state
+        s.world.lights[0].push_pending = false
+        let later = reviewed(mut s, "", [gaffer.ipc.SceneEdit { id: "a", state: ls(true, 40, 4000) }], fade)
+        assert later.duration_ms == 800 && !later.rows[0].unknown_start && later.rows[0].fade.len() == 8
+        assert ipc_live_call(mut s, .ApplyReview { ticket: later.ticket }, 20).ok
+        assert ipc_live_call(mut s, .Back, 90_000_000).ok && s.world.lights[0].flight.is_empty()
+    }
+}
+
+test "Hand preview and Apply give an off fixture the same stagger slot unless masked" {
+    provide { std.sys.Host } {
+        for solo in ["", "b"] {
+            let s = review_rig()
+            s.world.options.fade = true
+            s.world.options.in_turn = true
+            s.world.solo_id = solo.clone()
+            s.world.lights[0].desired.on = false
+            s.world.lights[0].feedback = .Reported { state: s.world.lights[0].desired }
+            let edits: Vec<gaffer.ipc.SceneEdit> = [
+                gaffer.ipc.SceneEdit { id: "a", state: ls(false, 60, 4000) },
+                gaffer.ipc.SceneEdit { id: "b", state: ls(true, 20, 5000) }
+            ]
+            let r = reviewed(mut s, "", edits)
+            let path = r.rows[1].fade
+            assert path[0].at_ms == if solo.is_empty() { gaffer.core.hand.IN_TURN_MS } else { 0u32 }
+            assert path[path.len() - 1].at_ms == r.duration_ms
+            let jobs = std.sync.Channel.new<WorkerJob>(4)
+            defer std.sync.Channel.release(move jobs)
+            assert handle_request(mut s, 1, .ApplyReview { ticket: r.ticket.clone() }, 20, jobs).envelope.ok
+            let flight = s.world.lights[1].flight
+            let offset = if solo.is_empty() { 0u64 } else { 1u64 }
+            assert flight.len() + offset == path.len()
+            for j in 0..flight.len() {
+                let step = path[j + offset]
+                assert flight[j] == Due { at_ns: 20 + step.at_ms.to_u64() * 1_000_000, state: step.state }
+            }
+        }
     }
 }

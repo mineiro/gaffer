@@ -2,7 +2,9 @@ namespace gafferd
 
 /// Keep the full membership until the review can explain why an instrument
 /// is blocked. Scene.plan normally drops absent lights during recall.
-fn World.plan_scene(w: World, pid: i32, name: str, edits: [gaffer.ipc.SceneEdit]) -> Result<gaffer.ipc.SceneReview, str> {
+fn World.plan_scene(
+    w: World, pid: i32, name: str, edits: [gaffer.ipc.SceneEdit], transition: gaffer.core.hand.Transition = .Hand
+) -> Result<gaffer.ipc.SceneReview, str> {
     let scene = if name.is_empty() {
         gaffer.core.scene.Scene.empty()
     } else {
@@ -32,17 +34,18 @@ fn World.plan_scene(w: World, pid: i32, name: str, edits: [gaffer.ipc.SceneEdit]
     let d = gaffer.ipc.ReviewDesk {
         pid, revision: w.revision, lights: [], links: w.links.clone(),
         scale: if w.blackout { 0u8 } else { w.master_scale }, solo: w.solo_id.clone(),
-        tungsten: w.options.tungsten
+        options: w.options, still: w.still
     }
     for l in w.lights {
         d.lights.push(gaffer.ipc.ReviewLamp {
             id: l.id.clone(), name: l.name(), state: l.desired, reported: l.reported(),
             online: l.online() && l.route_revision.is_some(), hidden: l.hidden,
             color: l.profile.caps.supports_color, glow: l.endpoint is .LitraGlow { .. },
+            unknown_start: l.stands().is_none(),
             temperature: l.profile.temperature
         })
     }
-    d.plan(name, plan.detach, formed, plan.values(), edits, true)
+    d.plan(name, plan.detach, formed, plan.values(), edits, true, transition)
 }
 
 // Only the daemon can turn a plan into a live move. Keep the checked
@@ -53,7 +56,8 @@ priv const REVIEW_LIMIT: u64 = 32
 
 priv struct GuardedLight {
     id: str, name: str, route: u64, profile: DriverProfile,
-    state: gaffer.core.state.LightState
+    state: gaffer.core.state.LightState,
+    steps: Vec<gaffer.core.hand.Step> = []
 }
 
 priv struct Permit {
@@ -61,7 +65,8 @@ priv struct Permit {
     source: Option<gaffer.core.scene.Scene>,
     lights: Vec<GuardedLight>,
     scale: u8, solo: str, blackout: bool, options: gaffer.core.hand.Options, still: bool,
-    look: ReviewedMove
+    look: ReviewedMove,
+    transition: gaffer.core.hand.Transition
 }
 
 struct ReviewBook {
@@ -91,11 +96,18 @@ fn ReviewBook.issue(mut b: ReviewBook, w: World, mut r: gaffer.ipc.SceneReview, 
         let lamp = w.lights[i]
         let .Some(route) = lamp.route_revision else { return }
         look.members.push(row.id.clone())
+        let steps: Vec<gaffer.core.hand.Step> = []
+        if row.saved is .Some(next) && row.setting_changed() {
+            look.values.push((row.id.clone(), next))
+            if !(r.transition is .Hand) {
+                if row.fade.is_empty() || row.target != .Some(row.fade[row.fade.len() - 1].state) { return }
+                steps = row.fade.clone()
+            }
+        }
         lights.push(GuardedLight {
-            id: row.id.clone(), name: lamp.name(), route, profile: lamp.profile.clone(), state: lamp.desired
+            id: row.id.clone(), name: lamp.name(), route, profile: lamp.profile.clone(), state: lamp.desired, steps
         })
         if row.link_changed && look.links.is_none() { look.links = .Some(r.after.clone()) }
-        if row.saved is .Some(next) && row.setting_changed() { look.values.push((row.id.clone(), next)) }
     }
     b.expire(now)
     if b.pending.len() >= REVIEW_LIMIT { let _ = b.pending.try_remove(0) }
@@ -103,7 +115,7 @@ fn ReviewBook.issue(mut b: ReviewBook, w: World, mut r: gaffer.ipc.SceneReview, 
     b.pending.push(Permit {
         ticket: r.ticket.clone(), created: now, name: r.name.clone(), edited: !r.edits.is_empty(),
         source: w.scene_named(r.name), lights, scale: w.master_scale,
-        solo: w.solo_id.clone(), blackout: w.blackout, options: w.options, still: w.still, look
+        solo: w.solo_id.clone(), blackout: w.blackout, options: w.options, still: w.still, look, transition: r.transition
     })
 }
 
@@ -118,6 +130,8 @@ priv fn Permit.current(p: Permit, w: World) -> bool {
         let lamp = w.lights[i]
         if lamp.route_revision != .Some(old.route) ||
             lamp.desired != old.state || lamp.profile != old.profile || lamp.name() != old.name { return false }
+        // A timed path starts at projected A. Don't jump there mid-flight.
+        if p.transition is .Fade { .. } && !old.steps.is_empty() && lamp.busy() { return false }
     }
     true
 }
@@ -158,6 +172,18 @@ fn reviewed_request(
     }
     if s.reviews.receipts.len() >= REVIEW_LIMIT { let _ = s.reviews.receipts.try_remove(0) }
     s.reviews.receipts.push(ticket.clone())
-    plan_moves(mut s, ids_of(changes), now, true, jobs)
+    if p.transition is .Hand {
+        plan_moves(mut s, ids_of(changes), now, true, jobs)
+    } else if !changes.is_empty() {
+        // The ticket owns the exact reviewed timeline. Never recalculate it
+        // from a readback or let a recent fader gesture suppress this fade.
+        let _ = remember_asked(mut s, ids_of(changes), now)
+        for light in p.lights {
+            if !light.steps.is_empty() && s.world.find(light.id) is .Some(i) {
+                s.world.lights[i].schedule(light.steps, now)
+            }
+        }
+        flush_dirty(mut s, now, jobs)
+    }
     ok_result(id, .Desk { desk: snapshot(s, true) })
 }

@@ -23,6 +23,17 @@ priv fn draw_comparison_table(
     v.row_keyed("summary", width: .Fill, height: .fixed(1), gap: 1) { v =>
         let summary = if pending { "Planning B…" } else { review.summary() }
         v.text(summary, width: .Fill, foreground: th.quiet.foreground, cut: .Right)
+        if review.complete && (state.status is .Demo || state.desk.can_time_review) {
+            if offline || !(state.comparison.apply is .Idle) {
+                v.text(draft.timing_label(), foreground: th.accent.foreground)
+            } else {
+                draw_btn(mut v, "time", "t ${draft.duration_label()}", .ReviewTiming { change: .Duration }, false, th)
+                if draft.transition is .Fade { .. } {
+                    draw_btn(mut v, "curve", "c ${draft.curve_label()}", .ReviewTiming { change: .Curve }, false, th)
+                    draw_btn(mut v, "order", "s ${draft.order_label()}", .ReviewTiming { change: .Order }, false, th)
+                }
+            }
+        }
         v.text("${focus + 1}/${rows.len()}", foreground: th.quiet.foreground)
     }
     v.row_keyed("columns", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { v =>
@@ -75,12 +86,14 @@ priv fn draw_comparison_table(
         else if offline { "Last snapshot · draft controls paused" }
         else if pending { "Waiting for the updated plan…" }
         else if selected.blocked { "Link blocked · reconnect or unhide all members. Mix held." }
+        else if selected.unknown_start && selected.setting_changed() { "Instant · no previous output for this light" }
         else if selected.limited { "Device limit · saved setting adjusted for this fixture." }
         else if !review.complete { "Swatches only · saved link modes and offsets unavailable" }
         else if !selected.online { "${selected.issue()} · choose an online light to edit B" }
         else if draft.editing { "B only: +/− level · Space power · [ ] tone · ; ' saturation" }
-        else if comparison_ready(state) { "Final B · uses live Hand settings · e edit B" }
-        else if !draft.edits.is_empty() { "Private draft · e edit B · x reset · Esc discard" }
+        else if comparison_ready(state) && draft.transition is .Hand { "Final B · uses live Hand settings · e edit B" }
+        else if comparison_ready(state) { "Final B · timing applies once · e edit B" }
+        else if draft.edited() { "Private draft · e edit B · x reset · Esc discard" }
         else if state.desk.scenes.is_empty() { "Δ change · ! unavailable · e edit B" }
         else { "Δ change · ! unavailable · e edit B · m switch mix/scene" }
     v.text(hint, width: .Fill, foreground: if selected.blocked { th.warn.foreground } else { th.quiet.foreground }, cut: .Right)
@@ -88,10 +101,14 @@ priv fn draw_comparison_table(
             if offline { "Waiting for the desk…" }
             else if !state.comparison.error.is_empty() { "r retry · ${state.comparison.error}" }
             else { "Queued adjustments: ${state.comparison.queued.len()}" }
+        } else if !(state.comparison.apply is .Idle) {
+            "Final B · ${review.total_time()}"
         } else if review.duration_ms > 0 {
             let sample = if review.sample(selected, draft.progress) is .Some(st) { look(st) } else { "—" }
-            if offline { "Fade ${draft.progress}%: ${sample} · targets final" }
-                else { "Fade ${draft.progress}%: ${sample} · 0–9 scrub · = end · targets final" }
+            let elapsed = review.duration_ms.to_u64() * draft.progress.to_u64() / 100
+            let time = "${elapsed}/${review.duration_ms} ms"
+            if offline { "Fade ${draft.progress}%: ${sample} · ${time}" }
+                else { "Fade ${draft.progress}%: ${sample} · ${time} · 0–9 scrub · = end" }
         } else if selected.target is .Some(st) { "Target: ${look(st)} · current output controls" }
         else if draft.from_mix && selected.online { "Follows the current mix" }
         else { "Targets: mix → saved with current output controls" }

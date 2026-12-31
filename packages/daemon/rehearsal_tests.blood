@@ -116,6 +116,7 @@ test "rehearsal respects Glow minimum and stepped white, write-only panels and b
 
 test "preview samples follow the original gang offsets and never pull unrelated lights into an edit" {
     let w = two_world()
+    w.options.fade = true
     let _ = w.link(["a", "b"])
     w.insert(rec("rim", "Rim", ls(true, 80, 4400), true))
     let draft = gaffer.ipc.SceneDraft { editing: true, from_mix: true }

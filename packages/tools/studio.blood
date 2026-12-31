@@ -180,6 +180,42 @@ fn studio(r: Rig) needs {
     let _ = commands.call(.SaveSceneOnline { name: "studio-online", update: true })?
     let _ = commands.call(.DeleteScene { name: "studio-online" })?
     passed("online scene save, read-only rehearsal, recall, update and delete")?
+    expect_output(r, "Key Light Right", true, 30)?
+    let initial = snapshot(r)?
+    let timing = gaffer.core.hand.Transition.Fade { ms: 800, curve: .Linear, in_turn: false }
+    let level = gaffer.ipc.SceneEdit { id: left.clone(), state: gaffer.core.state.LightState.cct(true, 95, 4400) }
+    let .SceneReview { review: timed } = commands.call(.PlanScene { name: "", edits: [level], transition: timing })? else {
+        fail Failure { message: "missing timed review" }
+    }
+    expect(desk.can_time_review && timed.transition == timing && timed.duration_ms == 800 &&
+        !timed.ticket.is_empty() && snapshot(r)? == initial, "timing changed the live desk or was not acknowledged")?
+    let _ = commands.call(.ApplyReview { ticket: timed.ticket })?
+    // Observe the simulator directly. Slow devices may skip samples; every
+    // intermediate level that reaches the hardware must be in the review.
+    let port = r.port("Key Light Left")?
+    let end = std.sys.Clock.now() + 3_000_000_000
+    let intermediate = false
+    loop {
+        let body = http(port, "GET", "/elgato/lights")?
+        let actual = std.json.Cursor.new(body).field("lights")?.index(0)?.field("brightness")?.as_u64()?
+        if actual == 95 { break }
+        if actual != 55 {
+            expect(timed.rows.any({ row => row.id == left && row.fade.any({ step => step.state.brightness.to_u64() == actual }) }),
+                "unreviewed brightness reached the simulator")?
+            intermediate = true
+        }
+        expect(std.sys.Clock.now() < end, "timed move never settled")?
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    expect(intermediate, "timed move cut directly to B")?
+    expect_output(r, "Key Light Right", true, 70)?
+    let _ = commands.call(.Back)?
+    expect_output(r, "Key Light Left", true, 55)?
+    expect_output(r, "Key Light Right", true, 30)?
+    let restored = snapshot(r)?
+    expect(restored.states == initial.states && restored.options == initial.options && restored.config == initial.config,
+        "one-shot fade changed the saved desk or undo missed a light")?
+    passed("reviewed intermediate writes, linked fade and one-step restore")?
 }
 
 @derive(Copy, Eq, std.Json)

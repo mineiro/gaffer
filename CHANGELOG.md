@@ -13,10 +13,11 @@ below 1.0 the minor slot carries features and the patch slot carries fixes.
 ### Rehearsal
 
 - Press **V** in Studio or **v** in the terminal to compare the live mix with a saved scene or a private draft. Edit B, scrub a simulated fade and review the final output. Previewing leaves lights, scenes, history and configuration untouched.
-- **Safe Apply** commits final B as one undoable move using the live Hand settings. Choose **Apply B…** then **Apply live**, or press **a** then **y** in Compare. **Esc** cancels the confirmation. Master, Solo, Blackout and saved scenes stay unchanged.
+- **Safe Apply** commits final B as one undoable move. Choose **Apply B…** then **Apply live**, or press **a** then **y** in Compare. **Esc** cancels the confirmation. Master, Solo, Blackout and saved scenes stay unchanged.
+- Rehearsal and Compare can use the desk’s Hand settings, cut directly to B or fade over 800 ms, 2 s or 5 s. Choose the curve and whether instruments start together or in turn. Custom timing belongs to one review and leaves saved scenes and preferences untouched.
 - The daemon rejects expired reviews, changed inputs and unavailable members before changing the desk. A rejected draft stays open for another review. After a lost reply, clients check the receipt without replaying the move.
 - Reviews show link modes, reference lights, offsets, device limits and last reports. A missing, hidden or offline member holds affected groups at their current output while independent lights can still be previewed.
-- IPC v2 adds `DeskSnapshot.can_plan_scene` and `can_apply_review`. `PlanScene` returns a `SceneReview`; an empty name starts from the mix. `ApplyReview` consumes a single-use ticket and `CheckReview` checks a receipt or cancels an unused ticket. Older daemons retain limited swatch comparison.
+- IPC v2 adds `DeskSnapshot.can_plan_scene`, `can_apply_review` and `can_time_review`. `PlanScene` returns a `SceneReview`; an empty name starts from the mix. `ApplyReview` consumes a single-use ticket and `CheckReview` checks a receipt or cancels an unused ticket. Older daemons retain limited swatch comparison.
 
 ### Terminal desk
 

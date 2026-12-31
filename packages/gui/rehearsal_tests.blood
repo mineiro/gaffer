@@ -175,7 +175,7 @@ test "Studio requires separate, visible Apply and Confirm buttons on the final B
     after.lights[1].state.brightness = 8
     review_ack(mut s, "one", .Desk { desk: after.clone() })
     assert s.studio.page is .Mixer && s.desk == after && s.studio.rehearsal.draft.edits.is_empty()
-    assert s.pending_cmds.is_empty() && s.toast.contains("confirmed")
+    assert s.pending_cmds.is_empty() && s.toast.contains("accepted")
 }
 
 test "Studio cancels confirmation on Escape or a fresh desk and keeps the draft after rejection" {
@@ -232,7 +232,7 @@ test "Studio sends one Apply on the wire and checks only its receipt on reconnec
                 execute_command(mut session, mut s, cmd.clone())
                 let status = s.pending_cmds.pop()?
                 execute_command(mut session, mut s, move status)
-                assert s.studio.page is .Mixer && s.toast.contains("confirmed") && s.pending_cmds.is_empty()
+                assert s.studio.page is .Mixer && s.toast.contains("accepted") && s.pending_cmds.is_empty()
             }
             let rx = gaffer.ipc.LineBuffer.new()
             let .Some(line) = gaffer.ipc.try_recv_line(peer, mut rx)? else { assert false; return }
@@ -389,4 +389,54 @@ test "draft editor fits HSV controls and keeps the review action on screen at mi
     }
     let .Some(done) = w.rect_of(root.child("header").child("done")) else { assert false; return }
     assert done.x + done.w <= 624.0
+}
+
+test "Studio timing requires an acknowledged replacement plan and stays locked during confirmation" {
+    let s = ready_studio()
+    let .Some(old) = s.studio.rehearsal.plan.clone() else { assert false; return }
+    reduce(mut s, .ReviewTiming { change: .Duration })
+    assert s.pending_cmds.is_empty() && s.studio.rehearsal.draft.transition is .Hand
+    s.desk.can_time_review = true
+    let desk = s.desk.clone()
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let timing = ui.key("root").child("rehearsal").child("timing")
+    let .Some(button) = w.rect_of(timing.child("duration")) else { assert false; return }
+    reduce(mut s, .Scrub { progress: 40 })
+    w.input_with(mut s, .Down { x: button.x + 6.0, y: button.y + 6.0 }, draw, step_msg)
+    w.input_with(mut s, .Up { x: button.x + 6.0, y: button.y + 6.0 }, draw, step_msg)
+    assert s.studio.rehearsal.timing_pending
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(timing.child("order")).is_some()
+    reduce(mut s, .ReviewTiming { change: .Curve })
+    let draft = s.studio.rehearsal.draft.clone()
+    assert draft.transition is .Fade { ms: 800, curve: .Linear, .. } && draft.progress == 40
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "", edits: draft.edits.clone(), transition: draft.transition }]
+    s.pending_cmds.clear()
+    handle_payload(mut s, .SceneReview { review: old })
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: false })
+    assert s.studio.rehearsal.plan.is_none() && s.studio.rehearsal.apply is .Idle
+    let .Some(updated) = draft.local_mix(desk, 100, "") else { assert false; return }
+    updated.ticket = "new"
+    handle_payload(mut s, .SceneReview { review: updated })
+    assert s.studio.rehearsal.plan is .Some(r) && draft.accepts(r, desk, "") && !draft.ready(r, desk, "")
+    // A payload arrives outside UI input. Mirror the host's invalidation.
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let end = 0.0f32
+    for key in ["duration", "curve", "order", "time"] {
+        let .Some(rect) = w.rect_of(timing.child(key)) else { assert false; return }
+        assert rect.x >= end && rect.w > 0.0 && rect.x + rect.w <= 624.0
+        end = rect.x + rect.w
+    }
+    reduce(mut s, .Scrub { progress: 100 })
+    reduce(mut s, .ApplyReview { ticket: "new", confirm: false })
+    reduce(mut s, .ReviewTiming { change: .Order })
+    assert s.studio.rehearsal.draft.transition == draft.transition && s.pending_cmds.is_empty()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(timing.child("locked")).is_some() && w.rect_of(timing.child("duration")).is_none()
+    assert s.desk == desk
 }

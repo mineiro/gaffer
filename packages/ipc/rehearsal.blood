@@ -26,6 +26,7 @@ pub struct ReviewRow {
     pub link_changed: bool = false,
     pub strip: bool = false,
     pub glow: bool = false,
+    pub unknown_start: bool = false,
     pub fade: Vec<gaffer.core.hand.Step> = []
 }
 
@@ -39,6 +40,7 @@ pub struct SceneReview {
     pub after: Vec<gaffer.core.link.Link>,
     pub complete: bool,
     pub edits: Vec<SceneEdit> = [],
+    pub transition: gaffer.core.hand.Transition = .Hand,
     pub duration_ms: u32 = 0,
     // Empty for local previews, older daemons, blocked and unchanged looks.
     pub ticket: str = ""
@@ -103,6 +105,7 @@ pub fn ReviewRow.issue(r: ReviewRow) -> str {
     if r.mix.is_none() { return "Missing" }
     if !r.online { return "Offline" }
     if r.blocked { return "Link blocked" }
+    if r.unknown_start && r.setting_changed() { return "Instant · no start" }
     if r.limited { return "Device limit" }
     if r.link_changed { return "Link change" }
     if r.saved.is_none() { return "Not saved" }
@@ -234,6 +237,7 @@ pub struct ReviewLamp {
     pub hidden: bool,
     pub color: bool,
     pub glow: bool,
+    pub unknown_start: bool = false,
     pub temperature: gaffer.core.state.Temperature
 }
 
@@ -244,12 +248,13 @@ pub struct ReviewDesk {
     pub links: Vec<gaffer.core.link.Link>,
     pub scale: u8,
     pub solo: str,
-    pub tungsten: bool
+    pub options: gaffer.core.hand.Options,
+    pub still: bool = false
 }
 
 priv fn projected(d: ReviewDesk, light: ReviewLamp, st: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
     let output = gaffer.core.state.output_state(st, light.id, d.scale, d.solo)
-    display_state(light, gaffer.core.hand.shown(output, d.tungsten))
+    display_state(light, gaffer.core.hand.shown(output, d.options.tungsten))
 }
 
 priv fn display_state(light: ReviewLamp, shown: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
@@ -259,41 +264,44 @@ priv fn display_state(light: ReviewLamp, shown: gaffer.core.state.LightState) ->
     light.temperature.limit(shown, light.color)
 }
 
-// A simultaneous fade study, independent of live motion preferences. Use
-// The Hand's actual per-gang samples, starting at A (never at readback).
-// The timeline travels with the review; scrubbing never talks to a device.
+// Start at projected A, never at readback. A custom transition interpolates
+// already projected ends. The Hand applies Tungsten inside its own planner.
 priv fn sample_fade(mut r: SceneReview, d: ReviewDesk) {
-    let options = gaffer.core.hand.Options { fade: true, soft_switch: true, tungsten: d.tungsten, in_turn: false, nod: false }
-    let groups: Map<str, Vec<u64>> = Map.new()
+    let cues: Vec<gaffer.core.hand.Cue> = []
+    let indices: Vec<(u64, u64)> = []
     let fixtures: Map<str, u64> = Map.new()
     for i in 0..d.lights.len() { fixtures.insert(d.lights[i].id.clone(), i) }
     for i in 0..r.rows.len() {
         let row = r.rows[i]
-        if row.target.is_none() || row.target == row.current { continue }
-        let key = if link_at(r.after, row.id) is .Some(ix) { r.after[ix].reference.clone() } else { row.id.clone() }
-        let group = groups.remove(key) ?? []
-        group.push(i)
-        groups.insert(key, group)
-    }
-    for pair in move groups.into_entries() {
-        let indices = pair.1
-        let moves: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = []
-        for i in indices {
-            let row = r.rows[i]
-            let .Some(from) = row.current else { return }
-            let .Some(to) = row.saved else { return }
-            moves.push((from, gaffer.core.state.output_state(to, row.id, d.scale, d.solo)))
+        let .Some(target) = row.target else { continue }
+        let .Some(from) = row.current else { continue }
+        let .Some(saved) = row.saved else { continue }
+        if !row.setting_changed() { continue }
+        // Never fade from a write-only lamp's assumed startup defaults.
+        // The Hand counts unmasked off-to-off edits in its stagger; a
+        // fixed fade only staggers visible moves.
+        let masked = d.scale == 0 || (!d.solo.is_empty() && d.solo != row.id)
+        if row.unknown_start || masked || (!(r.transition is .Hand) && !from.on && !target.on) {
+            r.rows[i].fade.push(gaffer.core.hand.Step { at_ms: 0, state: target })
+            continue
         }
-        let paths = gaffer.core.hand.together(moves, options, false)
-        for j in 0..indices.len() {
-            let i = indices[j]
-            let .Some(ix) = fixtures.get_cloned_str(r.rows[i].id) else { continue }
-            for step in paths[j] {
-                r.rows[i].fade.push(gaffer.core.hand.Step {
-                    at_ms: step.at_ms, state: display_state(d.lights[ix], step.state)
-                })
-                r.duration_ms = std.num.max(r.duration_ms, step.at_ms)
-            }
+        let .Some(ix) = fixtures.get_cloned_str(row.id) else { continue }
+        let key = if link_at(r.after, row.id) is .Some(ix) { r.after[ix].reference.clone() } else { row.id.clone() }
+        let to = if r.transition is .Hand { gaffer.core.state.output_state(saved, row.id, d.scale, d.solo) } else { target }
+        cues.push(gaffer.core.hand.Cue { key, from, to })
+        indices.push((i, ix))
+    }
+    let paths = gaffer.core.hand.sequence(cues, d.options, d.still, r.transition)
+    for j in 0..indices.len() {
+        let (i, ix) = indices[j]
+        let last = cues[j].from
+        for k in 0..paths[j].len() {
+            let step = paths[j][k]
+            let state = display_state(d.lights[ix], step.state)
+            if k + 1 < paths[j].len() && gaffer.core.hand.same_setting(last, state) { continue }
+            r.rows[i].fade.push(gaffer.core.hand.Step { at_ms: step.at_ms, state })
+            r.duration_ms = std.num.max(r.duration_ms, step.at_ms)
+            last = state
         }
     }
 }
@@ -337,9 +345,12 @@ priv fn spread(links: [gaffer.core.link.Link], mut unavailable: Set<str>) {
 pub fn ReviewDesk.plan(
     d: ReviewDesk, name: str, detach: [str], formed: [gaffer.core.link.Link],
     values: [(str, gaffer.core.state.LightState)], edits: [SceneEdit], complete: bool,
+    transition: gaffer.core.hand.Transition = .Hand,
 ) -> Result<SceneReview, str> {
+    if !transition.valid() { return .Err("Fade must be 200–5000 ms") }
+    if !(transition is .Hand) && (d.still || !complete) { return .Err("Transition unavailable on this desk") }
     let r = SceneReview {
-        pid: d.pid, revision: d.revision, name: name.clone(), complete,
+        pid: d.pid, revision: d.revision, name: name.clone(), complete, transition,
         before: d.links.clone(), after: proposed_links(d.links, detach, formed), rows: []
     }
     let wanted: Map<str, gaffer.core.state.LightState> = Map.new()
@@ -407,6 +418,7 @@ pub fn ReviewDesk.plan(
         let row = ReviewRow {
             id, name: lamp.name.clone(), mix: .Some(lamp.state), saved, reported: lamp.reported,
             online: lamp.online, strip: lamp.color, glow: lamp.glow, blocked, link_changed,
+            unknown_start: lamp.unknown_start,
             limited: raw != saved || (saved is .Some(s) && s.color_mode is .Hsv && !lamp.color)
         }
         if lamp.online {
@@ -449,9 +461,11 @@ pub fn local_review(
     desk: DeskSnapshot, preview: ScenePreview, scale: u8, solo: str,
     saved_links: Option<Vec<GangView>> = .None,
     edits: [SceneEdit] = [],
+    transition: gaffer.core.hand.Transition = .Hand,
 ) -> Option<SceneReview> {
     let d = ReviewDesk {
-        pid: desk.pid, revision: desk.revision, scale, solo: solo.clone(), tungsten: desk.options.tungsten,
+        pid: desk.pid, revision: desk.revision, scale, solo: solo.clone(),
+        options: gaffer.core.hand.Options { fade: true, soft_switch: true, ..desk.options },
         links: from_views(desk.links), lights: []
     }
     for l in desk.lights {
@@ -485,5 +499,5 @@ pub fn local_review(
     }
     if saved_links is .Some(links) { formed = from_views(links) }
     ids.sort()
-    d.plan(preview.name, ids, formed, values, edits, saved_links.is_some()).ok()
+    d.plan(preview.name, ids, formed, values, edits, saved_links.is_some(), transition).ok()
 }

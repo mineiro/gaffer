@@ -72,5 +72,5 @@ Requires **Blood `0.0.25`** and Clang 16+.
 - `blood run gaffer.tools.driver.main -- acme_panel` — create a protocol test from the binary driver example.
 - `make test-drivers` — run offline driver generator, capability and protocol tests.
 - `./build/release/gaffer-gui --demo-glow` — offline mixed-brand Studio. Test rotation, lighting and cache reuse with `blood test packages/gui/fixture_tests.blood`.
-- `make e2e` — runs 23 live end-to-end checks against `gaffer-sim`, a simulated binary panel and a Glow report peer (including mixed drivers, UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, Safe Apply, undo, MCP, TUI PTY, and 3-strike offline recovery).
+- `make e2e` — runs 24 live end-to-end checks against `gaffer-sim`, a simulated binary panel and a Glow report peer (including mixed drivers, UDP multicast mDNS, HSV strips, Mini Studio Mode, gangs, scenes, Safe Apply, timed transitions, undo, MCP, TUI PTY, and 3-strike offline recovery).
 - `make DESTDIR=/tmp/root PREFIX=/usr install` — Linux staged install (`DESTDIR`-safe; `@BINDIR@` always substitutes `$(BINDIR)`).

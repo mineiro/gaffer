@@ -84,7 +84,7 @@ priv fn compare(mut p: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
         "wipe should reposition the two existing images")?
     // Toggle power in B, keeping the split. Wait for each complete image
     // before the next key so we also exercise the asynchronous reply path.
-    p.write_all("e ")?
+    p.write_all("et ")?
     let edited = until(mut p, "\x1b8")?
     expect(edited.contains("Private draft") && edited.count("a=T,") == 1, "missing private power edit")?
     p.write_all("0")?
@@ -130,7 +130,7 @@ priv fn run_tui(r: Rig, test_case: TerminalCase) needs { pty.PtySys, std.os.Libc
             p.write_all("a")?
             let _ = until(mut p, "y Apply live")?
             p.write_all("yy")?
-            let _ = until(mut p, "Applied B")?
+            let _ = until(mut p, "Apply accepted")?
         }
         .Rejected => {
             // Even a terminal named "kitty" must actually accept the query.

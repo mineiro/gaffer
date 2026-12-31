@@ -152,7 +152,8 @@ pub struct DeskSnapshot {
     pub can_redo: bool = false,
     // Optional IPC v2 extension. Older daemons only provide scene swatches.
     pub can_plan_scene: bool = false,
-    pub can_apply_review: bool = false
+    pub can_apply_review: bool = false,
+    pub can_time_review: bool = false
 }
 
 /// An empty desk, suitable for placing an all-offline placeholder.
@@ -215,7 +216,7 @@ pub enum Request {
     SetLinkLevel { pub selector: str, pub level: i32 },
     GetLinkLevel { pub selector: str },
     SaveScene { pub name: str },
-    PlanScene { pub name: str, pub edits: Vec<SceneEdit> = [] },
+    PlanScene { pub name: str, pub edits: Vec<SceneEdit> = [], pub transition: gaffer.core.hand.Transition = .Hand },
     ApplyReview { pub ticket: str },
     CheckReview { pub ticket: str },
     ApplyScene { pub name: str },

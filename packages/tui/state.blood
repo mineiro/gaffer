@@ -94,12 +94,13 @@ pub enum Msg {
     OpenCompare,
     CompareScene { pub delta: i64 },
     CompareLight { pub id: str },
+    ReviewTiming { pub change: gaffer.ipc.TimingChange },
     ApplyReview { pub ticket: str, pub confirm: bool },
     ReviewAck { pub ticket: str, pub desk: gaffer.ipc.DeskSnapshot },
     ReviewError { pub ticket: str, pub reason: str, pub uncertain: bool },
     ReviewAgain,
     SceneReview { pub review: gaffer.ipc.SceneReview },
-    ReviewFailed { pub name: str, pub edits: Vec<gaffer.ipc.SceneEdit>, pub text: str },
+    ReviewFailed { pub name: str, pub edits: Vec<gaffer.ipc.SceneEdit>, pub text: str, pub transition: gaffer.core.hand.Transition = .Hand },
     OpenHand,
     OpenGang,
     OpenAddDevice,
@@ -1599,10 +1600,11 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
             .ReviewAgain => return compare_again(mut state)
             .CompareScene { delta } if state.comparison.apply is .Idle => return step_scene(mut state, delta),
             .SceneReview { review } => return accept_comparison(mut state, review)
-            .ReviewFailed { name, edits, text } => {
+            .ReviewTiming { change } if state.comparison.apply is .Idle => return compare_timing(mut state, change)
+            .ReviewFailed { name, edits, text, transition } => {
                 let draft = state.comparison.draft
                 if state.status is .Connected && state.comparison.review.is_none() &&
-                    name == draft.source(state.comparison.scene) && edits == draft.edits {
+                    name == draft.source(state.comparison.scene) && edits == draft.edits && transition == draft.transition {
                     state.comparison.error = text.clone()
                     return .Redraw
                 }
@@ -1751,7 +1753,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         .Unlink => begin_unlink(mut state),
         .ToggleStudio => begin_toggle_studio(mut state),
         .OpenCompare => open_compare(mut state),
-        .CompareScene { .. } | .CompareLight { .. } | .SceneReview { .. } | .ReviewFailed { .. } => .None,
+        .CompareScene { .. } | .CompareLight { .. } | .SceneReview { .. } | .ReviewFailed { .. } | .ReviewTiming { .. } => .None,
         .ApplyReview { .. } | .ReviewAck { .. } | .ReviewError { .. } | .ReviewAgain => .None
         .OpenScenes => {
             state.modal = .Scenes

@@ -228,6 +228,7 @@ fn handle_payload(mut state: AppState, move payload: gaffer.ipc.ResponsePayload)
                 state.mode is .Live && state.desk.can_plan_scene &&
                 state.studio.rehearsal.draft.accepts(review, state.desk, state.studio.rehearsal.name) {
                 if review.duration_ms == 0 { state.studio.rehearsal.draft.progress = 100 }
+                state.studio.rehearsal.timing_pending = false
                 state.studio.rehearsal.error.clear()
                 state.studio.rehearsal.plan = .Some(review)
             }
@@ -310,7 +311,7 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
         .SetLinkLevel { selector, level } => gaffer.ipc.Request.SetLinkLevel { selector, level }
         .SaveScene { name } => gaffer.ipc.Request.SaveScene { name }
         .SaveSceneOnline { name, update } => .SaveSceneOnline { name, update }
-        .PlanScene { name, edits } => .PlanScene { name, edits }
+        .PlanScene { name, edits, transition } => .PlanScene { name, edits, transition }
         .ReviewCommit { ticket, check } => {
             let apply = state.studio.rehearsal.apply
             if !apply.expects(ticket) || check != (apply is .Checking { .. }) { return }
@@ -847,6 +848,8 @@ fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     if !capture_one(review, 1100.0, 760.0, "${dir}/rehearsal.png") { ok = false }
     reduce(mut review, .DraftSelect { id: review.desk.lights[3].id.clone() })
     reduce(mut review, .DraftEdit { change: .Tone { up: true } })
+    reduce(mut review, .ReviewTiming { change: .Duration })
+    reduce(mut review, .ReviewTiming { change: .Order })
     reduce(mut review, .Scrub { progress: 40 })
     if !capture_one(review, 1100.0, 760.0, "${dir}/rehearsal_draft.png") { ok = false }
     // Simulate the daemon's acknowledgement in the headless demo. There
@@ -855,6 +858,7 @@ fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     review.mode = .Live
     review.desk.can_plan_scene = true
     review.desk.can_apply_review = true
+    review.desk.can_time_review = true
     let .Some(plan) = review.studio.rehearsal.plan.clone() else { return 1 }
     plan.ticket = "snapshot"
     handle_payload(mut review, .SceneReview { review: plan })

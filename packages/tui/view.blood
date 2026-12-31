@@ -1924,7 +1924,7 @@ priv fn desk_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMode
     }
 }
 
-priv fn panel_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMode, live: bool) {
+priv fn panel_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMode, live: bool, timing: bool) {
     v.row_keyed("panel_keys", width: .Fill, height: .fixed(14), gap: 2) { v =>
         v.col_keyed("panels", width: .Fill, height: .Fill) { v =>
             shortcuts(mut v, th, "s  SCENES", [
@@ -1964,7 +1964,8 @@ priv fn panel_shortcuts(mut v: tui.View<Msg>, th: tui.Theme, preview: PreviewMod
             ])
         }
     }
-    v.text("A  ADD LIGHT    ↑↓ change field · Enter add · Esc cancel", foreground: th.quiet.foreground)
+    let more = if timing { "    COMPARE   t time · c curve · s order" } else { "" }
+    v.text("A  ADD   Enter · Esc cancel${more}", foreground: th.quiet.foreground)
 }
 
 priv fn draw_help_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, vw: u16, vh: u16) {
@@ -1991,7 +1992,7 @@ priv fn draw_help_modal(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, vw
                 draw_btn(mut v, "close", "? / Esc Close", .CloseModal, false, th)
             }
             if vh >= 26 { v.spacer(.Fill, .fixed(1)) }
-            if panels { panel_shortcuts(mut v, th, state.preview, state.desk.can_apply_review) }
+            if panels { panel_shortcuts(mut v, th, state.preview, state.desk.can_apply_review, state.status is .Demo || state.desk.can_time_review) }
             else { desk_shortcuts(mut v, th, state.preview) }
         }
     }

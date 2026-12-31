@@ -757,6 +757,7 @@ fn err_result(id: u64, move message: str) -> HandlerResult {
 fn snapshot(s: RuntimeState, include_hidden: bool) -> gaffer.ipc.DeskSnapshot {
     let desk = s.world.to_desk_snapshot(s.version, s.build_id, s.pid, include_hidden)
     desk.can_apply_review = s.reviews.enabled
+    desk.can_time_review = s.reviews.enabled && !s.world.still
     desk
 }
 
@@ -817,7 +818,7 @@ fn handle_request(
             let desk = snapshot(s, include_hidden)
             ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
         },
-        .PlanScene { name, edits } => match s.world.plan_scene(s.pid, name, edits) {
+        .PlanScene { name, edits, transition } => match s.world.plan_scene(s.pid, name, edits, transition) {
             .Ok(review) => {
                 s.reviews.issue(s.world, mut review, now_ns)
                 ok_result(id, .SceneReview { review })

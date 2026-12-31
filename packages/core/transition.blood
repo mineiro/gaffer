@@ -1,0 +1,127 @@
+namespace gaffer.core.hand
+
+/// A one-shot choice for a reviewed move. Hand follows the desk preferences.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Transition {
+    Hand
+    Cut
+    Fade { pub ms: u32, pub curve: Curve, pub in_turn: bool }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Curve { Smooth, Linear, EaseOut }
+
+pub fn Transition.valid(t: Transition) -> bool {
+    if t is .Fade { ms, .. } { return ms >= 200 && ms <= 5000 }
+    true
+}
+
+priv fn interpolate(a: u16, b: u16, u: f64) -> u16 {
+    std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * u).to_u16()
+}
+
+// Fade the emitted level. A powered-off light can retain a very high
+// brightness; never use that stored level as a visible endpoint.
+priv fn between(
+    a: gaffer.core.state.LightState, b: gaffer.core.state.LightState, u: f64
+) -> gaffer.core.state.LightState {
+    let level = interpolate(state_light(a).to_u16(), state_light(b).to_u16(), u).to_u8()
+    let st = if b.on { b } else { a }
+    st.brightness = level
+    if !a.on || !b.on || a.color_mode != b.color_mode { return st }
+    if b.color_mode is .Hsv {
+        let arc = (b.hue.to_i32() - a.hue.to_i32() + 540) % 360 - 180
+        st.hue = gaffer.core.color.normalize_hue(a.hue.to_i32() + std.f64.round(arc.to_f64() * u).to_i32())
+        st.saturation = interpolate(a.saturation.to_u16(), b.saturation.to_u16(), u).to_u8()
+    } else if a.kelvin != b.kelvin {
+        let start = gaffer.core.color.kelvin_to_mired(a.kelvin)
+        let end = gaffer.core.color.kelvin_to_mired(b.kelvin)
+        st.kelvin = gaffer.core.color.mired_to_kelvin(interpolate(start, end, u))
+    }
+    st
+}
+
+// The endpoints here are already projected through output controls,
+// Tungsten and driver limits. Reserve an exact final step for the deadline.
+priv fn timed(a: gaffer.core.state.LightState, b: gaffer.core.state.LightState, t: Transition) -> Vec<Step> {
+    let cut = Step { at_ms: 0, state: b }
+    let .Fade { ms, curve, .. } = t else { return [cut] }
+    if !t.valid() || (!a.on && !b.on) || same_setting(a, b) { return [cut] }
+    let count = 2 * ((ms + 249) / 250)
+    let path: Vec<Step> = []
+    let last = a
+    for i in 1..count {
+        let x = i.to_f64() / count.to_f64()
+        let u = match curve {
+            .Linear => x
+            .Smooth => x * x * (3.0 - 2.0 * x)
+            .EaseOut => x * (2.0 - x)
+        }
+        let state = between(a, b, u)
+        if same_setting(last, state) || same_setting(state, b) { continue }
+        path.push(Step { at_ms: i * ms / count, state })
+        last = state
+    }
+    path.push(Step { at_ms: ms, state: b })
+    path
+}
+
+/// Members with the same key move as one instrument. Hand takes an output
+/// target before Tungsten; explicit transitions take the projected endpoint.
+pub struct Cue {
+    pub key: str,
+    pub from: gaffer.core.state.LightState,
+    pub to: gaffer.core.state.LightState
+}
+
+/// Plan in instrument-key order for deterministic ties, then return the
+/// paths in input order so a delay can never move a step to another lamp.
+pub fn sequence(cues: [Cue], options: Options, still: bool, transition: Transition = .Hand) -> Vec<Vec<Step>> {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let paths: Vec<Vec<Step>> = []
+    for i in 0..cues.len() {
+        let key = cues[i].key
+        let members = groups.remove(key) ?? []
+        members.push(i)
+        groups.insert(key.clone(), members)
+        paths.push([])
+    }
+    let keys = groups.keys()
+    keys.sort()
+    let stagger = match transition {
+        .Hand => options.in_turn
+        .Cut => false
+        .Fade { in_turn, .. } => in_turn
+    }
+    let leads: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = []
+    let order: Vec<Vec<u64>> = []
+    for key in keys {
+        let .Some(members) = groups.remove(key) else { continue }
+        let best = 0u8
+        let lead = members[0]
+        let moves: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = []
+        for i in members {
+            let c = cues[i]
+            let peak = std.num.max(c.from.brightness, c.to.brightness)
+            if peak >= best { best = peak; lead = i }
+            moves.push((c.from, c.to))
+        }
+        leads.push((cues[lead].from, cues[lead].to))
+        if transition is .Hand {
+            let plans = together(moves, options, still)
+            for j in 0..members.len() { paths[members[j]] = std.mem.take(mut plans[j]) }
+        } else {
+            for i in members { paths[i] = timed(cues[i].from, cues[i].to, transition) }
+        }
+        order.push(members)
+    }
+    if stagger {
+        let waits = in_turn(leads)
+        for g in 0..order.len() {
+            for i in order[g] {
+                for step in mut paths[i] { step.at_ms += waits[g] }
+            }
+        }
+    }
+    paths
+}

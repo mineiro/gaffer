@@ -3249,7 +3249,7 @@ pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
             studio_text(mut v, "title", title, 14.0, ui.FACE_SEMIBOLD, p.ink, 300.0)
             studio_text(mut v, "scene", name, 12.0, ui.FACE_MEDIUM, p.muted, 270.0)
             if !apply.waiting() {
-                let action = if apply is .Confirm { .. } { "Cancel Apply" } else if draft.edits.is_empty() { "End rehearsal" } else { "Discard draft & exit" }
+                let action = if apply is .Confirm { .. } { "Cancel Apply" } else if draft.edited() { "Discard draft & exit" } else { "End rehearsal" }
                 studio_button(mut v, p, "done", action, false, .EndRehearsal)
             }
             studio_button(mut v, p, "close", "Close Mini Desk", false, .CloseMiniDesk)

@@ -45,7 +45,7 @@ pub enum UiCommand {
     SetLinkLevel { selector: str, level: i32 }
     SaveScene { name: str }
     SaveSceneOnline { name: str, update: bool }
-    PlanScene { name: str, edits: Vec<gaffer.ipc.SceneEdit> = [] }
+    PlanScene { name: str, edits: Vec<gaffer.ipc.SceneEdit> = [], transition: gaffer.core.hand.Transition = .Hand }
     ReviewCommit { ticket: str, check: bool }
     ApplySceneOnline { name: str }
     ApplyScene { name: str }
@@ -212,6 +212,7 @@ pub enum Msg {
     CheckReview
     RetryReview
     DraftSource
+    ReviewTiming { change: gaffer.ipc.TimingChange }
     DraftReset
     DraftSelect { id: str }
     DraftEdit { change: gaffer.ipc.DraftChange }
@@ -2156,11 +2157,11 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         }
         if apply.waiting() && msg is .Escape | .EndRehearsal | .CloseMain { return }
         if !(apply is .Idle) && msg is .ReviewScene { .. } | .DraftReset | .DraftSource |
-            .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } { return }
+            .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } | .ReviewTiming { .. } { return }
         match msg {
             .Escape | .EndRehearsal => { end_rehearsal(mut s); return }
             .CloseMain => end_rehearsal(mut s)
-            .RetryReview | .DraftReset | .DraftSource | .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } => {
+            .RetryReview | .DraftReset | .DraftSource | .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } | .ReviewTiming { .. } => {
                 rehearsal_input(mut s, msg)
                 return
             }
@@ -2173,7 +2174,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) {
         .Rehearse { name } => begin_rehearsal(mut s, name)
         .ApplyReview { .. } | .CheckReview => ()
         .ReviewScene { forward } => step_rehearsal(mut s, forward)
-        .RetryReview | .DraftReset | .DraftSource | .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } => ()
+        .RetryReview | .DraftReset | .DraftSource | .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } | .ReviewTiming { .. } => ()
         .EndRehearsal => ()
         .StudioPageTo { page } => {
             if page is .Rehearsal { begin_rehearsal(mut s, ""); return }

@@ -19,7 +19,7 @@ pub struct Comparison {
 }
 
 fn Comparison.edited(c: Comparison) -> bool {
-    !c.draft.edits.is_empty() || !c.queued.is_empty()
+    c.draft.edited() || !c.queued.is_empty()
 }
 
 fn scene_index(desk: gaffer.ipc.DeskSnapshot, name: str) -> Option<u64> {
@@ -67,13 +67,30 @@ fn request_comparison(mut state: AppState) {
     }
     state.comparison.error.clear()
     if state.status is .Connected && state.desk.can_plan_scene && (draft.from_mix || state.desk.scenes.contains(name)) {
-        state.pending_cmds.push(.PlanScene { name, edits: draft.edits })
+        if !state.desk.can_time_review && !(draft.transition is .Hand) {
+            state.comparison.pending = .None
+            state.comparison.error = "Timing unavailable · x reset"
+            return
+        }
+        state.pending_cmds.push(.PlanScene { name, edits: draft.edits, transition: draft.transition })
     }
 }
 
 priv fn plan_edit(mut state: AppState) {
-    state.comparison.pending = std.mem.replace(mut state.comparison.review, .None)
+    if state.comparison.review.is_some() {
+        state.comparison.pending = std.mem.replace(mut state.comparison.review, .None)
+    }
     request_comparison(mut state)
+}
+
+fn compare_timing(mut state: AppState, change: gaffer.ipc.TimingChange) -> tui.Action {
+    if !(state.status is .Demo || (state.status is .Connected && state.desk.can_time_review)) { return .None }
+    if !state.comparison.draft.adjust(change) { return .None }
+    plan_edit(mut state)
+    if state.status is .Demo && compare_review(state) is .Some(r) && r.duration_ms == 0 {
+        state.comparison.draft.progress = 100
+    }
+    .Redraw
 }
 
 fn accept_comparison(mut state: AppState, review: gaffer.ipc.SceneReview) -> tui.Action {
@@ -133,8 +150,8 @@ fn compare_review(state: AppState) -> Option<gaffer.ipc.SceneReview> {
             preview.swatches[1].id == members[1].id && preview.swatches[0].gang_group == 0 &&
             preview.swatches[1].gang_group == 0 { saved = .Some(original.links) }
     }
-    if saved.is_none() && !draft.edits.is_empty() { return .None }
-    gaffer.ipc.local_review(state.desk, preview, scale, state.desk.solo_id, saved, draft.edits)
+    if saved.is_none() && draft.edited() { return .None }
+    gaffer.ipc.local_review(state.desk, preview, scale, state.desk.solo_id, saved, draft.edits, draft.transition)
 }
 
 fn compare_focus(rows: [gaffer.ipc.ReviewRow], id: str) -> u64 {
@@ -236,14 +253,15 @@ fn compare_error(mut state: AppState, ticket: str, reason: str, uncertain: bool)
 
 fn compare_ack(mut state: AppState, ticket: str, desk: gaffer.ipc.DeskSnapshot) -> tui.Action {
     if !state.comparison.apply.expects(ticket) { return .None }
-    let checked = state.comparison.apply is .Checking { .. }
+    let message = if state.comparison.apply is .Checking { .. } { "Earlier Apply accepted" }
+        else if state.comparison.review is .Some(r) { "${r.accepted()} · u Undo" } else { "Apply accepted" }
     state.comparison.apply = .Idle
     state.comparison.return_scene = .None
     let _ = close_compare(mut state)
     if state.status is .Connected && desk.pid == state.desk.pid {
         let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
     }
-    state.toast = if checked { "Desk confirmed the earlier Apply" } else { "Applied B to the desk · u Undo" }
+    state.toast = message
     state.toast_error = false
     .Redraw
 }
@@ -310,6 +328,9 @@ priv fn draft_key(mut state: AppState, code: u32) -> tui.Action {
         return .Redraw
     }
     if !draft.from_mix && !state.desk.scenes.contains(state.comparison.scene) { return .None }
+    if code == 't' { return compare_timing(mut state, .Duration) }
+    if code == 'c' { return compare_timing(mut state, .Curve) }
+    if code == 's' { return compare_timing(mut state, .Order) }
     let table = comparison_table(state)
     if table is .Some(r) && (!r.complete || r.rows.is_empty()) { return .None }
     if table.is_none() && (!state.desk.can_plan_scene || !state.comparison.error.is_empty()) { return .None }

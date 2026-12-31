@@ -9,6 +9,7 @@ struct Rehearsal {
     apply: gaffer.ipc.ReviewApply = .Idle
     selected: str = ""
     scrubbing: bool = false
+    timing_pending: bool = false
 }
 
 fn begin_rehearsal(mut s: AppState, name: str) {
@@ -77,10 +78,11 @@ fn review_ack(mut s: AppState, ticket: str, move payload: gaffer.ipc.ResponsePay
         s.studio.rehearsal.apply.interrupted()
         return
     }
-    let checked = s.studio.rehearsal.apply is .Checking { .. }
+    let message = if s.studio.rehearsal.apply is .Checking { .. } { "Earlier Apply accepted" }
+        else if s.studio.rehearsal.plan is .Some(r) { "${r.accepted()} · Undo available" } else { "Apply accepted" }
     end_rehearsal(mut s)
     studio_accept(mut s, move desk)
-    set_toast(mut s, if checked { "Desk confirmed the earlier Apply" } else { "Applied B to the desk · Undo available" }, .Ok)
+    set_toast(mut s, message, .Ok)
 }
 
 fn drop_review_requests(mut s: AppState) {
@@ -93,7 +95,7 @@ fn drop_review_requests(mut s: AppState) {
 
 fn step_rehearsal(mut s: AppState, forward: bool) {
     let n = s.desk.scenes.len()
-    if !(s.studio.page is .Rehearsal) || s.mode is .Offline || n == 0 || !s.studio.rehearsal.draft.edits.is_empty() { return }
+    if !(s.studio.page is .Rehearsal) || s.mode is .Offline || n == 0 || s.studio.rehearsal.draft.edited() { return }
     let next = if forward { 0u64 } else { n - 1 }
     for i in 0..n {
         if s.desk.scenes[i] == s.studio.rehearsal.name {
@@ -121,7 +123,7 @@ fn rehearsal_input(mut s: AppState, msg: Msg) {
     }
     if msg is .DraftSource {
         if !(s.mode is .Demo || (s.mode is .Live && s.desk.can_plan_scene)) ||
-            !s.studio.rehearsal.draft.edits.is_empty() { return }
+            s.studio.rehearsal.draft.edited() { return }
         let from_mix = !s.studio.rehearsal.draft.from_mix
         if !from_mix && s.desk.scenes.is_empty() { return }
         if !from_mix && !s.desk.scenes.contains(s.studio.rehearsal.name) {
@@ -129,6 +131,13 @@ fn rehearsal_input(mut s: AppState, msg: Msg) {
         }
         s.studio.rehearsal.draft = gaffer.ipc.SceneDraft { from_mix, editing: from_mix }
         refresh_rehearsal(mut s)
+        return
+    }
+    if msg is .ReviewTiming { change } {
+        if !s.studio.rehearsal.timing_pending && !(s.studio.rehearsal.plan is .Some(plan) && plan.complete) { return }
+        if (s.mode is .Demo || s.desk.can_time_review) && s.studio.rehearsal.draft.adjust(change) {
+            refresh_rehearsal(mut s, true)
+        }
         return
     }
     let .Some(r) = s.studio.rehearsal.plan else { return }
@@ -167,7 +176,7 @@ priv fn review_focus(s: AppState, r: gaffer.ipc.SceneReview) -> u64 {
     0
 }
 
-fn refresh_rehearsal(mut s: AppState) {
+fn refresh_rehearsal(mut s: AppState, timing: bool = false) {
     if s.studio.rehearsal.apply is .Confirm { .. } {
         if s.studio.rehearsal.plan is .Some(r) && s.studio.rehearsal.draft.ready(r, s.desk, s.studio.rehearsal.name) { return }
         reject_review(mut s, "Desk changed · review again")
@@ -175,6 +184,7 @@ fn refresh_rehearsal(mut s: AppState) {
     }
     if !(s.studio.rehearsal.apply is .Idle) { return }
     drop_review_requests(mut s)
+    s.studio.rehearsal.timing_pending = false
     s.studio.rehearsal.scrubbing = false
     s.studio.rehearsal.error.clear()
     s.studio.rehearsal.plan = .None
@@ -188,7 +198,14 @@ fn refresh_rehearsal(mut s: AppState) {
     let name = draft.source(s.studio.rehearsal.name)
     if !draft.from_mix && !s.desk.scenes.contains(name) { return }
     if s.desk.can_plan_scene && !(s.mode is .Demo) {
-        if s.mode is .Live { queue(mut s, .PlanScene { name, edits: draft.edits.clone() }) }
+        if !s.desk.can_time_review && !(draft.transition is .Hand) {
+            s.studio.rehearsal.error = "Timing unavailable on this desk. Reset B to use the Hand."
+            return
+        }
+        if s.mode is .Live {
+            s.studio.rehearsal.timing_pending = timing
+            queue(mut s, .PlanScene { name, edits: draft.edits.clone(), transition: draft.transition })
+        }
         return
     }
     let scale = if s.blackout_active { 0u8 } else { s.studio.scale }
@@ -196,7 +213,7 @@ fn refresh_rehearsal(mut s: AppState) {
         if s.mode is .Demo { s.studio.rehearsal.plan = draft.local_mix(s.desk, scale, s.studio.solo) }
         return
     }
-    if !(s.mode is .Demo) && !draft.edits.is_empty() { return }
+    if !(s.mode is .Demo) && draft.edited() { return }
     let links: Option<Vec<gaffer.ipc.GangView>> = .None
     if s.mode is .Demo {
         for snap in s.scene_snaps {
@@ -205,7 +222,7 @@ fn refresh_rehearsal(mut s: AppState) {
     }
     for preview in s.desk.scene_previews {
         if preview.name == name {
-            s.studio.rehearsal.plan = gaffer.ipc.local_review(s.desk, preview, scale, s.studio.solo, links, draft.edits)
+            s.studio.rehearsal.plan = gaffer.ipc.local_review(s.desk, preview, scale, s.studio.solo, links, draft.edits, draft.transition)
             return
         }
     }
@@ -214,7 +231,9 @@ fn refresh_rehearsal(mut s: AppState) {
 fn rehearsal_size(w: f32, h: f32) -> ui.Size {
     let inset = if w >= 820.0 { 26.0f32 } else { 16.0f32 }
     let width = std.num.max<f32>(1.0, (w - 2.0 * inset - 12.0) * 0.5)
-    ui.Size { w: width, h: std.num.min<f32>(width * 0.55, std.num.clamp<f32>(h * 0.28, 98.0, 272.0)) }
+    // Keep three complete comparison rows above the footer at minimum size.
+    let available = std.num.min<f32>(h * 0.28, h - 382.0)
+    ui.Size { w: width, h: std.num.min<f32>(width * 0.55, std.num.clamp<f32>(available, 98.0, 272.0)) }
 }
 
 priv fn setting_text(st: gaffer.core.state.LightState) -> str {
@@ -235,7 +254,7 @@ priv fn review_header(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32) {
     let pad = if std.os.macos() { 76.0f32 } else { 0.0f32 }
     let draft = s.studio.rehearsal.draft
     let name = if draft.from_mix { "Current mix" } else { s.studio.rehearsal.name.clone() }
-    let edited = !draft.edits.is_empty()
+    let edited = draft.edited()
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 9.0,
         pad: ui.Insets { left: pad, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
         studio_text(mut v, "title", "Rehearsal", 16.0, ui.FACE_SEMIBOLD, p.ink)
@@ -293,26 +312,59 @@ priv fn review_scrub(s: AppState, mut v: ui.View<Msg>, p: Look, width: f32) {
     studio_text(mut v, "amount", "${progress}%", 11.0, ui.FACE_TABULAR_MONO, p.muted)
 }
 
-priv fn review_pair(s: AppState, mut v: ui.View<Msg>, p: Look, size: ui.Size, r: gaffer.ipc.SceneReview) {
+priv fn review_pair(s: AppState, mut v: ui.View<Msg>, p: Look, size: ui.Size, timed: bool) {
+    let draft = s.studio.rehearsal.draft
+    let name = s.studio.rehearsal.name
     v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
         for saved in [false, true] {
             let key = if saved { "scene" } else { "desk" }
             v.col(key, ui.Box { w: .Fixed { pt: size.w }, h: .Hug, gap: 7.0 }, |mut v| {
-                studio_study(s, mut v, p, size.w, size.h, saved)
+                if saved && s.studio.rehearsal.timing_pending {
+                    v.row("updating", ui.Box { w: .Fill, h: .Fixed { pt: size.h }, align: .Center, justify: .Center,
+                        style: v.style(ui.Style { bg: .Some(p.well) }) }, |mut v| {
+                        studio_text(mut v, "pending", "Updating preview…", 12.0, ui.FACE_MEDIUM, p.muted)
+                    })
+                } else { studio_study(s, mut v, p, size.w, size.h, saved) }
                 v.row("label", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0 }, |mut v| {
                     let ink = if saved { p.accent_ink } else { p.muted }
                     studio_text(mut v, "side", if saved { "B" } else { "A" }, 12.5, ui.FACE_SEMIBOLD, ink)
-                    let label = if !saved { "Current mix" } else if r.name.is_empty() { "Mix draft" }
-                        else if !r.edits.is_empty() { "${r.name} · draft" } else { r.name.clone() }
+                    let label = if !saved { "Current mix" } else if draft.from_mix { "Mix draft" }
+                        else if draft.edited() { "${name} · draft" } else { name.clone() }
                     studio_line(mut v, "name", label, 12.5, ui.FACE_MEDIUM, p.ink)
-                    if saved && r.duration_ms > 0 {
+                    if saved && timed {
                         if s.mode is .Offline || !(s.studio.rehearsal.apply is .Idle) {
-                            studio_text(mut v, "paused", "Fade ${s.studio.rehearsal.draft.progress}%", 11.0, ui.FACE_MEDIUM, p.muted)
+                            studio_text(mut v, "paused", if draft.progress == 100 { "Final B" } else { "Preview ${draft.progress}%" },
+                                11.0, ui.FACE_MEDIUM, p.muted)
                         } else { review_scrub(s, mut v, p, size.w) }
                     }
                 })
             })
         }
+    })
+}
+
+priv fn review_timing(s: AppState, mut v: ui.View<Msg>, p: Look, editable: bool) {
+    let draft = s.studio.rehearsal.draft
+    v.row("timing", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0 }, |mut v| {
+        studio_text(mut v, "title", "Transition", 12.0, ui.FACE_MEDIUM, p.muted)
+        if editable {
+            studio_button(mut v, p, "duration", draft.duration_label(), !(draft.transition is .Hand), .ReviewTiming { change: .Duration })
+            v.describe_click_label("Cycle timing: Hand, 800 ms, 2 s, 5 s or Cut (T)")
+            if draft.transition is .Fade { .. } {
+                studio_button(mut v, p, "curve", draft.curve_label(), false, .ReviewTiming { change: .Curve })
+                v.describe_click_label("Cycle fade curve (C)")
+                studio_button(mut v, p, "order", draft.order_label(), false, .ReviewTiming { change: .Order })
+                v.describe_click_label("Switch between together and in turn (S)")
+            }
+        } else {
+            studio_text(mut v, "locked", draft.timing_label(), 12.0, ui.FACE_SEMIBOLD, p.ink)
+        }
+        v.space()
+        let .Some(r) = s.studio.rehearsal.plan else { return }
+        let elapsed = r.duration_ms.to_u64() * draft.progress.to_u64() / 100
+        let time = if draft.progress == 100 || r.duration_ms == 0 { r.total_time() }
+            else { "Preview ${elapsed} / ${r.duration_ms} ms" }
+        studio_text(mut v, "time", time, 11.5, ui.FACE_TABULAR_MONO, p.muted)
     })
 }
 
@@ -419,6 +471,9 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
     v.key(.Right, ui.Mods {}, .ReviewScene { forward: true })
     v.key(.Char { ch: 'm' }, ui.Mods {}, .DraftSource)
     v.key(.Char { ch: 'e' }, ui.Mods {}, .DraftSelect { id: "" })
+    v.key(.Char { ch: 't' }, ui.Mods {}, .ReviewTiming { change: .Duration })
+    v.key(.Char { ch: 'c' }, ui.Mods {}, .ReviewTiming { change: .Curve })
+    v.key(.Char { ch: 's' }, ui.Mods {}, .ReviewTiming { change: .Order })
     for i in 0..10u32 {
         v.key(.Char { ch: '0' + i }, ui.Mods {}, .Scrub { progress: (i * 10).to_u8() })
     }
@@ -434,11 +489,12 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
         if s.studio.rehearsal.plan is .Some(r) {
             let draft = s.studio.rehearsal.draft
             let editable = r.complete && !(s.mode is .Offline) && !r.rows.is_empty() && apply is .Idle
-            review_pair(s, mut v, p, size, r)
+            review_pair(s, mut v, p, size, r.duration_ms > 0)
+            if r.complete && (s.mode is .Demo || s.desk.can_time_review) { review_timing(s, mut v, p, editable) }
             v.row("summary", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0 }, |mut v| {
                 studio_line(mut v, "counts", r.summary(), 12.0, ui.FACE_MEDIUM, p.ink)
                 studio_text(mut v, "mask", review_output(s), 12.0, ui.FACE_MEDIUM, if s.blackout_active { p.warn } else { p.muted }, width * 0.46)
-                if editable && r.edits.is_empty() && !s.desk.scenes.is_empty() {
+                if editable && !draft.edited() && !s.desk.scenes.is_empty() {
                     studio_button(mut v, p, "source", if draft.from_mix { "Scenes" } else { "From mix" }, false, .DraftSource)
                 }
                 if editable && !draft.editing { studio_button(mut v, p, "edit", "Edit B", false, .DraftSelect { id: "" }) }
@@ -446,10 +502,14 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
             studio_rule(mut v, p, "head_rule")
             if editable && draft.editing { draft_controls(s, mut v, p, r) }
             review_table(s, mut v, p, r, width)
+        } else if s.studio.rehearsal.timing_pending && s.mode is .Live {
+            review_pair(s, mut v, p, size, false)
+            review_timing(s, mut v, p, true)
+            v.space()
         } else {
             let draft = s.studio.rehearsal.draft
             let mix = draft.from_mix
-            let edited = !draft.edits.is_empty()
+            let edited = draft.edited()
             let removed = !mix && !s.desk.scenes.contains(name)
             let note = if s.mode is .Offline { "Disconnected. Waiting for the desk…" }
                 else if apply is .Rejected { .. } { "Review the current desk with your draft before applying." }
@@ -490,7 +550,8 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 let block = r.apply_block()
                 let text = if !block.is_empty() { block.clone() } else if draft.progress != 100 { "Preview only · press = to see final B" }
                     else if r.ticket.is_empty() { "Apply unavailable · preview only" }
-                    else { "Final B · uses live Hand settings · saved scenes stay unchanged" }
+                    else if draft.transition is .Hand { "Final B · uses live Hand settings · saved scenes stay unchanged" }
+                    else { "Final B · timing applies once · saved scenes stay unchanged" }
                 studio_line(mut v, "note", text, 11.5, ui.FACE_MEDIUM, p.muted)
                 if draft.ready(r, s.desk, name) && !s.studio.rehearsal.scrubbing {
                     studio_button(mut v, p, "apply", "Apply B…", true, .ApplyReview { ticket: r.ticket.clone(), confirm: false })
@@ -501,12 +562,12 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 else if s.studio.rehearsal.plan is .Some(r) && !r.complete { "Swatches only · saved link modes and offsets unavailable" }
                 else if s.mode is .Demo { "Demo · simulated output" } else { "Simulated output · no changes sent" }
             studio_line(mut v, "note", message, 11.5, ui.FACE_MEDIUM, if s.mode is .Offline { p.warn } else { p.muted })
-            let keys = if s.mode is .Offline || !draft.edits.is_empty() || s.desk.scenes.is_empty() { "" }
+            let keys = if s.mode is .Offline || draft.edited() || s.desk.scenes.is_empty() { "" }
                 else { "← →  Scene     " }
             if !(s.mode is .Offline) && s.studio.rehearsal.plan is .Some(plan) && plan.duration_ms > 0 {
                 keys.push("0–9  Fade     =  End     ")
             }
-            keys.push(if draft.edits.is_empty() { "Esc  Back" } else { "Esc  Discard" })
+            keys.push(if draft.edited() { "Esc  Discard" } else { "Esc  Back" })
             studio_text(mut v, "keys", keys, 11.5, ui.FACE_MEDIUM, p.muted)
         })
     })

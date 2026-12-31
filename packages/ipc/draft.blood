@@ -6,7 +6,69 @@ pub struct SceneDraft {
     pub from_mix: bool = false,
     pub editing: bool = false,
     pub edits: Vec<SceneEdit> = [],
+    pub transition: gaffer.core.hand.Transition = .Hand,
     pub progress: u8 = 100
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimingChange { Duration, Curve, Order }
+
+pub fn SceneDraft.edited(d: SceneDraft) -> bool {
+    !d.edits.is_empty() || !(d.transition is .Hand)
+}
+
+pub fn SceneDraft.adjust(mut d: SceneDraft, change: TimingChange) -> bool {
+    if d.transition is .Fade { ms, curve, in_turn } {
+        match change {
+            .Duration => {
+                if ms >= 5000 { d.transition = .Cut }
+                else { d.transition = .Fade { ms: if ms < 2000 { 2000 } else { 5000 }, curve, in_turn } }
+            }
+            .Curve => {
+                let next: gaffer.core.hand.Curve = match curve { .Smooth => .Linear, .Linear => .EaseOut, .EaseOut => .Smooth }
+                d.transition = .Fade { ms, curve: next, in_turn }
+            }
+            .Order => d.transition = .Fade { ms, curve, in_turn: !in_turn }
+        }
+    } else if change is .Duration {
+        d.transition = if d.transition is .Cut { .Hand } else { .Fade { ms: 800, curve: .Smooth, in_turn: false } }
+    } else { return false }
+    // Compare curves at the same point in the move. A plan with no
+    // timeline returns to final B when acknowledged.
+    if d.transition is .Cut { d.progress = 100 }
+    true
+}
+
+pub fn SceneDraft.duration_label(d: SceneDraft) -> str {
+    match d.transition {
+        .Hand => "Hand"
+        .Cut => "Cut"
+        .Fade { ms, .. } => if ms % 1000 == 0 { "Fade ${ms / 1000} s" } else { "Fade ${ms} ms" }
+    }
+}
+
+pub fn SceneDraft.curve_label(d: SceneDraft) -> str {
+    let .Fade { curve, .. } = d.transition else { return "" }
+    match curve { .Linear => "Linear", .Smooth => "Smooth", .EaseOut => "Ease out" }
+}
+
+pub fn SceneDraft.order_label(d: SceneDraft) -> str {
+    let .Fade { in_turn, .. } = d.transition else { return "" }
+    if in_turn { "In turn" } else { "Together" }
+}
+
+pub fn SceneDraft.timing_label(d: SceneDraft) -> str {
+    if !(d.transition is .Fade { .. }) { return d.duration_label() }
+    let duration = if d.transition is .Fade { ms, in_turn: true, .. } { "${ms} ms each" } else { d.duration_label() }
+    "${duration} · ${d.curve_label()} · ${d.order_label()}"
+}
+
+pub fn SceneReview.total_time(r: SceneReview) -> str {
+    if r.duration_ms == 0 { "Instant" } else { "${r.duration_ms} ms total" }
+}
+
+pub fn SceneReview.accepted(r: SceneReview) -> str {
+    if r.duration_ms > 0 && r.transition is .Fade { .. } { "Fade scheduled" } else { "Apply accepted" }
 }
 
 @derive(Copy, Eq, Show)
@@ -22,7 +84,8 @@ pub fn SceneDraft.source(d: SceneDraft, scene: str) -> str {
 }
 
 pub fn SceneDraft.accepts(d: SceneDraft, review: SceneReview, desk: DeskSnapshot, scene: str) -> bool {
-    review.complete && review.matches(desk, d.source(scene), d.edits)
+    review.complete && review.transition == d.transition && (desk.can_time_review || d.transition is .Hand) &&
+        review.matches(desk, d.source(scene), d.edits)
 }
 
 /// Only the final, acknowledged B can be confirmed. A preview sample is
@@ -84,7 +147,7 @@ pub fn ReviewApply.message(a: ReviewApply) -> str {
 }
 
 pub fn SceneDraft.change(mut d: SceneDraft, review: SceneReview, id: str, change: DraftChange) -> bool {
-    if !d.editing || !review.complete || review.edits != d.edits { return false }
+    if !d.editing || !review.complete || review.edits != d.edits || review.transition != d.transition { return false }
     for row in review.rows {
         if row.id != id { continue }
         if !row.online || row.blocked { return false }
@@ -127,5 +190,5 @@ pub fn SceneDraft.change(mut d: SceneDraft, review: SceneReview, id: str, change
 
 pub fn SceneDraft.local_mix(d: SceneDraft, desk: DeskSnapshot, scale: u8, solo: str) -> Option<SceneReview> {
     let empty = ScenePreview { name: "", swatches: [], active: false, drifted: false }
-    local_review(desk, empty, scale, solo, .Some([]), d.edits)
+    local_review(desk, empty, scale, solo, .Some([]), d.edits, d.transition)
 }

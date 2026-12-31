@@ -767,6 +767,45 @@ priv fn ready_compare() -> AppState {
     state
 }
 
+test "Compare matches timing on replies, handles rapid changes and locks the chosen cue at 72 by 20" {
+    let state = ready_compare()
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = press_key(mut app, mut state, 't', 0)
+    assert state.pending_cmds.is_empty() && state.comparison.draft.transition is .Hand
+    state.desk.can_time_review = true
+    let desk = state.desk.clone()
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, .ReviewTiming { change: .Duration })
+    let old = state.comparison.draft.clone()
+    let .Some(plan) = old.local_mix(desk, 100, "") else { assert false; return }
+    plan.ticket = "earlier"
+    let _ = press_key(mut app, mut state, 'c', 0)
+    let _ = press_key(mut app, mut state, 's', 0)
+    let draft = state.comparison.draft.clone()
+    assert draft.timing_label() == "800 ms each · Linear · In turn"
+    assert state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "", edits: draft.edits.clone(), transition: draft.transition }]
+    state.pending_cmds.clear()
+    let _ = reduce(mut state, .SceneReview { review: plan })
+    let _ = reduce(mut state, .ReviewFailed { name: "", edits: draft.edits.clone(), transition: old.transition, text: "Old" })
+    assert state.comparison.review.is_none() && state.comparison.error.is_empty() && !comparison_ready(state)
+    let .Some(current) = draft.local_mix(desk, 100, "") else { assert false; return }
+    current.ticket = "later"
+    let _ = reduce(mut state, .SceneReview { review: current })
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert app.contains("c Linear") && app.contains("s In turn") && app.contains("a Apply B")
+    let _ = press_key(mut app, mut state, 'a', 0)
+    let _ = press_key(mut app, mut state, 't', 0)
+    let _ = reduce(mut state, .ReviewTiming { change: .Order })
+    let _ = redraw(mut app, state)
+    assert_layout_clean(app)
+    assert app.contains("y Apply live") && app.contains(draft.timing_label()) && !app.contains("c Linear")
+    assert app.contains("ms total") && !app.contains("scrub")
+    let _ = press_key(mut app, mut state, 'y', 0)
+    assert state.pending_cmds == [gaffer.ipc.Request.ApplyReview { ticket: "later" }] && state.desk == desk
+}
+
 test "Compare confirms only final B, filters stale clicks and keeps newer snapshots while resolving a lost reply" {
     let state = ready_compare()
     let app = tui.TestApp.new<Msg>(72, 20)
@@ -810,7 +849,7 @@ test "Compare confirms only final B, filters stale clicks and keeps newer snapsh
     let _ = reduce(mut state, .ReviewAck { ticket: "old", desk: before.clone() })
     assert state.modal is .Compare && state.pending_cmds.is_empty()
     let _ = reduce(mut state, .ReviewAck { ticket: "one", desk: before })
-    assert state.modal is .None && state.desk == other && state.toast.contains("confirmed")
+    assert state.modal is .None && state.desk == other && state.toast.contains("accepted")
 }
 
 test "Compare requires a new review after a changed desk, rejection, disconnection or a full command queue" {

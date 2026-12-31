@@ -227,7 +227,7 @@ pub fn main() -> u8 {
         let error: str = try {
             phase(bin, false)?
             phase(bin, true)?
-            std.sys.Stdio.write_out("ALL 23 E2E CHECKS PASSED\n")?
+            std.sys.Stdio.write_out("ALL 24 E2E CHECKS PASSED\n")?
             return 0
         } catch {
             Failure { message } => message,

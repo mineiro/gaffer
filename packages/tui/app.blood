@@ -265,15 +265,15 @@ pub fn worker_commands(
                     send_msg(sink, waker, move reply)
                     continue
                 }
-                let plan: Option<(str, Vec<gaffer.ipc.SceneEdit>)> = if req is .PlanScene { name, edits } {
-                    .Some((name.clone(), edits.clone()))
+                let plan: Option<(str, Vec<gaffer.ipc.SceneEdit>, gaffer.core.hand.Transition)> = if req is .PlanScene { name, edits, transition } {
+                    .Some((name.clone(), edits.clone(), transition))
                 } else { .None }
                 match send_request(sock_path, move req) {
                     .Review { review } => send_msg(sink, waker, .SceneReview { review }),
                     .Desk { desk } => send_msg(sink, waker, Msg.DeskSnapshot { desk: desk }),
                     .Failed { msg, .. } => {
-                        if plan is .Some((name, edits)) {
-                            send_msg(sink, waker, .ReviewFailed { name, edits, text: msg })
+                        if plan is .Some((name, edits, transition)) {
+                            send_msg(sink, waker, .ReviewFailed { name, edits, transition, text: msg })
                         } else { send_msg(sink, waker, Msg.CommandFailed { text: msg }) }
                     }
                     .Done => ()
