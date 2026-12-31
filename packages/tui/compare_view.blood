@@ -9,78 +9,36 @@ priv fn look(st: gaffer.core.state.LightState) -> str {
     "${power}${st.brightness}% ${color}"
 }
 
-priv fn target(state: AppState, id: str, st: gaffer.core.state.LightState) -> str {
-    let out = projected(state, id, st)
-    if out.on { "${out.brightness}%" } else { "Off" }
-}
-
-priv fn targets(state: AppState, row: CompareRow) -> str {
-    let .Some(mix) = row.mix else { return "Missing" }
-    if !row.online { return "Offline" }
-    let now = target(state, row.id, mix)
-    let .Some(saved) = row.saved else { return "${now} → —" }
-    "${now} → ${target(state, row.id, saved)}"
-}
-
-priv fn comparison_summary(rows: [CompareRow]) -> str {
-    let changed = 0u64
-    let same = 0u64
-    let offline = 0u64
-    let missing = 0u64
-    let unsaved = 0u64
-    for row in rows {
-        if row.mix.is_none() { missing += 1 }
-        else if !row.online { offline += 1 }
-        else if row.saved.is_none() { unsaved += 1 }
-        else if row.differs() { changed += 1 }
-        else { same += 1 }
-    }
-    let summary = "${changed} changed · ${same} same"
-    if offline > 0 { summary.push(" · ${offline} offline") }
-    if missing > 0 { summary.push(" · ${missing} missing") }
-    if unsaved > 0 { summary.push(" · ${unsaved} unsaved") }
-    summary
-}
-
-priv fn peers(desk: gaffer.ipc.DeskSnapshot, ids: [str]) -> str {
-    if ids.len() == 0 { return "independent" }
-    let names: Vec<str> = []
-    for id in ids {
-        let name = "${id} (missing)"
-        for lamp in desk.lights {
-            if !lamp.hidden && lamp.id == id {
-                name = if lamp.online { lamp.name.clone() } else { "${lamp.name} (offline)" }
-                break
-            }
-        }
-        names.push(name)
-    }
-    std.text.join(names, ", ")
-}
-
 priv fn draw_comparison_table(
-    mut v: tui.View<Msg>, state: AppState, th: tui.Theme, rows: [CompareRow], capacity: u64,
+    mut v: tui.View<Msg>, state: AppState, th: tui.Theme, review: gaffer.ipc.SceneReview, capacity: u64, spacer: bool,
 ) {
+    let rows = review.rows.view_of()
+    let draft = state.comparison.draft
+    let pending = state.comparison.pending.is_some()
+    let offline = state.status is .Reconnecting
     let focus = compare_focus(rows, state.comparison.light)
     let first = first_visible_row(rows.len(), focus, capacity)
-    let desk = state.desk
+    let target_w = 11u16
+    for row in rows { if row.glow { target_w = 15 } }
     v.row_keyed("summary", width: .Fill, height: .fixed(1), gap: 1) { v =>
-        v.text(comparison_summary(rows), width: .Fill, foreground: th.quiet.foreground, cut: .Right)
+        let summary = if pending { "Planning B…" } else { review.summary() }
+        v.text(summary, width: .Fill, foreground: th.quiet.foreground, cut: .Right)
         v.text("${focus + 1}/${rows.len()}", foreground: th.quiet.foreground)
     }
     v.row_keyed("columns", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { v =>
         v.text("  LIGHT", width: .Fill, foreground: th.quiet.foreground)
         v.text("MIX", width: .fixed(18), foreground: th.quiet.foreground)
-        v.text("SAVED", width: .fixed(18), foreground: th.accent.foreground)
-        v.text("TARGETS", width: .fixed(11), foreground: th.quiet.foreground)
+        v.text(if draft.edits.is_empty() && !draft.from_mix { "SAVED" } else { "DRAFT" },
+            width: .fixed(18), foreground: th.accent.foreground)
+        v.text("TARGETS", width: .fixed(target_w), foreground: th.quiet.foreground)
     }
     for i in first..std.num.min(rows.len(), first + capacity) {
         let row = rows[i]
         let focused = i == focus
         let changed = row.differs()
-        let marker = if !row.online { "!" } else if row.saved.is_none() { "–" }
-            else if changed { "Δ" } else { "=" }
-        let ink = if !row.online { th.warn.foreground } else if changed { th.accent.foreground }
+        let marker = if pending { " " } else if !row.online || row.blocked { "!" } else if changed { "Δ" }
+            else if row.saved.is_none() { "–" } else { "=" }
+        let ink = if !row.online || row.blocked { th.warn.foreground } else if changed { th.accent.foreground }
             else { th.quiet.foreground }
         v.indexed(i) { v =>
             v.row_keyed("compare_row", width: .Fill, height: .fixed(1), gap: 1,
@@ -90,41 +48,67 @@ priv fn draw_comparison_table(
                 v.text(if focused { "▸${marker}" } else { " ${marker}" }, foreground: ink, bold: true)
                 v.text_untrusted(row.name, width: .Fill, foreground: th.text.foreground, bold: focused, cut: .Right)
                 let mix = match row.mix { .Some(st) => look(st), .None => "—" }
-                let saved = match row.saved { .Some(st) => look(st), .None => "Not saved" }
+                let saved = match row.saved { .Some(st) => look(st), .None => if draft.from_mix { "Follows A" } else { "Not saved" } }
                 v.text(mix, width: .fixed(18), foreground: th.text.foreground)
-                v.text(saved, width: .fixed(18), foreground: ink, bold: changed)
-                v.text(targets(state, row), width: .fixed(11), foreground: ink)
+                v.text(if pending { "…" } else { saved }, width: .fixed(18), foreground: ink, bold: changed)
+                v.text(if pending { "…" } else { row.targets() }, width: .fixed(target_w), foreground: ink)
             }
             v.on_click(Msg.CompareLight { id: row.id.clone() })
         }
     }
-    v.spacer(.Fill, .fixed(1))
+    // Give the spacer to the notice so it never costs a fixture row.
+    if spacer { v.spacer(.Fill, .fixed(1)) }
     let selected = rows[focus]
-    let report = if !selected.online { "Unknown" } else {
-        match selected.reported { .Some(st) => look(st), .None => "Unavailable" }
+    let report = if state.status is .Demo { "Demo" } else if !selected.online { "Unknown" } else {
+        match selected.reported { .Some(st) => look(st), .None => "Unconfirmed" }
     }
-    let now = if selected.mix.is_some() { peers(desk, selected.mix_peers.view_of()) } else { "—" }
-    let saved = if selected.saved.is_some() { peers(desk, selected.saved_peers.view_of()) } else { "—" }
+    let now = if selected.mix.is_some() { review.link_text(selected.id, .A) } else { "—" }
+    let saved = if pending { "…" } else { review.link_text(selected.id, .B) }
     v.row_keyed("report", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { v =>
         v.text_untrusted(selected.name, width: .Fill, foreground: th.title.foreground, bold: true, cut: .Right)
         v.text("Reported: ${report}", foreground: th.quiet.foreground)
     }
     v.text_untrusted("Mix links    ${now}", width: .Fill, foreground: th.text.foreground, cut: .Right)
-    v.text_untrusted("Saved links  ${saved}", width: .Fill, foreground: th.accent.foreground, cut: .Right)
-    v.text("Δ level, power, color or link membership · = same · ! unavailable",
-        width: .Fill, foreground: th.quiet.foreground, cut: .Right)
-    v.text("Targets: mix → saved with current output controls", foreground: th.quiet.foreground)
+    let side = if draft.from_mix || !draft.edits.is_empty() { "Draft" } else { "Saved" }
+    v.text_untrusted("${side} links  ${saved}", width: .Fill, foreground: th.accent.foreground, cut: .Right)
+    let hint = if offline { "Last snapshot · draft controls paused" }
+        else if pending { "Waiting for the updated plan…" }
+        else if selected.blocked { "Link blocked · reconnect or unhide all members. Mix held." }
+        else if selected.limited { "Device limit · saved setting adjusted for this fixture." }
+        else if !review.complete { "Swatches only · saved link modes and offsets unavailable" }
+        else if !selected.online { "${selected.issue()} · choose an online light to edit B" }
+        else if draft.editing { "B only: +/− level · Space power · [ ] tone · ; ' saturation" }
+        else if !draft.edits.is_empty() { "Private draft · e edit B · x reset · Esc discard" }
+        else if state.desk.scenes.is_empty() { "Δ change · ! unavailable · e edit B" }
+        else { "Δ change · ! unavailable · e edit B · m switch mix/scene" }
+    v.text(hint, width: .Fill, foreground: if selected.blocked { th.warn.foreground } else { th.quiet.foreground }, cut: .Right)
+    let target = if pending {
+            if offline { "Waiting for the desk…" }
+            else if !state.comparison.error.is_empty() { "r retry · ${state.comparison.error}" }
+            else { "Queued adjustments: ${state.comparison.queued.len()}" }
+        } else if review.duration_ms > 0 {
+            let sample = if review.sample(selected, draft.progress) is .Some(st) { look(st) } else { "—" }
+            if offline { "Fade ${draft.progress}%: ${sample} · targets final" }
+                else { "Fade ${draft.progress}%: ${sample} · 0–9 scrub · = end · targets final" }
+        } else if selected.target is .Some(st) { "Target: ${look(st)} · current output controls" }
+        else if draft.from_mix && selected.online { "Follows the current mix" }
+        else { "Targets: mix → saved with current output controls" }
+    v.text_untrusted(target, width: .Fill, foreground: th.quiet.foreground, cut: .Right)
 }
 
 fn draw_compare(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan) {
     let name = state.comparison.scene.clone()
+    let draft = state.comparison.draft
     let desk = state.desk
     let index = scene_index(desk, name)
+    let offline = state.status is .Reconnecting
+    let edited = state.comparison.edited()
+    let exit = if edited { "Esc Discard" } else { "Esc Back" }
     v.col_keyed("compare", width: .Fill, height: .Fill, padding: .x(1), background: th.base) { v =>
         if plan.too_small {
             v.text("READ ONLY · Scene comparison", width: .Fill, foreground: th.accent.foreground, cut: .Right)
-            v.text_untrusted(name, width: .Fill, foreground: th.text.foreground, cut: .Right)
-            v.text("Resize to 72×20 · Esc back · q quit", width: .Fill, foreground: th.quiet.foreground, cut: .Right)
+            v.text_untrusted(if draft.from_mix { "Current mix" } else { name }, width: .Fill, foreground: th.text.foreground, cut: .Right)
+            v.text("${exit} · Resize to 72×20 · q quit", width: .Fill, foreground: th.quiet.foreground, cut: .Right)
         } else {
             v.row_keyed("review_header", width: .Fill, height: .fixed(1), gap: 2, background: th.raised) { v =>
                 v.text("GAFFER", foreground: th.text.foreground, bold: true)
@@ -139,39 +123,61 @@ fn draw_compare(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan
                 v.text("r${desk.revision}", foreground: th.quiet.foreground)
             }
             v.row_keyed("scene", width: .Fill, height: .fixed(1), gap: 1) { v =>
-                if index is .Some(i) {
+                if draft.from_mix {
+                    v.text("FROM MIX", foreground: th.accent.foreground)
+                } else if index is .Some(i) {
                     v.text("SCENE ${i + 1}/${desk.scenes.len()}", foreground: th.accent.foreground)
                 }
-                v.text_untrusted(name, width: .Fill, foreground: th.title.foreground, cut: .Right, bold: true)
-                if state.comparison.updated && index.is_some() {
+                v.text_untrusted(if draft.from_mix { "Current mix" } else { name }, width: .Fill, foreground: th.title.foreground, cut: .Right, bold: true)
+                if !draft.from_mix && state.comparison.updated && index.is_some() {
                     v.text("Updated", foreground: th.warn.foreground)
                 }
-                if desk.scenes.len() > 1 || (index.is_none() && desk.scenes.len() > 0) {
+                if edited {
+                    v.text(if offline { "Private draft" } else { "Private draft · x reset" }, foreground: th.accent.foreground)
+                } else if !offline && !draft.from_mix && (desk.scenes.len() > 1 || (index.is_none() && desk.scenes.len() > 0)) {
                     draw_btn(mut v, "previous", "← Prev", .CompareScene { delta: -1 }, false, th)
                     draw_btn(mut v, "next", "Next →", .CompareScene { delta: 1 }, false, th)
                 }
             }
-            v.text_untrusted(desk.output_summary(), width: .Fill, foreground: th.quiet.foreground, cut: .Right)
-            if index.is_none() {
-                v.text(if name.is_empty() { "No scenes yet. Use s on the desk to save one." }
+            let output = desk.output_summary()
+            if desk.options.tungsten { output.push(" · Tungsten") }
+            v.text_untrusted(output, width: .Fill, foreground: th.quiet.foreground, cut: .Right)
+            let notice = state.preview_notice()
+            if !draft.from_mix && index.is_none() {
+                v.text(if !offline && (desk.can_plan_scene || state.status is .Demo) && !edited { "Scene removed. Press m to start from the mix." }
+                    else if !offline && edited { "Scene removed. Reset B with x or discard with Esc." }
+                    else if name.is_empty() { "No scenes yet. Use s on the desk to save one." }
                     else { "Scene removed." }, foreground: th.warn.foreground)
-            } else if preview_index(desk, name) is .Some(i) {
-                let rows = compare_rows(desk, desk.scene_previews[i])
-                if rows.len() == 0 {
+            } else if comparison_table(state) is .Some(review) {
+                if review.rows.is_empty() {
                     v.text("No lights to compare.", foreground: th.quiet.foreground)
                 } else {
-                    let height = comparison_images(mut v, state, th, plan)
-                    draw_comparison_table(mut v, state, th, rows.view_of(), plan.rows.to_u64() - 11 - height)
+                    let height = comparison_images(mut v, state, th, plan, state.comparison.pending.is_some())
+                    draw_comparison_table(mut v, state, th, review, plan.rows.to_u64() - 12 - height, notice.is_empty())
                 }
+            } else if desk.can_plan_scene {
+                // Keep A at the same size and location while the daemon resolves
+                // B. Never show the previous scene under the new scene's name.
+                let _ = comparison_images(mut v, state, th, plan, true)
+                let hint = if offline { "Waiting for the desk…" }
+                    else if !state.comparison.error.is_empty() { "r retry · ${state.comparison.error}" }
+                    else { "Waiting for scene plan…" }
+                v.text_untrusted(hint, width: .Fill, foreground: th.warn.foreground, cut: .Right)
             } else {
-                v.text("Saved values unavailable for this scene.", foreground: th.warn.foreground)
+                v.text(if edited { "Draft unavailable on this daemon." } else { "Saved values unavailable for this scene." },
+                    foreground: th.warn.foreground)
             }
+            if !notice.is_empty() { draw_preview_notice(mut v, notice, th) }
             v.row_keyed("review_footer", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { v =>
-                let hint = if state.cell_preview && preview_index(desk, name).is_some() {
+                let hint = if state.preview.has_images() && (draft.from_mix || preview_index(desk, name).is_some()) {
                     if state.comparison.wipe { "w pair" } else { "w wipe" }
                 } else { "Live controls disabled" }
-                v.text("←/→ scene · ↑/↓ light · ${hint}", width: .Fill, foreground: th.text.foreground)
-                draw_btn(mut v, "close", "Esc Back", .CloseModal, true, th)
+                let action = if offline { "Paused" }
+                    else if !desk.can_plan_scene && !(state.status is .Demo) && edited { "x reset" }
+                    else if draft.editing { "r review" }
+                    else if edited || draft.from_mix { "e edit B" } else { "←/→ scene" }
+                v.text("${action} · ↑/↓ light · ${hint}", width: .Fill, foreground: th.text.foreground)
+                draw_btn(mut v, "close", exit, .CloseModal, true, th)
             }
         }
     }

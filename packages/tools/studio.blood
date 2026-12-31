@@ -113,14 +113,22 @@ fn studio(r: Rig) needs {
     passed("Master, Solo, Blackout, undo, redo, subscription and reset")?
 
     let _ = commands.call(.SaveSceneOnline { name: "studio-online", update: false })?
-    let _ = commands.call(.SetBrightnessAlone { id: left, brightness: 68 })?
+    let _ = commands.call(.SetBrightnessAlone { id: left.clone(), brightness: 68 })?
     expect_output(r, "Key Light Left", true, 68)?
     expect_output(r, "Key Light Right", true, 30)?
+    let .SceneReview { review } = commands.call(.PlanScene { name: "studio-online" })? else {
+        fail Failure { message: "missing Studio scene plan" }
+    }
+    expect(desk.can_plan_scene && review.complete && review.name == "studio-online" && review.pid == desk.pid,
+        "wrong Rehearsal metadata")?
+    expect(review.rows.any({ row => row.id == left && row.targets() == "68% → 55%" }),
+        "Rehearsal missed the saved fader")?
+    expect_output(r, "Key Light Left", true, 68)?
     let _ = commands.call(.ApplySceneOnline { name: "studio-online" })?
     expect_output(r, "Key Light Left", true, 55)?
     let _ = commands.call(.SaveSceneOnline { name: "studio-online", update: true })?
     let _ = commands.call(.DeleteScene { name: "studio-online" })?
-    passed("online scene save, recall, update and delete")?
+    passed("online scene save, read-only rehearsal, recall, update and delete")?
 }
 
 @derive(Copy, Eq, std.Json)
@@ -134,9 +142,12 @@ priv struct Counters {
 struct Snapshot {
     states: Vec<(str, gaffer.core.state.LightState)>,
     output: (u8, str, bool),
+    options: gaffer.core.hand.Options,
+    history: (bool, bool),
     links: Vec<gaffer.ipc.GangView>,
     scenes: Vec<gaffer.ipc.ScenePreview>,
     counters: Vec<Counters>,
+    settings: Vec<str>,
     config: Vec<u8>
 }
 
@@ -150,11 +161,14 @@ fn snapshot(r: Rig) -> Snapshot needs { std.sys.Net, std.sys.Unix, std.sys.Clock
     let states: Vec<(str, gaffer.core.state.LightState)> = []
     for d in desk.lights { states.push((d.id.clone(), d.state)) }
     let counters: Vec<Counters> = []
+    let settings: Vec<str> = []
     for d in r.devices {
         counters.push(std.json.decode<Counters>(http(d.port, "GET", "/_sim/stats")?)?)
+        settings.push(http(d.port, "GET", "/elgato/lights/settings")?)
     }
     Snapshot {
         states, output: (desk.master_scale, desk.solo_id, desk.blackout), links: desk.links,
-        scenes: desk.scene_previews, counters, config: std.sys.Fs.read(r.config)?
+        options: desk.options, history: (desk.can_back, desk.can_redo),
+        scenes: desk.scene_previews, counters, settings, config: std.sys.Fs.read(r.config)?
     }
 }

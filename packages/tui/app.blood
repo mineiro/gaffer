@@ -11,7 +11,10 @@ pub fn flush_pending(mut state: AppState, cmd_sink: std.sync.Sink<gaffer.ipc.Req
     while state.pending_cmds.len() > 0 {
         match state.pending_cmds.try_remove(0) {
             .Some(req) => {
-                let _ = cmd_sink.try_send(req)
+                let planning = req is .PlanScene { .. }
+                if cmd_sink.try_send(req).is_err() && planning {
+                    state.comparison.error = "Command queue full"
+                }
             },
             .None => break
         }
@@ -188,12 +191,14 @@ pub fn worker_subscription(
 
 priv enum CommandOutcome {
     Done,
+    Review { pub review: gaffer.ipc.SceneReview },
     Desk { pub desk: gaffer.ipc.DeskSnapshot },
     Failed { pub msg: str }
 }
 
 priv fn classify_payload(move payload: gaffer.ipc.ResponsePayload) -> CommandOutcome {
     match move payload {
+        .SceneReview { review } => .Review { review },
         .Desk { desk } => CommandOutcome.Desk { desk: desk },
         .Matched { desk, .. } => CommandOutcome.Desk { desk: desk },
         .BackResult { desk, .. } => CommandOutcome.Desk { desk: desk },
@@ -240,9 +245,17 @@ pub fn worker_commands(
         let got = cmd_ch.try_recv()
         match got {
             .Ok(req) => {
+                let plan: Option<(str, Vec<gaffer.ipc.SceneEdit>)> = if req is .PlanScene { name, edits } {
+                    .Some((name.clone(), edits.clone()))
+                } else { .None }
                 match send_request(sock_path, move req) {
+                    .Review { review } => send_msg(sink, waker, .SceneReview { review }),
                     .Desk { desk } => send_msg(sink, waker, Msg.DeskSnapshot { desk: desk }),
-                    .Failed { msg } => send_msg(sink, waker, Msg.CommandFailed { text: msg }),
+                    .Failed { msg } => {
+                        if plan is .Some((name, edits)) {
+                            send_msg(sink, waker, .ReviewFailed { name, edits, text: msg })
+                        } else { send_msg(sink, waker, Msg.CommandFailed { text: msg }) }
+                    }
                     .Done => ()
                 }
             },

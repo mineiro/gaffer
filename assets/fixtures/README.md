@@ -45,6 +45,20 @@ the MK.2’s target is **On**, its last report was **Off**, and the Mini has
 low battery and weak Wi-Fi. `devices_cached.png` shows the read-only list
 after losing the daemon connection.
 
+## Rehearsal
+
+Press **V** in the mixed demo to compare the warm mix with **Product Shot**.
+Select **Light Strip Pro**, raise its hue once to 227°, then press **4**.
+The [draft screenshot](rehearsal.png) shows B at 40% of the fade. The fixture
+thumbnails still show A, and **Final output A → B** shows the end levels.
+Press **0** to match the two pictures, **=** to see the end, or **Esc** to
+discard the draft.
+
+The snapshot command above writes `rehearsal.png`, `rehearsal_draft.png`
+and `rehearsal_small.png`. The linked screenshot is `rehearsal_draft.png`
+scaled to 1475 pixels wide. The small view uses the regular demo’s linked
+pair at 640×480.
+
 ## Where the shapes come from
 
 [build.js](build.js) defines original geometry from published dimensions and

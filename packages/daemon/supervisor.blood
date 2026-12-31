@@ -808,6 +808,10 @@ fn handle_request(
             let desk = snapshot(s, include_hidden)
             ok_result(id, gaffer.ipc.ResponsePayload.Desk { desk: desk })
         },
+        .PlanScene { name, edits } => match s.world.plan_scene(s.pid, name, edits) {
+            .Ok(review) => ok_result(id, .SceneReview { review }),
+            .Err(reason) => err_result(id, reason)
+        },
         .GetLight { selector } => {
             match first_selected(s, selector) {
                 .Some(lid) => {

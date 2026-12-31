@@ -129,6 +129,7 @@ priv fn rail_pages(s: AppState, mut v: ui.View<Msg>, p: Look) {
         rail_link(mut v, p, "nav_mixer", .Mixer, "Mixer", page is .Mixer, "", false, false, .StudioPageTo { page: .Mixer })
         rail_link(mut v, p, "nav_devices", .Devices, "Devices", page is .Devices, if offline > 0u64 { "${offline}" } else { "" }, true, false, .StudioPageTo { page: .Devices })
         rail_link(mut v, p, "nav_changes", .Changes, "Changes", page is .Changes, if changed > 0u64 { "${changed}" } else { "" }, false, false, .StudioPageTo { page: .Changes })
+        rail_link(mut v, p, "nav_rehearsal", .Preview, "Rehearsal", false, "V", false, false, .Rehearse { name: "" })
     })
 }
 

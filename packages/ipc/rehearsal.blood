@@ -1,0 +1,446 @@
+namespace gaffer.ipc
+
+/// Absolute, private overrides. IDs are exact; selectors and relative changes
+/// have no meaning in a review. An empty scene name starts at the current mix.
+@derive(Eq, Show, std.Json)
+pub struct SceneEdit {
+    pub id: str,
+    pub state: gaffer.core.state.LightState
+}
+
+/// Targets are projected output, never readback. An unavailable group keeps
+/// its A output in the picture; its proposed settings remain inspectable.
+@derive(Eq, Show, std.Json)
+pub struct ReviewRow {
+    pub id: str,
+    pub name: str,
+    pub mix: Option<gaffer.core.state.LightState> = .None,
+    pub saved: Option<gaffer.core.state.LightState> = .None,
+    pub reported: Option<gaffer.core.state.LightState> = .None,
+    pub current: Option<gaffer.core.state.LightState> = .None,
+    pub target: Option<gaffer.core.state.LightState> = .None,
+    pub online: bool = false,
+    pub hidden: bool = false,
+    pub blocked: bool = false,
+    pub limited: bool = false,
+    pub link_changed: bool = false,
+    pub strip: bool = false,
+    pub glow: bool = false,
+    pub fade: Vec<gaffer.core.hand.Step> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SceneReview {
+    pub name: str,
+    pub pid: i32,
+    pub revision: u64,
+    pub rows: Vec<ReviewRow>,
+    pub before: Vec<gaffer.core.link.Link>,
+    pub after: Vec<gaffer.core.link.Link>,
+    pub complete: bool,
+    pub edits: Vec<SceneEdit> = [],
+    pub duration_ms: u32 = 0
+}
+
+pub fn SceneReview.matches(r: SceneReview, desk: DeskSnapshot, name: str, edits: [SceneEdit] = []) -> bool {
+    r.pid == desk.pid && r.revision == desk.revision && r.name == name && (name.is_empty() || desk.scenes.contains(name)) &&
+        r.edits.view_of() == edits
+}
+
+pub fn ReviewRow.differs(r: ReviewRow) -> bool {
+    if !r.online || r.blocked { return false }
+    if r.link_changed { return true }
+    let .Some(a) = r.mix else { return false }
+    let .Some(b) = r.saved else { return false }
+    !gaffer.core.hand.same_setting(a, b)
+}
+
+pub fn ReviewRow.issue(r: ReviewRow) -> str {
+    if r.hidden { return "Hidden" }
+    if r.mix.is_none() { return "Missing" }
+    if !r.online { return "Offline" }
+    if r.blocked { return "Link blocked" }
+    if r.limited { return "Device limit" }
+    if r.link_changed { return "Link change" }
+    if r.saved.is_none() { return "Not saved" }
+    ""
+}
+
+pub fn ReviewRow.level(r: ReviewRow, st: gaffer.core.state.LightState) -> str {
+    if !st.on { return "Off" }
+    if r.glow { return "${gaffer.core.glow.lumens(st.brightness)} lm" }
+    "${st.brightness}%"
+}
+
+pub fn ReviewRow.targets(r: ReviewRow) -> str {
+    let .Some(a) = r.current else { return r.issue() }
+    if r.blocked { return "Blocked" }
+    let b = r.target ?? a
+    "${r.level(a)} → ${r.level(b)}"
+}
+
+pub fn SceneReview.summary(r: SceneReview) -> str {
+    let changed = 0u64
+    let same = 0u64
+    let offline = 0u64
+    let missing = 0u64
+    let hidden = 0u64
+    let unsaved = 0u64
+    let blocked = 0u64
+    for row in r.rows {
+        if row.hidden { hidden += 1 }
+        else if row.mix.is_none() { missing += 1 }
+        else if !row.online { offline += 1 }
+        else if row.blocked { blocked += 1 }
+        else if row.differs() { changed += 1 }
+        else if row.saved.is_none() { unsaved += 1 }
+        else { same += 1 }
+    }
+    let text = "${changed} changed · ${same} same"
+    if blocked > 0 { text.push(" · ${blocked} blocked") }
+    if offline > 0 { text.push(" · ${offline} offline") }
+    if missing > 0 { text.push(" · ${missing} missing") }
+    if hidden > 0 { text.push(" · ${hidden} hidden") }
+    if unsaved > 0 {
+        text.push(if r.name.is_empty() { " · ${unsaved} following A" } else { " · ${unsaved} unsaved" })
+    }
+    text
+}
+
+pub fn SceneReview.sample(r: SceneReview, row: ReviewRow, percent: u8) -> Option<gaffer.core.state.LightState> {
+    if percent == 0 || row.target.is_none() { return row.current }
+    if percent >= 100 { return row.target }
+    let time = r.duration_ms.to_u64() * percent.to_u64() / 100
+    let out = row.current
+    for step in row.fade {
+        if step.at_ms.to_u64() > time { break }
+        out = .Some(step.state)
+    }
+    out
+}
+
+/// A always follows the mix; B uses the proposed links and sampled output.
+@derive(Copy)
+pub enum ReviewSide { A, B }
+
+pub fn SceneReview.mix(r: SceneReview, side: ReviewSide, light_theme: bool, percent: u8 = 100) -> gaffer.core.study.StudyMix {
+    let lamps: Vec<gaffer.core.study.Lamp> = []
+    for row in r.rows {
+        if row.mix.is_none() { continue }
+        let out = if side is .B { r.sample(row, percent) } else { row.current }
+        let state = out ?? gaffer.core.state.LightState.default()
+        let rgb = match state.color_mode {
+            .Hsv => gaffer.core.color.hsv_to_rgb(state.hue, state.saturation, 100),
+            .Cct => gaffer.core.color.kelvin_to_rgb(state.kelvin)
+        }
+        let level = if !state.on { 0.0f32 } else if row.glow {
+            100.0f32 * gaffer.core.glow.lumens(state.brightness).to_f32() / gaffer.core.glow.MAX_LUMENS.to_f32()
+        } else { state.brightness.to_f32() }
+        lamps.push(gaffer.core.study.Lamp { color: rgb, strip: row.strip, level })
+    }
+    gaffer.core.study.mix(lamps.view_of(), light_theme)
+}
+
+priv fn link_at(links: [gaffer.core.link.Link], id: str) -> Option<u64> {
+    for i in 0..links.len() {
+        if links[i].contains(id) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneReview.link_text(r: SceneReview, id: str, side: ReviewSide, compact: bool = false) -> str {
+    if side is .B { return describe_link(r, r.after, id, r.complete, compact) }
+    describe_link(r, r.before, id, true, compact)
+}
+
+priv fn describe_link(r: SceneReview, links: [gaffer.core.link.Link], id: str, exact: bool, compact: bool) -> str {
+    let .Some(i) = link_at(links, id) else { return "independent" }
+    let link = links[i]
+    let peers: Vec<str> = []
+    for member in link.offsets {
+        if member.id == id { continue }
+        let name = "${member.id} (missing)"
+        for row in r.rows {
+            if row.id != member.id { continue }
+            name = if row.online { row.name.clone() } else { "${row.name} (${row.issue()})" }
+            break
+        }
+        if exact && member.id == link.reference && (!compact || link.len() > 2) { name.push(" (lead)") }
+        peers.push(name)
+    }
+    let text = ""
+    if exact {
+        text.push(link.mode.as_str())
+        let offset = link.offset_of(id) ?? 0
+        if link.mode is .Offset && (!compact || offset != 0 || id != link.reference) { text.push(" ${offset}") }
+        if id == link.reference { text.push(if compact { " lead" } else { " · lead" }) }
+        text.push(" · ")
+    }
+    text.push(std.text.join(peers, ", "))
+    text
+}
+
+/// Only pure inputs cross into the planner. No driver routes, clocks,
+/// pending jobs, undo stacks, or persistence handles.
+pub struct ReviewLamp {
+    pub id: str,
+    pub name: str,
+    pub state: gaffer.core.state.LightState,
+    pub reported: Option<gaffer.core.state.LightState>,
+    pub online: bool,
+    pub hidden: bool,
+    pub color: bool,
+    pub glow: bool,
+    pub temperature: gaffer.core.state.Temperature
+}
+
+pub struct ReviewDesk {
+    pub pid: i32,
+    pub revision: u64,
+    pub lights: Vec<ReviewLamp>,
+    pub links: Vec<gaffer.core.link.Link>,
+    pub scale: u8,
+    pub solo: str,
+    pub tungsten: bool
+}
+
+priv fn projected(d: ReviewDesk, light: ReviewLamp, st: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
+    let output = gaffer.core.state.output_state(st, light.id, d.scale, d.solo)
+    display_state(light, gaffer.core.hand.shown(output, d.tungsten))
+}
+
+priv fn display_state(light: ReviewLamp, shown: gaffer.core.state.LightState) -> gaffer.core.state.LightState {
+    if !light.color && shown.color_mode is .Hsv {
+        return light.temperature.limit(gaffer.core.state.LightState.cct(shown.on, shown.brightness, shown.kelvin), false)
+    }
+    light.temperature.limit(shown, light.color)
+}
+
+// A simultaneous fade study, independent of live motion preferences. Use
+// The Hand's actual per-gang samples, starting at A (never at readback).
+// The timeline travels with the review; scrubbing never talks to a device.
+priv fn sample_fade(mut r: SceneReview, d: ReviewDesk) {
+    let options = gaffer.core.hand.Options { fade: true, soft_switch: true, tungsten: d.tungsten, in_turn: false, nod: false }
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let fixtures: Map<str, u64> = Map.new()
+    for i in 0..d.lights.len() { fixtures.insert(d.lights[i].id.clone(), i) }
+    for i in 0..r.rows.len() {
+        let row = r.rows[i]
+        if row.target.is_none() || row.target == row.current { continue }
+        let key = if link_at(r.after, row.id) is .Some(ix) { r.after[ix].reference.clone() } else { row.id.clone() }
+        let group = groups.remove(key) ?? []
+        group.push(i)
+        groups.insert(key, group)
+    }
+    for pair in move groups.into_entries() {
+        let indices = pair.1
+        let moves: Vec<(gaffer.core.state.LightState, gaffer.core.state.LightState)> = []
+        for i in indices {
+            let row = r.rows[i]
+            let .Some(from) = row.current else { return }
+            let .Some(to) = row.saved else { return }
+            moves.push((from, gaffer.core.state.output_state(to, row.id, d.scale, d.solo)))
+        }
+        let paths = gaffer.core.hand.together(moves, options, false)
+        for j in 0..indices.len() {
+            let i = indices[j]
+            let .Some(ix) = fixtures.get_cloned_str(r.rows[i].id) else { continue }
+            for step in paths[j] {
+                r.rows[i].fade.push(gaffer.core.hand.Step {
+                    at_ms: step.at_ms, state: display_state(d.lights[ix], step.state)
+                })
+                r.duration_ms = std.num.max(r.duration_ms, step.at_ms)
+            }
+        }
+    }
+}
+
+/// Removing a named member can dissolve a current gang or change the lead
+/// for unsaved peers. Preserve the residual link in either case.
+priv fn proposed_links(
+    before: [gaffer.core.link.Link], detach: [str], formed: [gaffer.core.link.Link],
+) -> Vec<gaffer.core.link.Link> {
+    let after: Vec<gaffer.core.link.Link> = []
+    for old in before {
+        let link = old.clone()
+        for id in detach { link.remove(id) }
+        if link.len() >= 2 { after.push(link) }
+    }
+    for link in formed { after.push(link.clone()) }
+    after
+}
+
+priv fn different_link(r: SceneReview, id: str) -> bool {
+    let a = link_at(r.before, id)
+    let b = link_at(r.after, id)
+    if a is .Some(i) && b is .Some(j) {
+        if r.complete { return r.before[i] != r.after[j] }
+        return r.before[i].members() != r.after[j].members()
+    }
+    a.is_some() != b.is_some()
+}
+
+// A regrouping can connect several old and new gangs. Propagate a missing
+// member across the whole component, without blocking unrelated instruments.
+priv fn spread(links: [gaffer.core.link.Link], mut unavailable: Set<str>) {
+    for link in links {
+        let blocked = link.offsets.any({ member => unavailable.contains_str(member.id) })
+        if blocked {
+            for member in link.offsets { let _ = unavailable.insert(member.id.clone()) }
+        }
+    }
+}
+
+pub fn ReviewDesk.plan(
+    d: ReviewDesk, name: str, detach: [str], formed: [gaffer.core.link.Link],
+    values: [(str, gaffer.core.state.LightState)], edits: [SceneEdit], complete: bool,
+) -> Result<SceneReview, str> {
+    let r = SceneReview {
+        pid: d.pid, revision: d.revision, name: name.clone(), complete,
+        before: d.links.clone(), after: proposed_links(d.links, detach, formed), rows: []
+    }
+    let wanted: Map<str, gaffer.core.state.LightState> = Map.new()
+    for pair in values {
+        if wanted.contains_str(pair.0) { return .Err("Duplicate fixture in scene: ${pair.0}") }
+        wanted.insert(pair.0.clone(), pair.1)
+    }
+    let available: Set<str> = Set.new()
+    let hidden: Set<str> = Set.new()
+    let known: Set<str> = Set.new()
+    for lamp in d.lights {
+        if !known.insert(lamp.id.clone()) { return .Err("Duplicate fixture on desk: ${lamp.id}") }
+        if lamp.hidden { let _ = hidden.insert(lamp.id.clone()) }
+        else if lamp.online { let _ = available.insert(lamp.id.clone()) }
+    }
+    let edited: Set<str> = Set.new()
+    for edit in edits {
+        r.edits.push(edit.clone())
+        if !known.contains_str(edit.id) || edit.state != edit.state.clamped() {
+            return .Err("Unknown fixture or invalid setting: ${edit.id}")
+        }
+        if link_at(r.after, edit.id) is .Some(i) {
+            let link = r.after[i]
+            if !edited.insert(link.reference.clone()) { return .Err("Only one edit per linked group") }
+            let offset = link.offset_of(edit.id) ?? 0
+            if edit.state.brightness.to_i64() - offset.to_i64() > std.i32.MAX.to_i64() {
+                return .Err("Invalid link offset for ${edit.id}")
+            }
+            let states = link.resolve(edit.id, edit.state)
+            let entries = states.into_entries()
+            for pair in move entries { wanted.insert(pair.0, pair.1) }
+        } else {
+            if !edited.insert(edit.id.clone()) { return .Err("Duplicate fixture edit") }
+            wanted.insert(edit.id.clone(), edit.state)
+        }
+    }
+    let ids = wanted.keys()
+    let unavailable: Set<str> = Set.new()
+    for id in ids {
+        if !available.contains_str(id) { let _ = unavailable.insert(id.clone()) }
+    }
+    for link in r.before {
+        for m in link.offsets {
+            if !available.contains_str(m.id) { let _ = unavailable.insert(m.id.clone()) }
+        }
+    }
+    if complete {
+        loop {
+            let n = unavailable.len()
+            spread(r.before, mut unavailable)
+            spread(r.after, mut unavailable)
+            if n == unavailable.len() { break }
+        }
+    }
+    for lamp in d.lights {
+        if lamp.hidden { continue }
+        let id = lamp.id.clone()
+        let raw = wanted.get_cloned_str(id)
+        let saved: Option<gaffer.core.state.LightState> = match raw {
+            .Some(st) => Option.Some(lamp.temperature.limit(st, lamp.color)),
+            .None => .None
+        }
+        let link_changed = different_link(r, id)
+        let blocked = lamp.online && (raw.is_some() || link_changed) && unavailable.contains_str(id)
+        let row = ReviewRow {
+            id, name: lamp.name.clone(), mix: .Some(lamp.state), saved, reported: lamp.reported,
+            online: lamp.online, strip: lamp.color, glow: lamp.glow, blocked, link_changed,
+            limited: raw != saved || (saved is .Some(s) && s.color_mode is .Hsv && !lamp.color)
+        }
+        if lamp.online {
+            row.current = .Some(projected(d, lamp, lamp.state))
+            if !blocked && saved is .Some(st) { row.target = .Some(projected(d, lamp, st)) }
+        }
+        r.rows.push(row)
+    }
+    // Even an unsaved, unavailable peer can prevent a detach.
+    for link in r.before {
+        for m in link.offsets {
+            if (!known.contains_str(m.id) || hidden.contains_str(m.id)) && different_link(r, m.id) && !ids.contains(m.id) {
+                ids.push(m.id.clone())
+            }
+        }
+    }
+    for id in ids {
+        if known.contains_str(id) && !hidden.contains_str(id) { continue }
+        r.rows.push(ReviewRow {
+            id: id.clone(), name: id.clone(), hidden: hidden.contains_str(id),
+            saved: wanted.get_cloned_str(id), link_changed: different_link(r, id)
+        })
+    }
+    if complete { sample_fade(mut r, d) }
+    .Ok(r)
+}
+
+priv fn from_views(views: [GangView]) -> Vec<gaffer.core.link.Link> {
+    let links: Vec<gaffer.core.link.Link> = []
+    for g in views {
+        let mode = gaffer.core.link.LinkMode.parse(g.mode) ?? .Offset
+        links.push(gaffer.core.link.Link.from_parts(mode, .Some(g.reference.clone()), g.members))
+    }
+    links
+}
+
+/// Hardware-free demos know their saved links. On an older daemon retain
+/// membership-only comparison and explicitly mark the result as incomplete.
+pub fn local_review(
+    desk: DeskSnapshot, preview: ScenePreview, scale: u8, solo: str,
+    saved_links: Option<Vec<GangView>> = .None,
+    edits: [SceneEdit] = [],
+) -> Option<SceneReview> {
+    let d = ReviewDesk {
+        pid: desk.pid, revision: desk.revision, scale, solo: solo.clone(), tungsten: desk.options.tungsten,
+        links: from_views(desk.links), lights: []
+    }
+    for l in desk.lights {
+        if l.is_group { continue }
+        let glow = l.is_litra_glow()
+        let temperature: gaffer.core.state.Temperature = if glow {
+            .Kelvin { min: gaffer.core.glow.MIN_KELVIN, max: gaffer.core.glow.MAX_KELVIN, step: gaffer.core.glow.STEP }
+        } else { .ElgatoMired }
+        d.lights.push(ReviewLamp {
+            id: l.id.clone(), name: l.name.clone(), state: l.state, reported: l.reported,
+            online: l.online, hidden: l.hidden, color: l.capabilities.supports_color, glow, temperature
+        })
+    }
+    let values: Vec<(str, gaffer.core.state.LightState)> = []
+    let ids: Vec<str> = []
+    let formed: Vec<gaffer.core.link.Link> = []
+    let groups: Set<i32> = Set.new()
+    for sw in preview.swatches {
+        ids.push(sw.id.clone())
+        values.push((sw.id.clone(), gaffer.core.state.LightState {
+            on: sw.on, brightness: sw.brightness, color_mode: sw.color_mode,
+            kelvin: sw.kelvin, hue: sw.hue, saturation: sw.saturation
+        }))
+        if saved_links.is_none() && sw.gang_group >= 0 && groups.insert(sw.gang_group) {
+            let peers: Vec<str> = []
+            for other in preview.swatches {
+                if other.gang_group == sw.gang_group { peers.push(other.id.clone()) }
+            }
+            if peers.len() >= 2 { formed.push(gaffer.core.link.Link.mirror(peers)) }
+        }
+    }
+    if saved_links is .Some(links) { formed = from_views(links) }
+    ids.sort()
+    d.plan(preview.name, ids, formed, values, edits, saved_links.is_some()).ok()
+}

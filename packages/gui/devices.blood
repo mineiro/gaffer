@@ -35,7 +35,7 @@ fn device_detail(l: gaffer.ipc.LightView, connected: bool) -> str {
     if model != "Unknown" && dev_model_key(model) != dev_model_key(l.name) {
         out = dev_join(out, model)
     }
-    out = dev_join(out, if is_litra_glow(l) { "USB · Experimental" } else { l.address })
+    out = dev_join(out, if l.is_litra_glow() { "USB · Experimental" } else { l.address })
     if connected && l.battery is .Some(b) && !low_battery(l) {
         out = dev_join(out, "Battery ${b.level_percent()}%")
     }

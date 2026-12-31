@@ -172,9 +172,8 @@ test "desk_renders_full_console_at_120x36" {
     assert app.contains("SERIAL")
     assert app.contains("SN-STUDIO-205")
     assert !app.contains("KIND")
-    // Footer hints.
-    assert app.contains("Help")
-    assert app.contains("Quit")
+    assert app.contains("OUTPUT ▆▅▇░× Master 100% 3 of 4 lit")
+    assert app.contains("? Shortcuts") && !app.contains("Space Power")
 }
 
 test "desk_renders_cleanly_at_80x24" {
@@ -211,10 +210,9 @@ test "desk_renders_cleanly_at_80x24" {
     assert app.contains("+10%")
     assert app.contains("Mode: CCT")
     assert app.contains("Unlink")
-    assert app.contains("Help")
-    assert app.contains("Quit")
-    // Compact Hand labels at 80 cols only.
-    assert !app.contains("Tungsten")
+    assert app.contains("? Help")
+    assert app.contains("Master 100% 3 of 4 lit")
+    assert app.contains("Tungsten") && app.contains("Soft Switch")
     // No wide-only optical rail at 80 cols.
     assert !app.contains("7000K")
 }
@@ -225,10 +223,10 @@ test "minimum_size_guard_at_60x15_and_plan_budget" {
     let p_ok: Plan = Plan.of(72, 20)
     assert !p_ok.too_small
     let p_wide: Plan = Plan.of(120, 36)
-    assert p_wide.wide && p_wide.spelled_hand && p_wide.show_rail
+    assert p_wide.wide && p_wide.show_rail
     assert p_wide.fader_cells >= 16u64 && p_wide.fader_cells <= 24u64
     let p_80: Plan = Plan.of(80, 24)
-    assert !p_80.wide && !p_80.spelled_hand
+    assert !p_80.wide && !p_80.show_rail
     assert p_80.fader_cells >= 16u64 && p_80.fader_cells <= 24u64
 
     let state = demo()
@@ -595,6 +593,7 @@ test "live output follows daemon snapshots, skips stale replies and resets witho
     let _ = reduce(mut state, .DeskSnapshot { desk: stale })
     let _ = redraw(mut app, state)
     assert app.contains("BLACKOUT") && app.contains("Master 50%") && app.contains("SOLO")
+    assert app.contains("OUTPUT ░░░░× Master 50% SOLO · Key Light")
     assert app.contains("X reset output")
     let _ = press_key(mut app, mut state, 'B', 0)
     assert last_req(state) is .SetBlackout { on: false }
@@ -602,9 +601,38 @@ test "live output follows daemon snapshots, skips stale replies and resets witho
     assert last_req(state) is .ResetOutput
     assert state.pending_cmds.len() == 2 && state.desk == desk
     let _ = reduce(mut state, .Disconnected { reason: "offline" })
+    let _ = redraw(mut app, state)
+    assert app.contains("Output unknown") && !app.contains("Master 50%") && !app.contains("X reset output")
     let _ = press_key(mut app, mut state, 'B', 0)
     let _ = press_key(mut app, mut state, 'X', 0)
     assert state.pending_cmds.len() == 2
+}
+
+test "the output meter follows the entire mix, masks and physical minimums without touching faders" {
+    let state = demo()
+    let app = tui.TestApp.new<Msg>(120, 36)
+    state.filter = "Rim"
+    state.desk.master_scale = 50
+    let _ = redraw(mut app, state)
+    assert app.contains("OUTPUT ▄▃▄░× Master 50% 3 of 4 lit")
+    state.desk.solo_id = state.desk.lights[1].id.clone()
+    let _ = redraw(mut app, state)
+    assert app.contains("OUTPUT ░▃░░× Master 50% SOLO · Fill Light")
+    state.desk.solo_id = ""
+    state.desk.lights[1].hidden = true
+    state.desk.lights[0].state.brightness = 0
+    recompute_group(mut state.desk)
+    let _ = redraw(mut app, state)
+    assert app.contains("OUTPUT ░▄░× Master 50% 1 of 3 lit")
+    state.desk.lights[0].kind = .Unknown
+    state.desk.lights[0].capabilities.model_name = gaffer.core.glow.MODEL
+    let _ = redraw(mut app, state)
+    assert app.contains("OUTPUT ▂▄░× Master 50% 2 of 3 lit")
+    state.desk.master_scale = 0
+    let _ = redraw(mut app, state)
+    assert app.contains("OUTPUT ░░░× Master 0% 0 of 3 lit")
+    assert state.desk.lights[0].state.on && state.desk.lights[0].state.brightness == 0
+    assert state.pending_cmds.is_empty()
 }
 
 test "blackout_is_reversible_and_restores_only_lit_lamps" {
@@ -720,6 +748,211 @@ test "name_anchored_selection_survives_snapshot_reorder" {
 
 // ---------------------------------------------------------------------------
 // Modals
+
+test "TUI private draft keeps live controls disabled and scrubs without another request" {
+    let desk = demo_desk()
+    // A small move near full brightness is a single immediate step. At
+    // these lower levels The Hand gives us a timed transition to scrub.
+    desk.lights[0].state.brightness = 20
+    desk.lights[1].state.brightness = 6
+    desk.can_plan_scene = true
+    let state = AppState.empty(desk, .Connected)
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = press_key(mut app, mut state, 'm', 0)
+    let draft = state.comparison.draft.clone()
+    assert draft.from_mix && draft.editing
+    assert state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "" }]
+    let .Some(base) = draft.local_mix(desk, 100, "") else { assert false; return }
+    let _ = reduce(mut state, .SceneReview { review: base.clone() })
+    let _ = press_key(mut app, mut state, '+', 0)
+    let changed = state.comparison.draft.clone()
+    assert changed.edits.len() == 1 && changed.edits[0].state.brightness == 25
+    assert state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "", edits: changed.edits.clone() }]
+    state.pending_cmds.clear()
+    let _ = reduce(mut state, .SceneReview { review: base })
+    let _ = reduce(mut state, .ReviewFailed { name: "Interview", edits: [], text: "Stale" })
+    assert state.comparison.review.is_none() && state.comparison.error.is_empty()
+    let .Some(plan) = changed.local_mix(desk, 100, "") else { assert false; return }
+    assert plan.duration_ms > 0 && plan.rows[1].saved is .Some(fill) && fill.brightness == 11
+    let _ = reduce(mut state, .SceneReview { review: plan })
+    let _ = press_key(mut app, mut state, '0', 0)
+    assert state.comparison.draft.progress == 0
+    assert preview_mix(state, true).c == preview_mix(state, false).c
+    let _ = press_key(mut app, mut state, '=', 0)
+    assert preview_mix(state, true).c != preview_mix(state, false).c
+    let _ = press_key(mut app, mut state, 'w', 0)
+    let _ = press_key(mut app, mut state, 'r', 0)
+    let _ = press_key(mut app, mut state, 'l', 0)
+    let _ = press_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    let _ = redraw(mut app, state)
+    assert app.contains("Private draft") && app.contains("Follows A") && app.contains("DRAFT")
+    assert !state.comparison.draft.editing && state.comparison.wipe && state.pending_cmds.is_empty()
+    assert_layout_clean(app)
+    let _ = press_key(mut app, mut state, 'x', 0)
+    assert state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "" }]
+    let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.desk == desk && state.pending_cmds.is_empty() && state.comparison.draft.edits.is_empty()
+}
+
+test "TUI holds A while editing, coalesces key repeats and waits for final B before review" {
+    let desk = demo_desk()
+    desk.can_plan_scene = true
+    let state = AppState.empty(desk, .Connected)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = press_key(mut app, mut state, 'm', 0)
+    let .Some(base) = state.comparison.draft.local_mix(desk, 100, "") else { assert false; return }
+    let _ = reduce(mut state, .SceneReview { review: base })
+    let keys: Vec<u32> = ['+', '+', '+', 'r']
+    for key in keys { let _ = press_key(mut app, mut state, key, 0) }
+    let _ = redraw(mut app, state)
+    assert app.contains("Planning B") && app.contains("Esc Discard") && app.contains("Key Light")
+    assert !app.contains("83%") && state.comparison.queued.len() == 1
+    assert state.comparison.draft.edits[0].state.brightness == 83
+    let .Some(first) = state.comparison.draft.local_mix(desk, 100, "") else { assert false; return }
+    let _ = reduce(mut state, .SceneReview { review: first })
+    assert state.comparison.queued.is_empty() && state.comparison.draft.edits[0].state.brightness == 93
+    assert state.pending_cmds.len() == 1 && state.pending_cmds[0] is .PlanScene { .. }
+    let .Some(final) = state.comparison.draft.local_mix(desk, 100, "") else { assert false; return }
+    let _ = reduce(mut state, .SceneReview { review: final })
+    let _ = redraw(mut app, state)
+    assert app.contains("78% → 93%") && app.contains("64% → 79%") && !state.comparison.draft.editing
+    assert state.desk == desk
+    assert_layout_clean(app)
+}
+
+test "fast mix edits and retries stay on the selected ID across a newer snapshot" {
+    let desk = demo_desk()
+    desk.can_plan_scene = true
+    desk.options.tungsten = true
+    let state = AppState.empty(desk, .Connected)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = reduce(mut state, .OpenCompare)
+    let id = state.comparison.light.clone()
+    let keys: Vec<u32> = ['m', '+', '+', 'm', 'l']
+    for key in keys { let _ = press_key(mut app, mut state, key, 0) }
+    assert state.comparison.draft.from_mix && state.comparison.queued.len() == 1
+    let _ = redraw(mut app, state)
+    assert app.contains("Esc Discard") && app.contains("Tungsten")
+    let original = state.comparison.draft.clone()
+    let .Some(old) = original.local_mix(desk, 100, "") else { assert false; return }
+    desk.revision += 1
+    desk.lights[0].state.brightness = 35
+    let key = desk.lights[0].clone()
+    let _ = desk.lights.try_remove(0)
+    desk.lights.push(key)
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let _ = reduce(mut state, .SceneReview { review: old })
+    assert state.comparison.draft.edits.is_empty()
+    let .Some(next) = original.local_mix(desk, 100, "") else { assert false; return }
+    let _ = reduce(mut state, .SceneReview { review: next })
+    let edits = state.comparison.draft.edits.clone()
+    assert edits.len() == 1 && edits[0].id == id && edits[0].state.brightness == 45
+    let _ = reduce(mut state, .ReviewFailed { name: "", edits: edits.clone(), text: "Busy" })
+    let _ = redraw(mut app, state)
+    assert app.contains("r retry · Busy")
+    let _ = press_key(mut app, mut state, 'r', 0)
+    assert state.comparison.error.is_empty()
+    assert state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "", edits }]
+    desk.can_plan_scene = false
+    desk.pid += 1
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let _ = redraw(mut app, state)
+    assert app.contains("Draft unavailable") && !app.contains("e edit B")
+    let _ = press_key(mut app, mut state, 'x', 0)
+    let _ = redraw(mut app, state)
+    assert app.contains("Swatches only") && state.pending_cmds.is_empty() && state.desk == desk
+}
+
+test "untimed replacement after reconnect restores final B and a mix-only desk cannot lose its source" {
+    let desk = demo_desk()
+    desk.can_plan_scene = true
+    let state = AppState.empty(desk, .Connected)
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = step_scene(mut state, 1)
+    let .Some(r) = gaffer.ipc.local_review(desk, desk.scene_previews[1], 100, "", .Some(desk.links.clone()))
+        else { assert false; return }
+    let _ = reduce(mut state, .SceneReview { review: r.clone() })
+    let _ = press_key(mut app, mut state, '0', 0)
+    assert state.comparison.draft.progress == 0
+    let _ = reduce(mut state, .Disconnected { reason: "Gone" })
+    let keys: Vec<u32> = ['l', 'e', 'm', '+']
+    for key in keys { let _ = press_key(mut app, mut state, key, 0) }
+    let _ = redraw(mut app, state)
+    assert state.comparison.review == .Some(r.clone()) && state.pending_cmds.is_empty()
+    assert app.contains("last snapshot") && !app.contains("edit B")
+    desk.pid += 1
+    desk.blackout = true
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let _ = reduce(mut state, .SceneReview { review: r })
+    assert state.comparison.review.is_none()
+    let .Some(dark) = gaffer.ipc.local_review(desk, desk.scene_previews[1], 0, "", .Some(desk.links.clone()))
+        else { assert false; return }
+    assert dark.duration_ms == 0
+    let _ = reduce(mut state, .SceneReview { review: dark })
+    assert state.comparison.review.is_some() && state.comparison.draft.progress == 100
+    let _ = reduce(mut state, .CloseModal)
+    desk.scenes.clear()
+    desk.revision += 1
+    let _ = reduce(mut state, .DeskSnapshot { desk })
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = press_key(mut app, mut state, 'm', 0)
+    assert state.comparison.draft.from_mix && state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "" }]
+}
+
+test "demo comparison edits HSV without touching the desk and legacy swatches stay read-only" {
+    let state = demo()
+    let desk = state.desk.clone()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = reduce(mut state, .CompareLight { id: desk.lights[2].id.clone() })
+    let keys: Vec<u32> = ['e', ']', ';', '-', ' ']
+    for key in keys { let _ = press_key(mut app, mut state, key, 0) }
+    let _ = redraw(mut app, state)
+    assert app.contains("H34 S95") && app.contains("85% → Off")
+    assert state.desk == desk && state.pending_cmds.is_empty()
+    let legacy = AppState.empty(desk, .Connected)
+    let _ = reduce(mut legacy, .OpenCompare)
+    let blocked: Vec<u32> = ['m', 'e', ']', ' ', '+']
+    for key in blocked { let _ = press_key(mut app, mut legacy, key, 0) }
+    let _ = redraw(mut app, legacy)
+    assert app.contains("Swatches only") && !legacy.comparison.draft.editing
+    assert legacy.desk == desk && legacy.pending_cmds.is_empty()
+}
+
+test "Compare requests only read-only plans and ignores replies from a different scene or snapshot" {
+    let desk = demo_desk()
+    desk.can_plan_scene = true
+    desk.pid = 79
+    let state = AppState.empty(desk, .Connected)
+    let app = tui.TestApp.new<Msg>(72, 20)
+    let _ = reduce(mut state, .OpenCompare)
+    assert state.pending_cmds == [gaffer.ipc.Request.PlanScene { name: "Interview" }]
+    let _ = redraw(mut app, state)
+    assert app.contains("Waiting for scene plan")
+    let .Some(r) = gaffer.ipc.local_review(desk, desk.scene_previews[0], 100, "", .Some(desk.links.clone()))
+        else { assert false; return }
+    let _ = reduce(mut state, .SceneReview { review: r.clone() })
+    let _ = redraw(mut app, state)
+    assert app.contains("offset 0") && !app.contains("Swatches only")
+    assert_layout_clean(app)
+    let _ = step_scene(mut state, 1)
+    let _ = reduce(mut state, .SceneReview { review: r.clone() })
+    assert state.comparison.review.is_none()
+    desk.revision += 1
+    let _ = reduce(mut state, .DeskSnapshot { desk: desk.clone() })
+    let _ = step_scene(mut state, -1)
+    let _ = reduce(mut state, .SceneReview { review: r.clone() })
+    assert state.comparison.review.is_none()
+    let _ = reduce(mut state, .ToggleBlackout)
+    let _ = reduce(mut state, .SceneApply)
+    for cmd in state.pending_cmds { assert cmd is .PlanScene { .. } }
+    let _ = reduce(mut state, .CloseModal)
+    let _ = reduce(mut state, .SceneReview { review: r })
+    assert state.comparison.review.is_none() && state.desk == desk
+}
 
 test "compare stays read-only through keys, stale widgets, resize and cancel" {
     let state = AppState.empty(demo_desk(), .Connected)
@@ -876,11 +1109,97 @@ priv fn feed_reports(mut app: tui.TestApp<Msg>, mut p: Pictures, mut state: AppS
     let events: Vec<terminal.Event> = []
     for i in 0..wire.len() {
         events.clear()
+        let _ = p.expire(time + i, mut state)
         app.rt.step_bytes(wire[i..i+1], time + i, mut events)
         for ev in events {
             assert event_to_msg(ev).is_none()
-            let _ = p.hear(ev, app.rt.rx.view_of(), time + i, mut state)
+            let _ = p.hear(ev, app.rt.rx.view_of(), mut state)
         }
+    }
+}
+
+test "terminal preview detection distinguishes explicit opt-outs, monochrome and multiplexers" {
+    let opts = CliOptions {}
+    let direct = terminal.caps_from_term_env(terminal.Env { term_name: "xterm-kitty", program: .Some("kitty") })
+    assert PreviewMode.detect(direct, opts, false) is .Checking
+    let mono = terminal.caps_from_term_env(terminal.Env { term_name: "dumb" })
+    assert PreviewMode.detect(mono, opts, false) is .Monochrome
+    let off = terminal.caps_from_term_env(terminal.Env { graphics: .Some("0"), has_tmux: true })
+    for mode in [
+        PreviewMode.detect(direct, parse_args(["--demo", "--no-images"]), false),
+        PreviewMode.detect(mono, opts, true),
+        PreviewMode.detect(off, opts, false),
+    ] {
+        assert mode is .Off { .. } && !mode.has_images() && mode.notice().is_empty()
+    }
+    for env in [terminal.Env { has_tmux: true }, terminal.Env { has_sty: true }, terminal.Env { has_zellij: true }] {
+        let mode = PreviewMode.detect(terminal.caps_from_term_env(env), opts, false)
+        assert mode is .Multiplexer { .. } && mode.has_images()
+        assert mode.notice().contains("directly in Ghostty or Kitty")
+    }
+}
+
+test "silent graphics probes wake once and a late success cannot erase the notice" {
+    let state = demo()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let p = Pictures { id: 41 }
+    let bytes = std.bytes.Bytes.new()
+    assert p.wait_deadline(123) == 123 && p.wait_deadline(0) == 0
+    p.probe(mut bytes, 100)
+    let end = 1_000_000_100u64
+    assert p.wait_deadline(0) == end && p.wait_deadline(end + 1) == end && p.wait_deadline(123) == 123
+    assert !p.expire(end - 1, mut state) && state.preview_notice().is_empty()
+    assert p.expire(end, mut state) && !p.expire(end + 1, mut state)
+    assert p.wait_deadline(0) == 0
+    feed_reports(mut app, mut p, mut state, b"\x1b_Gi=41;OK\x1b\\", end + 2)
+    assert state.preview is .NoReply
+    let _ = reduce(mut state, .CommandFailed { text: "Light unavailable" })
+    let _ = redraw(mut app, state)
+    assert app.contains("Light unavailable") && app.contains("Low-res previews") && app.contains("d Hide")
+    assert_layout_clean(app)
+    assert_audit_clean(app)
+    assert click_msg(mut app, mut state, .HidePreviewNotice)
+    assert state.toast_error && state.toast == "Light unavailable"
+    let _ = reduce(mut state, .DeskSnapshot { desk: demo_desk() })
+    let _ = redraw(mut app, state)
+    assert !app.contains("Low-res previews") && state.pending_cmds.is_empty()
+    let _ = press_key(mut app, mut state, '?', 0)
+    let _ = redraw(mut app, state)
+    assert app.contains("No reply to the Kitty graphics query") && app.contains("Ghostty or Kitty")
+}
+
+test "compact preview notices preserve Compare, modal text input and session dismissal" {
+    let app = tui.TestApp.new<Msg>(72, 20)
+    for mode in [PreviewMode.Multiplexer { name: "Zellij" }, .NoReply, .Rejected, .Monochrome, .ImageError] {
+        let state = demo()
+        let desk = state.desk.clone()
+        state.preview = mode.clone()
+        let _ = redraw(mut app, state)
+        assert app.contains(mode.notice()) && app.contains("d Hide")
+        assert_layout_clean(app)
+        assert_audit_clean(app)
+        let _ = press_key(mut app, mut state, '?', 0)
+        let _ = redraw(mut app, state)
+        assert app.contains(mode.detail()) && app.contains(mode.notice()) && app.contains("gaffer-tui")
+        assert_layout_clean(app)
+        assert_audit_clean(app)
+        let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+        let _ = press_key(mut app, mut state, '/', 0)
+        let _ = press_key(mut app, mut state, 'd', 0)
+        assert state.filter_input.text() == "d" && !state.preview_notice_hidden
+        let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+        let _ = press_key(mut app, mut state, 'v', 0)
+        let _ = redraw(mut app, state)
+        assert app.contains(mode.notice()) && app.contains("READ ONLY") && app.contains("Backdrop")
+        assert app.contains("▀") == mode.has_images() && app.contains("w wipe") == mode.has_images()
+        assert_layout_clean(app)
+        assert_audit_clean(app)
+        let _ = press_key(mut app, mut state, 'd', 0)
+        let _ = redraw(mut app, state)
+        assert !app.contains("d Hide") && state.modal is .Compare
+        let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+        let _ = redraw(mut app, state)
+        assert !app.contains("d Hide") && state.desk == desk && state.pending_cmds.is_empty()
     }
 }
 
@@ -895,23 +1214,73 @@ test "pixel negotiation accepts only our timely reply and isolates errors and pa
     feed_reports(mut app, mut p, mut state, b"\x1b[200~Bq i\x1b_Gi=41;OK\x1b\\\x1b[201~", 1000)
     feed_reports(mut app, mut p, mut state, b"\x1b_Gi=42;OK\x1b\\\x1b[?62;52;c", 2000)
     feed_reports(mut app, mut p, mut state, reply, 3000)
-    assert !state.pixels
+    assert state.preview is .NoReply
     p.probe(mut bytes, 4000)
     feed_reports(mut app, mut p, mut state, reply, 1_000_005_000)
-    assert !state.pixels
+    assert state.preview is .NoReply
     p.probe(mut bytes, 1_000_006_000)
+    feed_reports(mut app, mut p, mut state, b"\x1b_Gi=41;EINVAL: bad request\x1b\\", 1_000_006_100)
+    assert state.preview is .Rejected && !state.preview_notice().is_empty()
+    p.probe(mut bytes, 1_000_006_500)
     feed_reports(mut app, mut p, mut state, reply, 1_000_007_000)
-    assert state.pixels
+    assert state.preview is .Pixels && state.preview_notice().is_empty()
     feed_reports(mut app, mut p, mut state, b"\x1b_Gi=40;ENOENT: missing\x1b\\", 1_000_008_000)
-    assert state.pixels
+    assert state.preview is .Pixels
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = redraw(mut app, state)
+    p.frame(mut bytes, app.rt, state)
+    assert p.mix_area.is_some() && p.scene_area.is_some()
+    bytes.clear()
     feed_reports(mut app, mut p, mut state, b"\x1b_Gi=43,p=1;ENOENT: image not found\x1b\\", 1_000_009_000)
-    assert !state.pixels && state.cell_preview
-    assert parse_args(["--demo", "--no-images"]).no_images
+    assert state.preview is .ImageError && state.preview.has_images()
+    let _ = redraw(mut app, state)
+    p.frame(mut bytes, app.rt, state)
+    assert (bytes.to_str() ?? "").count("a=d,d=I,") == 2
+    assert app.contains("Image failed") && app.contains("▀") && state.pending_cmds.is_empty()
+}
+
+test "pending and stale plans never displace A or mislabel B, including in wipe mode" {
+    let desk = demo_desk()
+    desk.can_plan_scene = true
+    let state = AppState.empty(desk, .Connected)
+    state.preview = .Pixels
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let p = Pictures { id: 20 }
+    let bytes = std.bytes.Bytes.new()
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = redraw(mut app, state)
+    p.frame(mut bytes, app.rt, state)
+    assert p.mix_area.is_some() && p.scene_area.is_none()
+    let a = p.mix_area
+    for i in 0..2 {
+        let .Some(review) = gaffer.ipc.local_review(desk, desk.scene_previews[i], 100, "", .Some(desk.links.clone()))
+            else { assert false; return }
+        let _ = reduce(mut state, .SceneReview { review: review.clone() })
+        bytes.clear()
+        let _ = redraw(mut app, state)
+        p.frame(mut bytes, app.rt, state)
+        let wire = bytes.to_str() ?? ""
+        assert wire.count("a=T,") == 1 && wire.contains("i=22,p=1") && !wire.contains("i=21,")
+        assert p.mix_area == a && p.scene_area.is_some()
+        if i == 1 {
+            let _ = press_key(mut app, mut state, 'w', 0)
+            let _ = redraw(mut app, state)
+            p.frame(mut bytes, app.rt, state)
+        }
+        let position = p.mix_area
+        let _ = step_scene(mut state, 1)
+        let _ = reduce(mut state, .SceneReview { review })
+        bytes.clear()
+        let _ = redraw(mut app, state)
+        p.frame(mut bytes, app.rt, state)
+        assert p.mix_area == position && p.scene_area.is_none()
+        assert (bytes.to_str() ?? "") == "\x1b_Ga=d,d=I,i=22,q=2\x1b\\"
+    }
 }
 
 test "pixel placements follow layout, cache uploads and release only owned images" {
     let state = demo()
-    state.pixels = true
+    state.preview = .Pixels
     let app = tui.TestApp.new<Msg>(80, 24)
     let p = Pictures { id: 20 }
     let bytes = std.bytes.Bytes.new()
@@ -996,7 +1365,7 @@ test "pixel and cell studies use online masked levels and never substitute a har
     let _ = redraw(mut app, state)
     assert app.contains("▀") && app.contains("50% split")
     assert_layout_clean(app)
-    state.cell_preview = false
+    state.preview = .Off { by: "--no-images" }
     let _ = redraw(mut app, state)
     assert !app.contains("▀") && !app.contains("Simulated scene")
     assert app.contains("READ ONLY") && app.contains("Not saved")
@@ -1098,6 +1467,10 @@ test "scenes_modal_keyboard_apply_and_click_buttons" {
         .SaveScene { name } => assert name == "Dusk",
         _ => assert false
     }
+    // A terminal can deliver Ctrl-S as its control code with Ctrl set.
+    state.scene_input.set_text("Dawn")
+    let _ = press_key(mut app, mut state, 19, terminal.MOD_CTRL)
+    assert !state.quit && state.desk.scenes.contains("Dawn")
 }
 
 test "hand_options_modal_toggles_previews_and_lowercase_jk" {
@@ -1166,7 +1539,7 @@ test "hand_options_modal_toggles_previews_and_lowercase_jk" {
     assert state.modal is .None
 }
 
-test "spelled_hand_footer_is_clickable_and_compact_below_100" {
+test "full Hand labels, output and shortcuts fit and stay clickable from 72 columns" {
     let state = demo()
     let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(120, 36)
     let _ = redraw(mut app, state)
@@ -1182,13 +1555,31 @@ test "spelled_hand_footer_is_clickable_and_compact_below_100" {
         },
         _ => assert false
     }
-    // Compact labels only at 80 cols.
-    let app80: tui.TestApp<Msg> = tui.TestApp.new<Msg>(80, 24)
-    let state80 = demo()
-    let _ = redraw(mut app80, state80)
-    assert !app80.contains("Tungsten")
-    assert !app80.contains("Soft Switch")
-    let _ = state80
+    for cols in [72u16, 80, 99, 100, 114, 115, 144, 200] {
+        let desk = demo()
+        let screen = tui.TestApp.new<Msg>(cols, 20)
+        let _ = redraw(mut screen, desk)
+        let lines = screen.text().lines()
+        let footer = lines[lines.len() - 1]
+        assert_layout_clean(screen)
+        assert_audit_clean(screen)
+        assert footer.contains("Master 100%") && footer.contains("3 lit") == (cols < 80)
+        assert footer.contains("OUTPUT") == (cols >= 115)
+        assert !footer.contains("Move") && !footer.contains("Quit") && !footer.contains("…")
+        assert footer.ends_with(if cols >= 100 { "? Shortcuts" } else { "? Help" })
+        for i in 0..5 {
+            assert footer.contains(HAND_TITLES[i])
+            assert click_msg(mut screen, mut desk, .OptionToggle { index: i })
+        }
+        assert desk.pending_cmds.len() == 5
+        if cols >= 100 {
+            assert click_msg(mut screen, mut desk, .OpenHand) && desk.modal is .Hand
+            let _ = reduce(mut desk, .CloseModal)
+            let _ = redraw(mut screen, desk)
+        }
+        assert click_msg(mut screen, mut desk, .OpenHelp) && desk.modal is .Help
+        assert desk.pending_cmds.len() == 5
+    }
 }
 
 test "gang_modal_links_modes_levels_unlinks_and_lowercase_jk" {
@@ -1459,16 +1850,16 @@ test "help_overlay_opens_and_closes_and_quit_keys_work" {
     let _ = redraw(mut app, state)
     assert_layout_clean(app)
     assert_audit_clean(app)
-    assert app.contains("Help — Keys & Mouse")
+    assert app.contains("Shortcuts · gaffer-tui")
     assert app.contains("NAVIGATION")
-    assert app.contains("BRIGHTNESS & COLOR")
-    assert app.contains("CUES & PANELS")
-    assert app.contains("MOUSE")
-    assert app.contains("Space/Enter power")
-    assert app.contains("F1–F9")
-    assert app.contains("B blackout")
-    assert app.contains("Tab inspector")
-    assert app.contains("q / Ctrl-C quits")
+    assert app.contains("LIGHTS & OUTPUT")
+    assert app.contains("Panels & Compare")
+    assert app.contains("Click a light")
+    assert app.contains("Space/Enter") && app.contains("Toggle power")
+    assert app.contains("F1–F9") && app.contains("Recall cue now")
+    assert app.contains("Blackout") && app.contains("Reset output")
+    assert app.contains("Toggle Inspector")
+    assert app.contains("q / Ctrl-C") && app.contains("Quit")
     let _ = press_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
     assert state.modal is .None
     let _ = redraw(mut app, state)
@@ -1500,6 +1891,56 @@ test "help_overlay_opens_and_closes_and_quit_keys_work" {
     let act4: tui.Action = on_msg_demo(mut state4, move msg)
     assert act4 is .Quit
     assert state4.quit
+}
+
+test "shortcut pages fit the minimum desk and never send live commands" {
+    for size in [(72u16, 20u16), (80, 24), (120, 36)] {
+        let app = tui.TestApp.new<Msg>(size.0, size.1)
+        let state = demo()
+        state.preview = .Pixels
+        let desk = state.desk.clone()
+        state.modal_cursor = 4
+        let _ = press_key(mut app, mut state, '?', 0)
+        let _ = redraw(mut app, state)
+        assert_layout_clean(app)
+        assert_audit_clean(app)
+        assert app.contains("Add light / rescan") && app.contains("Reset output")
+        assert app.contains("Kitty graphics confirmed") && app.contains("× offline")
+        assert app.contains("Tab or ← →") && app.contains("? / Esc Close")
+        assert find_msg_node(app, .OptionToggle { index: 0 }).is_none()
+        let _ = press_key(mut app, mut state, terminal.KEY_TAB, 0)
+        let _ = redraw(mut app, state)
+        assert_layout_clean(app)
+        assert_audit_clean(app)
+        assert app.contains("Ctrl-S") && app.contains("Ctrl-X") && app.contains("Delete selected")
+        assert app.contains("Gang level ±5%") && app.contains("Toggle by number")
+        assert app.contains("READ ONLY") && app.contains("Wipe / move split") && app.contains("Scrub fade / end")
+        assert app.contains("Saturation ±5%") && app.contains("Discard and exit") && app.contains("Esc cancel")
+        assert !app.contains("…")
+        let keys: Vec<u32> = ['B', 'X', 'e', ' ', '1', terminal.KEY_F1, terminal.KEY_ENTER]
+        for code in keys {
+            let _ = press_key(mut app, mut state, code, 0)
+        }
+        assert state.modal is .Help && state.show_inspector
+        assert click_msg(mut app, mut state, .HelpPage { panels: false })
+        let _ = redraw(mut app, state)
+        assert app.contains("NAVIGATION")
+        assert click_msg(mut app, mut state, .HelpPage { panels: true })
+        state.preview = .Monochrome
+        let _ = redraw(mut app, state)
+        assert app.contains("PRIVATE DRAFT") && !app.contains("Wipe / move split")
+        let _ = press_key(mut app, mut state, terminal.KEY_LEFT, 0)
+        let _ = redraw(mut app, state)
+        assert app.contains("d hides the preview notice") && app.contains(state.preview.detail())
+        let _ = press_key(mut app, mut state, terminal.KEY_RIGHT, 0)
+        let _ = redraw(mut app, state)
+        assert app.contains("PRIVATE DRAFT")
+        assert click_msg(mut app, mut state, .CloseModal) && state.modal is .None
+        let _ = redraw(mut app, state)
+        assert click_msg(mut app, mut state, .OpenHelp)
+        let _ = redraw(mut app, state)
+        assert app.contains("NAVIGATION") && state.desk == desk && state.pending_cmds.is_empty()
+    }
 }
 
 test "live_status_badge_snapshots_and_failures" {

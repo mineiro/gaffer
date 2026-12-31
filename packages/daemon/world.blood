@@ -1164,9 +1164,9 @@ priv fn scene_plan(w: World, scene: gaffer.core.scene.Scene, online_only: bool) 
 }
 
 priv fn restore_plan(mut w: World, move plan: gaffer.core.scene.ScenePlan, now_ns: u64) -> Vec<(str, Changed)> {
+    let values = plan.values()
     let detach = plan.detach
     let form = plan.form
-    let lamps = plan.lamps
 
     for id in detach {
         let _ = World.unlink_member(mut w, id)
@@ -1176,21 +1176,6 @@ priv fn restore_plan(mut w: World, move plan: gaffer.core.scene.ScenePlan, now_n
         w.links.push(gaffer.core.scene.SceneGang.to_link(gang))
     }
     let warm = w.options.tungsten
-    let values: Vec<(str, gaffer.core.state.LightState)> = Vec.new()
-    for gi in 0..form.len() {
-        let gang = form[gi].clone()
-        let link = gaffer.core.scene.SceneGang.to_link(gang)
-        let template = gaffer.core.scene.SceneGang.template(gang)
-        let resolved = link.resolve_from_level(gang.level, template)
-        let entries = resolved.into_entries()
-        for pair in move entries {
-            values.push(pair)
-        }
-    }
-    let lamp_entries = lamps.into_entries()
-    for pair in move lamp_entries {
-        values.push(pair)
-    }
     let changes: Vec<(str, Changed)> = Vec.new()
     for pair in values {
         let vid = pair.0.clone()
@@ -2306,6 +2291,7 @@ pub fn World.to_desk_snapshot(
         solo_id: w.solo_id.clone(),
         blackout: w.blackout,
         can_back: w.history.len() > 0u64,
+        can_plan_scene: true,
         can_redo: w.redo_history.len() > 0u64
     }
 }

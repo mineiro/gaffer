@@ -17,7 +17,7 @@ fn run_desk(
     }
     let pictures = Pictures { id: ((host.now() % 1000000000u64) + 1).to_u32() }
     let bytes = std.bytes.Bytes.new()
-    if state.cell_preview && rt.caps.mux is .None && !rt.caps.in_screen {
+    if state.preview is .Checking {
         pictures.probe(mut bytes, host.now())
     }
     let scratch: [u8; 4096] = [0; 4096]
@@ -47,7 +47,7 @@ fn run_desk(
         }
         rt.compact_rx()
         let retry = if rt.is_dirty() { host.now() + 16_000_000u64 } else { 0u64 }
-        let deadline = if count == 64 { 1u64 } else { rt.keys.wait_deadline(retry) }
+        let deadline = if count == 64 { 1u64 } else { rt.keys.wait_deadline(pictures.wait_deadline(retry)) }
         let ready = rt.poll_host(mut host, wake, deadline, mut scratch)
         if ready < 0 { failed = true; break }
         if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
@@ -56,10 +56,11 @@ fn run_desk(
         }
         events.clear()
         let now = host.now()
+        if pictures.expire(now, mut state) { rt.mark_dirty() }
         rt.step_bytes(b"", now, mut events)
         host.sync_input_deadline(rt.keys.deadline)
         for ev in events {
-            if pictures.hear(ev, rt.rx.view_of(), now, mut state) {
+            if pictures.hear(ev, rt.rx.view_of(), mut state) {
                 rt.mark_dirty()
                 continue
             }

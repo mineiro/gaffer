@@ -10,6 +10,17 @@ below 1.0 the minor slot carries features and the patch slot carries fixes.
 
 ## [Unreleased]
 
+### Rehearsal
+
+- Press **V** in Studio or **v** in the terminal to compare the live mix with a saved scene or a private draft. Edit B, scrub a simulated fade and review the final output. **Esc** discards the draft. This stage has no live Apply and leaves lights, scenes, history and configuration untouched.
+- Reviews show link modes, reference lights, offsets, device limits and last reports. A missing, hidden or offline member holds affected groups at their current output while independent lights can still be previewed.
+- IPC v2 adds `DeskSnapshot.can_plan_scene` and the read-only `PlanScene` request and `SceneReview` response. An empty name starts from the mix. Older daemons retain limited swatch comparison.
+
+### Terminal desk
+
+- The bottom row shows Master, projected light count or Solo, and all five Hand switches by name. Wide desks add a color meter for each fixture. Press **?** for shortcuts, then **Tab** for panel and Compare controls.
+- `gaffer-tui` now tells you when high-resolution previews are unavailable and suggests how to get them. Press **d** to hide the notice for this session or **?** on the desk to see the detected mode. Explicitly disabling images keeps the notice hidden.
+
 ### Studio
 
 - The Mixer, Devices and Inspector show [3D fixtures](assets/fixtures/studio.png) that light up with the mix. The Elgato Key Light MK.2 and Logitech Litra Glow have dedicated models. Other lights use a generic panel or strip. Drag an Inspector model to turn it or click to reset the view.

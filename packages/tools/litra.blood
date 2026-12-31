@@ -135,6 +135,13 @@ fn glow_desk(bin: str, port: u16) needs {
     expect_output(rig, "Key Light Left", true, 30)?
     let dim = glow_wait(mut peer, .Some(gaffer.core.state.LightState.cct(true, 30, 6500)))?
     expect(dim.state.brightness == 60, "Master changed the Glow fader")?
+    let draft = gaffer.ipc.SceneEdit { id: dim.id.clone(), state: gaffer.core.state.LightState.cct(true, 0, 7000) }
+    let .SceneReview { review } = peer.call(.PlanScene { name: "", edits: [draft] })? else {
+        fail Failure { message: "missing Glow draft" }
+    }
+    expect(review.rows.any({ row => row.glow && row.targets() == "89 lm → 20 lm" && row.limited }),
+        "invalid Glow draft limits or masked level")?
+    expect(!std.json.encode(review).contains(path), "Glow review exposed its private route")?
     let _ = peer.call(.SetBlackout { on: true })?
     lamp.receive(listener, Glow { on: false, ..mix })?
     expect_output(rig, "Key Light Left", false, 60)?

@@ -81,6 +81,11 @@ fn mixed_drivers(bin: str, port: u16) needs {
     let _ = rig.cli(["on", "all", "25%", "6100k"])?
     panel_frame(listener, [0x10, 1, 25, 56])?
     expect_output(rig, "Key Light Left", true, 25)?
+    let .SceneReview { review } = peer.call(.PlanScene { name: "Pair" })? else {
+        fail Failure { message: "missing mixed scene plan" }
+    }
+    expect(review.rows.any({ row => row.id == "SIMPANELA" && row.reported.is_none() &&
+        row.targets() == "25% → 75%" }), "invalid projection for a write-only panel")?
     let .Desk { desk } = peer.call(.ApplySceneOnline { name: "Pair" })? else {
         fail Failure { message: "missing mixed scene snapshot" }
     }

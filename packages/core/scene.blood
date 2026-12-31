@@ -256,3 +256,18 @@ pub fn SceneGang.template(g: SceneGang) -> gaffer.core.state.LightState {
         saturation: g.saturation
     }
 }
+
+/// Expand a scene in recall order, including the original (possibly clipped)
+/// offset of every member. Rehearsal and recall must resolve the same levels.
+pub fn ScenePlan.values(plan: ScenePlan) -> Vec<(str, gaffer.core.state.LightState)> {
+    let out: Vec<(str, gaffer.core.state.LightState)> = []
+    for gang in plan.form {
+        let resolved = gang.to_link().resolve_from_level(gang.level, gang.template())
+        let entries = resolved.into_entries()
+        for pair in move entries { out.push(pair) }
+    }
+    for id in plan.lamps.keys_view() {
+        if plan.lamps.get_cloned_str(id) is .Some(st) { out.push((id.clone(), st)) }
+    }
+    out
+}

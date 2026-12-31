@@ -45,6 +45,7 @@ pub enum UiCommand {
     SetLinkLevel { selector: str, level: i32 }
     SaveScene { name: str }
     SaveSceneOnline { name: str, update: bool }
+    PlanScene { name: str, edits: Vec<gaffer.ipc.SceneEdit> = [] }
     ApplySceneOnline { name: str }
     ApplyScene { name: str }
     DeleteScene { name: str }
@@ -204,6 +205,15 @@ pub struct AppState {
 /// Messages produced by the view and delivered to `reduce`.
 pub enum Msg {
     StudioPageTo { page: StudioPage }
+    Rehearse { name: str }
+    ReviewScene { forward: bool }
+    RetryReview
+    DraftSource
+    DraftReset
+    DraftSelect { id: str }
+    DraftEdit { change: gaffer.ipc.DraftChange }
+    Scrub { progress: u8, dragging: bool = false }
+    EndRehearsal
     StudioPanel { panel: OpenPanel, opener: ui.Id = ui.Id.none() }
     StudioClassic
     StudioPreview
@@ -441,12 +451,6 @@ pub fn light_emitted_rgb(l: gaffer.ipc.LightView) -> gaffer.core.color.Rgb {
     state_emitted_rgb(l.state)
 }
 
-fn is_litra_glow(light: gaffer.ipc.LightView) -> bool {
-    // The model name on the profile is driver-owned. The displayed name can
-    // be changed by the owner, and USB lights do not have Elgato board IDs.
-    light.kind is .Unknown && light.capabilities.model_name == gaffer.core.glow.MODEL
-}
-
 @derive(Copy)
 struct KelvinScale {
     ceiling: u16 = gaffer.core.color.MAX_KELVIN
@@ -454,7 +458,7 @@ struct KelvinScale {
 }
 
 fn kelvin_scale(light: gaffer.ipc.LightView) -> KelvinScale {
-    if is_litra_glow(light) {
+    if light.is_litra_glow() {
         KelvinScale { ceiling: gaffer.core.glow.MAX_KELVIN, step: gaffer.core.glow.STEP }
     } else { KelvinScale {} }
 }
@@ -894,7 +898,7 @@ pub fn refresh_desk(mut desk: gaffer.ipc.DeskSnapshot) {
         if desk.lights[i].online {
             // Mirror the driver's limits on local edits (also group and gang
             // edits). Leave the actual hardware report untouched.
-            if is_litra_glow(desk.lights[i]) {
+            if desk.lights[i].is_litra_glow() {
                 let st = desk.lights[i].state
                 let k = kelvin_scale(desk.lights[i]).setting(st.kelvin)
                 desk.lights[i].state = gaffer.core.state.LightState.cct(st.on, st.brightness, k)
@@ -2134,8 +2138,28 @@ priv fn save_cue_named(mut s: AppState, name: str, close_panel: bool) {
 }
 
 pub fn reduce(mut s: AppState, move msg: Msg) {
-    match msg {
+    // Reject delayed clicks, gestures and menu actions from the previous
+    // frame. Esc here must never trigger the mixer's End Solo shortcut.
+    if s.studio.enabled && s.studio.page is .Rehearsal {
+        match msg {
+            .Escape | .EndRehearsal => { end_rehearsal(mut s); return }
+            .CloseMain => end_rehearsal(mut s)
+            .RetryReview | .DraftReset | .DraftSource | .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } => {
+                rehearsal_input(mut s, msg)
+                return
+            }
+            .ReviewScene { .. } | .Tick | .DaemonReadable | .DismissToast |
+                .ShowMainDesk | .ToggleMiniDesk | .CloseMiniDesk | .QuitApp | .SetTheme { .. } => ()
+            _ => return
+        }
+    }
+    match move msg {
+        .Rehearse { name } => begin_rehearsal(mut s, name)
+        .ReviewScene { forward } => step_rehearsal(mut s, forward)
+        .RetryReview | .DraftReset | .DraftSource | .DraftSelect { .. } | .DraftEdit { .. } | .Scrub { .. } => ()
+        .EndRehearsal => ()
         .StudioPageTo { page } => {
+            if page is .Rehearsal { begin_rehearsal(mut s, ""); return }
             s.studio.page = page
             s.open_panel = .None
             s.edit_readout_key.clear()
@@ -3293,6 +3317,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         return
     }
     let panel = s.open_panel
+    let reviewing = s.studio.page is .Rehearsal
     if panel is .None {
         s.panel_opener = match msg {
             .StudioPanel { opener, .. } => opener
@@ -3306,7 +3331,10 @@ pub fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     let focus_requested = msg is .FocusPanel
     reduce(mut s, move msg)
-    if panel != s.open_panel || focus_requested {
+    if !reviewing && s.studio.page is .Rehearsal {
+        cmds.focus(ui.key("root").child("rehearsal").child("header").child("done"))
+        s.panel_opener = ui.Id.none()
+    } else if panel != s.open_panel || focus_requested {
         let focus = panel_focus(s)
         if !focus.is_none() { cmds.focus(focus) }
         if s.open_panel is .None { s.panel_opener = ui.Id.none() }
@@ -3417,6 +3445,9 @@ pub fn apply_login_result(mut s: AppState, want: bool, res: i32) {
 
 /// Apply a queued native macOS menu / Menu Bar Extra action code to `AppState`.
 pub fn apply_menu_action(mut s: AppState, act: i32) -> bool {
+    if s.studio.enabled && s.studio.page is .Rehearsal && act != 8 && act != 13 && act != 15 {
+        return false
+    }
     if s.open_panel is .ConfirmDelete || (s.studio.enabled &&
         (!(s.open_panel is .None) || !s.edit_readout_key.is_empty() || !s.renaming_id.is_empty())) {
         // Keep blackout, window management and quit available while editing.

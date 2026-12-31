@@ -40,6 +40,7 @@ priv fn studio_keys(s: AppState, mut v: ui.View<Msg>) {
     v.key(.Escape, plain, .Escape)
     if !s.edit_readout_key.is_empty() || !s.renaming_id.is_empty() { return }
     v.key(.Char { ch: 107 }, cmd, .StudioPanel { panel: .QuickFind })
+    v.key(.Char { ch: 118 }, plain, .Rehearse { name: "" })
     v.key(.Char { ch: 44 }, cmd, .StudioPageTo { page: .Settings })
     v.key(.Char { ch: 47 }, plain, .StudioPanel { panel: .Shortcuts })
     v.key(.Char { ch: 47 }, cmd, .ToggleProMode)
@@ -182,6 +183,10 @@ priv fn studio_status(s: AppState, mut v: ui.View<Msg>, p: Look, layout: StudioL
 }
 
 fn draw_studio(s: AppState, mut v: ui.View<Msg>, p: Look) {
+    if s.studio.page is .Rehearsal {
+        draw_rehearsal(s, mut v, p)
+        return
+    }
     let layout = studio_layout(s, v.width(), v.height())
     studio_keys(s, mut v)
     let frame = ui.Insets { top: 8.0, right: 8.0, bottom: 8.0, left: if layout.rail == 0.0 { 8.0 } else { 0.0 } }

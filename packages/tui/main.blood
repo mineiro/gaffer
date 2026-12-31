@@ -13,7 +13,7 @@ Options:
   -V, --version   Show version and exit
 
 Keys:
-  ↑/↓, j/k        Select light or All Lights  (0 master, 1-9 rows)
+  ↑/↓, j/k        Select light or All Lights  (0 All Lights, 1-9 rows)
   Space/Enter     Toggle power
   ←/→, h/l        Brightness -/+ 5%  (H/L or Shift+←/→: 1%)
   Alt+←/→, a      Solo trim: trim a ganged lamp alone (a arms mode)
@@ -22,15 +22,20 @@ Keys:
   c               Toggle CCT / HSV colour mode
   i               Identify lamp    B: blackout    X: reset output    u: back    r: rescan
   F1-F9           Instant cue recall on the live desk
-  v               Compare scenes (read-only): ←/→ scene, ↑/↓ light, Esc back
+  v               Compare (read-only): ←/→ scene, ↑/↓ light, Esc discard and return
   w               In Compare, toggle a wipe. Move the split with comma and period.
-  s o g A / ?     Scenes, Hand, Gangs, Add device, Filter, Help
+  m, e, r, x      In Compare: switch mix/scene, edit B, review or retry, reset B
+  Space, -/+      Draft power and brightness. [ ] temperature or hue, ; ' saturation
+  0–9, =          In Compare, scrub a timed fade (0–90%) or jump to the end
+  d               Hide the preview notice for this session
+  s o g A /       Scenes, Hand, Gangs, Add device, Filter
+  ?               Shortcuts and graphics status. Tab switches shortcut pages.
   Tab             Toggle Inspector pane / compare selected scene in Scenes
   Esc             Close modal / clear filter
   q, Ctrl-C       Quit
 
 Mouse: click any light row or on-screen button.
-Previews use pixels automatically on direct Ghostty and Kitty connections.
+For high-resolution previews, run directly in Ghostty or Kitty.
 """
 
 /// Parse options, print help/version, and run the demo or live console.
@@ -113,7 +118,8 @@ priv fn run_console(mut state: AppState, opts: CliOptions, socket_path: str) -> 
         config,
     )
     let wake: terminal.WakeChannel = terminal.WakeChannel.open()
-    state.cell_preview = !opts.no_images && !rt.caps.graphics_disabled && !(rt.caps.color is .Mono)
+    let no_color = !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    state.preview = PreviewMode.detect(rt.caps, opts, no_color)
     let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(256)
     let status: i32 = 0
 

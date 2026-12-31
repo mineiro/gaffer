@@ -197,6 +197,7 @@ fn studio_results(s: AppState) -> Vec<StudioResult> {
     studio_find_add(mut out, query, "Mixer", "Go to", .StudioPageTo { page: .Mixer })
     studio_find_add(mut out, query, "Devices", "Go to", .StudioPageTo { page: .Devices })
     studio_find_add(mut out, query, "Changes", "Go to", .StudioPageTo { page: .Changes })
+    studio_find_add(mut out, query, "Rehearsal", "Compare scenes", .Rehearse { name: "" })
     studio_find_add(mut out, query, "Settings", "Go to", .StudioPageTo { page: .Settings })
 
     if s.mode is .Live && s.desk.protocol_version >= 2u32 && s.desk.output_active() {

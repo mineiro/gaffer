@@ -1,0 +1,73 @@
+namespace gaffer.ipc
+
+/// Private to one client. Switching to a mix-based draft keeps every
+/// instrument outside the edited links following the desk.
+pub struct SceneDraft {
+    pub from_mix: bool = false,
+    pub editing: bool = false,
+    pub edits: Vec<SceneEdit> = [],
+    pub progress: u8 = 100
+}
+
+@derive(Copy, Eq, Show)
+pub enum DraftChange {
+    Power
+    Level { pub delta: i32 }
+    Tone { pub up: bool }
+    Saturation { pub up: bool }
+}
+
+pub fn SceneDraft.source(d: SceneDraft, scene: str) -> str {
+    if d.from_mix { "" } else { scene.clone() }
+}
+
+pub fn SceneDraft.accepts(d: SceneDraft, review: SceneReview, desk: DeskSnapshot, scene: str) -> bool {
+    review.complete && review.matches(desk, d.source(scene), d.edits)
+}
+
+pub fn SceneDraft.change(mut d: SceneDraft, review: SceneReview, id: str, change: DraftChange) -> bool {
+    if !d.editing || !review.complete || review.edits != d.edits { return false }
+    for row in review.rows {
+        if row.id != id { continue }
+        if !row.online || row.blocked { return false }
+        let .Some(current) = row.mix else { return false }
+        let base = row.saved ?? current
+        let patch = gaffer.core.state.StatePatch.empty()
+        match change {
+            .Power => patch.power = .Some(.Toggle)
+            .Level { delta } => patch.brightness = .Some(.By { delta })
+            .Tone { up } => {
+                if row.strip && base.color_mode is .Hsv {
+                    patch.hue = .Some(.By { delta: if up { 10 } else { -10 } })
+                } else {
+                    patch.kelvin = .Some(.By { delta: if up { 100 } else { -100 } })
+                }
+            }
+            .Saturation { up } => {
+                if !row.strip || !(base.color_mode is .Hsv) { return false }
+                patch.saturation = .Some(.By { delta: if up { 5 } else { -5 } })
+            }
+        }
+        let state = patch.apply(base).clamped()
+        if state == base { return false }
+        // One absolute mover per proposed link. Editing the other member
+        // replaces the mover, retaining the original, possibly clipped offset.
+        let group = link_at(review.after, id)
+        let i = d.edits.len()
+        while i > 0 {
+            i -= 1
+            if d.edits[i].id == id || (group is .Some(ix) && review.after[ix].contains(d.edits[i].id)) {
+                let _ = d.edits.try_remove(i)
+            }
+        }
+        d.edits.push(SceneEdit { id: id.clone(), state })
+        d.progress = 100
+        return true
+    }
+    false
+}
+
+pub fn SceneDraft.local_mix(d: SceneDraft, desk: DeskSnapshot, scale: u8, solo: str) -> Option<SceneReview> {
+    let empty = ScenePreview { name: "", swatches: [], active: false, drifted: false }
+    local_review(desk, empty, scale, solo, .Some([]), d.edits)
+}

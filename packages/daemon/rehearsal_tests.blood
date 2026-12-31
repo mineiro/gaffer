@@ -1,0 +1,184 @@
+namespace gafferd
+
+test "PlanScene is read-only even with overdue writes, pending retries and protected config" {
+    provide { std.sys.Host } {
+        let s = ipc_live_state()
+        s.world = two_world()
+        let _ = s.world.link(["b", "a"])
+        s.world.save_scene("Pair")
+        let _ = s.world.unlink("a")
+        s.world.lights[0].desired.brightness = 75
+        s.world.lights[0].flight = [Due { at_ns: 1, state: ls(true, 64, 4700) }]
+        s.world.lights[1].retry_at_ns = .Some(10)
+        s.world.lights[1].retry_count = 2
+        s.world.lights[1].dirty_since_ns = .Some(1)
+        s.world.history.push(.Scene { scene: s.world.capture_scene() })
+        s.world.redo_history.push(.Output { scale: 50, solo: "b", blackout: true })
+        s.world.last_move_ns = .Some(7)
+        s.world.master_scale = 50
+        s.world.solo_id = "a"
+        s.world.options.tungsten = true
+        let dir = std.r#test.TempDir.with_prefix("gaffer-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        s.cfg_path = dir.join("config.toml")?
+        std.sys.write_text(s.cfg_path, "# untouched")?
+        s.cfg_healthy = false
+        let before = snapshot(s, true)
+        assert before.can_plan_scene
+        let jobs = std.sync.Channel.new<WorkerJob>(4)
+        let reply = handle_request(mut s, 42, .PlanScene { name: "Pair" }, 2_000_000_000, jobs)
+        assert jobs.try_recv().is_err()
+        std.sync.Channel.release(move jobs)
+        let json = std.json.encode(reply.envelope)
+        let result = std.json.decode<gaffer.ipc.ResponseEnvelope>(json)?
+        assert result.ok && result.id == 42
+        let .SceneReview { review } = result.payload else { assert false; return }
+        assert review.matches(before, "Pair") && review.complete
+        assert review.before.is_empty() && review.after[0].reference == "b"
+        assert review.after[0].offset_of("a") == .Some(-20)
+        assert review.rows[0].link_changed && review.rows[0].targets() == "38% → 20%"
+        assert review.rows[0].target == .Some(gaffer.core.hand.shown(ls(true, 20, 5000), true))
+        assert review.rows[1].targets() == "Off → Off"
+        assert !ipc_live_call(mut s, .PlanScene { name: "Deleted" }, 3).ok
+        assert snapshot(s, true) == before && s.last_asked.is_empty() && !s.tops_dirty
+        assert s.world.history.len() == 1 && s.world.redo_history.len() == 1 && s.world.last_move_ns == .Some(7)
+        assert s.world.lights[0].flight == [Due { at_ns: 1, state: ls(true, 64, 4700) }]
+        assert s.world.lights[1].retry_at_ns == .Some(10) && s.world.lights[1].retry_count == 2
+        assert s.world.lights[1].dirty_since_ns == .Some(1) && s.world.lights[1].pushes == 0
+        assert std.sys.Fs.read_text(s.cfg_path)? == "# untouched"
+    }
+}
+
+test "rehearsal catches unavailable members on both sides of a regrouping" {
+    let w = two_world()
+    w.insert(rec("c", "Rim", ls(true, 40, 3500), true))
+    w.insert(rec("d", "Wall", ls(true, 20, 3500), true))
+    let _ = w.link(["a", "b"])
+    w.save_scene("Pair")
+    let _ = w.unlink("b")
+    let _ = w.link(["b", "c"])
+    w.lights[2].hidden = true
+    w.lights[3].desired.brightness = 12
+    let .Ok(r) = w.plan_scene(1, "Pair", []) else { assert false; return }
+    assert r.rows[0].blocked && r.rows[1].blocked && r.rows[1].target.is_none()
+    assert r.rows[2].differs() && r.rows[2].targets() == "12% → 20%"
+    assert r.rows[3].hidden && r.rows[3].name == "c"
+    assert r.summary() == "1 changed · 0 same · 2 blocked · 1 hidden"
+    w.lights[2].hidden = false
+    w.lights[0].feedback = .Offline
+    let .Ok(off) = w.plan_scene(1, "Pair", []) else { assert false; return }
+    assert off.rows[1].blocked && off.rows[2].blocked && off.rows[0].issue() == "Offline"
+    let _ = w.lights.try_remove(0)
+    let .Ok(gone) = w.plan_scene(1, "Pair", []) else { assert false; return }
+    assert gone.rows[0].blocked && gone.rows[3].issue() == "Missing"
+}
+
+test "absolute draft edits resolve the saved offsets and reject conflicting movers" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    w.save_scene("Pair")
+    let _ = w.unlink("b")
+    let a = gaffer.ipc.SceneEdit { id: "a", state: ls(true, 96, 3700) }
+    let b = gaffer.ipc.SceneEdit { id: "b", state: ls(true, 10, 3200) }
+    assert w.plan_scene(1, "Pair", [a.clone(), b.clone()]).is_err()
+    assert w.plan_scene(1, "", [gaffer.ipc.SceneEdit { id: "all", state: a.state }]).is_err()
+    let .Ok(r) = w.plan_scene(1, "Pair", [a.clone()]) else { assert false; return }
+    assert r.rows[0].saved == .Some(a.state) && r.rows[1].saved == .Some(ls(true, 100, 3700))
+    assert r.after[0].offset_of("b") == .Some(20)
+    let .Ok(one) = w.plan_scene(1, "", [b.clone()]) else { assert false; return }
+    assert one.rows[0].saved.is_none() && one.rows[1].saved == .Some(b.state)
+    assert w.links.is_empty() && w.lights[0].desired.brightness == 40
+}
+
+test "rehearsal respects Glow minimum and stepped white, write-only panels and blackout" {
+    let w = World.new()
+    let glow = LightRecord.new("g", "Rim", "Glow", .LitraGlow { route: .Simulator { path: "/private/unused" } })
+    glow.desired = ls(true, 30, 4200)
+    glow.feedback = .Reported { state: ls(true, 30, 2700) }
+    w.insert(glow)
+    let panel = LightRecord.new("p", "Wall", "Sim Panel", .SimPanel { path: "/private/unused" })
+    panel.feedback = .Unconfirmed
+    w.insert(panel)
+    let edits = [
+        gaffer.ipc.SceneEdit { id: "g", state: ls(true, 0, 7000) },
+        gaffer.ipc.SceneEdit { id: "p", state: ls(true, 42, 3251) }
+    ]
+    let .Ok(r) = w.plan_scene(1, "", edits) else { assert false; return }
+    assert r.rows[0].targets() == "89 lm → 20 lm" && r.rows[0].limited
+    assert r.rows[0].reported == .Some(ls(true, 30, 2700))
+    assert r.rows[0].target == .Some(ls(true, 0, 6500))
+    assert r.rows[1].reported.is_none() && r.rows[1].target == .Some(ls(true, 42, 3300))
+    w.blackout = true
+    let .Ok(dark) = w.plan_scene(1, "", edits) else { assert false; return }
+    assert dark.rows[0].targets() == "Off → Off" && dark.mix(.B, false).peak == 0.0
+}
+
+test "preview samples follow the original gang offsets and never pull unrelated lights into an edit" {
+    let w = two_world()
+    let _ = w.link(["a", "b"])
+    w.insert(rec("rim", "Rim", ls(true, 80, 4400), true))
+    let draft = gaffer.ipc.SceneDraft { editing: true, from_mix: true }
+    let .Ok(initial) = w.plan_scene(6, "", []) else { assert false; return }
+    assert draft.change(initial, "b", .Level { delta: 35 })
+    let .Ok(r) = w.plan_scene(6, "", draft.edits) else { assert false; return }
+    assert r.duration_ms > 0 && !r.rows[0].fade.is_empty()
+    assert r.sample(r.rows[0], 0) == .Some(ls(true, 40, 4000))
+    assert r.sample(r.rows[0], 100) == .Some(ls(true, 75, 5000))
+    let .Some(mid) = r.sample(r.rows[0], 25) else { assert false; return }
+    let .Some(peer) = r.sample(r.rows[1], 25) else { assert false; return }
+    assert mid.brightness > 40 && mid.brightness < 75 && peer.brightness == mid.brightness + 20
+    assert r.rows[2].saved.is_none() && r.rows[2].fade.is_empty()
+    assert r.rows[2].targets() == "80% → 80%"
+    assert draft.change(r, "a", .Level { delta: 5 })
+    assert draft.edits.len() == 1 && draft.edits[0].id == "a"
+    w.lights[2].desired = ls(true, 21, 6000)
+    let .Ok(next) = w.plan_scene(6, "", draft.edits) else { assert false; return }
+    assert next.rows[1].target == .Some(ls(true, 100, 5000))
+    assert next.sample(next.rows[2], 100) == .Some(ls(true, 21, 6000))
+    assert !draft.change(r, "b", .Power)
+    assert w.lights[0].desired == ls(true, 40, 4000) && w.lights[1].flight.is_empty()
+}
+
+test "rehearsal rejects malformed saved links, duplicate lamps and invalid absolute values" {
+    let w = two_world()
+    let scene = w.capture_scene()
+    let repeat = scene.lamps[0].clone()
+    scene.lamps.push(repeat)
+    w.store_scene("Duplicate", scene)
+    assert w.plan_scene(1, "Duplicate", []).is_err()
+    let _ = w.link(["b", "a"])
+    let broken = w.capture_scene()
+    broken.gangs[0].offsets.clear()
+    w.store_scene("Broken", broken)
+    assert w.plan_scene(1, "Broken", []).is_err()
+    let extreme = w.capture_scene()
+    extreme.gangs[0].offsets[0].offset = std.i32.MIN
+    extreme.gangs[0].offsets[1].offset = std.i32.MAX
+    w.store_scene("Extreme", extreme)
+    let .Ok(clipped) = w.plan_scene(1, "Extreme", []) else { assert false; return }
+    assert clipped.rows[0].targets() == "40% → 0%" && clipped.rows[1].targets() == "60% → 100%"
+    let mover = gaffer.ipc.SceneEdit { id: "a", state: ls(true, 25, 4000) }
+    assert w.plan_scene(1, "Extreme", [mover]).is_err()
+    let invalid = gaffer.ipc.SceneEdit { id: "a", state: ls(true, 101, 4000) }
+    assert w.plan_scene(1, "", [invalid]).is_err()
+    let hsv = gaffer.ipc.SceneEdit { id: "a", state: gaffer.core.state.LightState.hsv(true, 60, 125, 80) }
+    let .Ok(review) = w.plan_scene(1, "", [hsv]) else { assert false; return }
+    assert review.rows[0].limited && review.rows[0].target == .Some(ls(true, 60, 4000))
+}
+
+test "rehearsal accounts for unsaved residual links and preserves blocked output" {
+    let w = two_world()
+    w.save_scene("Duo")
+    w.insert(rec("c", "Rim", ls(true, 50, 4000), true))
+    w.insert(rec("d", "Bounce", ls(true, 20, 4000), true))
+    let _ = w.link(["a", "c", "d"])
+    w.lights[0].desired.brightness = 70
+    let .Ok(r) = w.plan_scene(6, "Duo", []) else { assert false; return }
+    assert r.after.len() == 1 && r.after[0].reference == "c" && r.after[0].offset_of("d") == .Some(-20)
+    assert r.rows[2].differs() && r.rows[2].saved.is_none() && r.rows[2].link_changed
+    w.lights[3].feedback = .Offline
+    let .Ok(held) = w.plan_scene(6, "Duo", []) else { assert false; return }
+    assert held.rows[0].blocked && held.rows[2].blocked && !held.rows[1].blocked
+    assert held.sample(held.rows[0], 100) == .Some(w.lights[0].desired)
+    assert held.mix(.A, false).peak == held.mix(.B, false).peak
+}

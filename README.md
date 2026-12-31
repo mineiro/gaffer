@@ -156,6 +156,21 @@ On macOS, `make macos-app` builds a locally signed bundle. Run `open -n build/Ga
 
 Use **⌘** on macOS or **Ctrl** on Linux: **K** opens Quick Find (try `1 60% 3200K`), **S** saves a scene, **1–9** recalls a scene, **Z** undoes, **Shift Z** redoes, and **Shift M** toggles Mini Desk. Without a modifier, **1–9** selects a channel, **0** selects Master, **←/→** changes the level, **B** toggles Blackout, and **/** lists shortcuts.
 
+### Rehearsal (unreleased)
+
+Press **V** in Studio or choose **Rehearse** beside a saved scene. **A** follows the desk. **B** starts from a saved scene or the current mix. Try it offline with `gaffer-gui --demo-glow` or [see a draft at 40% of the fade](assets/fixtures/rehearsal.png).
+
+1. Browse scenes with **←/→** or choose **From mix** (**M**). With no saved scenes, B starts from the mix automatically. In a mix draft, lights you leave untouched keep following A.
+2. Select a fixture or choose **Edit B** (**E**) to change power, brightness, white temperature, or an HSV strip’s hue and saturation. Linked lights move together using B’s offsets.
+3. Drag **Fade** to preview a timed transition. **0–9** samples 0–90% and **=** returns to the end. The pictures simulate a simultaneous fade with soft switching, independent of your live timing preferences. The table always shows the final settings and output.
+4. Choose **Review** to return to the final comparison. **Reset B** clears edits and unlocks scene selection. **Esc** discards the private draft and exits.
+
+**Rehearsal has no live Apply.** The daemon calculates the preview for your window or terminal without saving the draft or sharing it with other clients. Reviewing sends no device commands and leaves scenes, output controls, undo history and configuration untouched. Other clients can still change the live desk.
+
+The output columns account for Master, Solo, Blackout, Tungsten and device limits. A missing, hidden or offline member blocks changes across the affected current and proposed links. The preview holds those groups at A and still shows changes to independent lights. **Last report** is hardware feedback; **Unconfirmed** means the device is reachable without a reading.
+
+The new daemon advertises `can_plan_scene` on IPC v2. Older daemons support **Swatches only** comparison when previews are available. They lack saved link modes, references and offsets, so draft editing and fade scrubbing are unavailable.
+
 ### Shared output and upgrades
 
 **Upgrading from 0.2.0:** install 0.3.0 for all clients and `gafferd`, then restart the daemon. Studio can read older snapshots, but needs IPC v2 for Master, Solo, shared Blackout and Studio scene operations. Classic retains its older scene commands.
@@ -191,11 +206,26 @@ mkdir -p build/screens
 
 Try `gaffer-tui --demo` in a terminal at least 72 columns by 20 rows. The demo runs offline. Omit `--demo` to control your lights.
 
-Press **v** on the desk or **Tab** in Scenes to compare the mix with a saved scene. **Compare is read-only.** Use **←/→** to browse scenes and **↑/↓** to inspect lights. Press **w** to switch from side-by-side previews to a wipe, then **`,`** and **`.`** to move the divider. **Esc** returns to where you started. On the live desk, **F1–F9 recall scenes immediately**.
+**New in the development build:** the bottom row shows Master and how many online lights are projected to emit light. During Solo it shows the solo selection. On wide terminals, a colored bar shows each light’s output after Master, Solo and Blackout (`░` dark, `×` offline). Filtering the list leaves this overview intact. Click a Hand switch to toggle it, or press **o** to see what each switch does.
 
-**Mix** and **Saved** show the underlying settings. **Targets** projects both through the current Master, Solo and Blackout. **Reported** shows the last hardware response. The pictures simulate the online lights, retaining the current setting for any light absent from the scene. Compare also shows changes to link membership; saved offsets and modes are unavailable in the preview.
+Press **?** or click **Shortcuts** (**Help** on smaller terminals). **Tab** or **←/→** switches between **Desk** and **Panels & Compare**. Press **Esc** or **?** to close the sheet.
 
-Ghostty and Kitty show high-resolution pixels automatically after confirming graphics support. The inspector shows the simulated mix. On other color terminals and inside multiplexers, Compare can draw with colored cells. Use `--no-images` to skip graphics detection and keep just the numbers. A nonempty `NO_COLOR` also disables the pictures.
+Press **v** on the desk or **Tab** in Scenes to open **Compare**. Use **←/→** to browse scenes and **↑/↓** to inspect lights. Press **w** for a wipe, then **`,`** and **`.`** to move the divider. **Esc** discards any draft and returns to where you started. On the live desk, **F1–F9 recall scenes immediately**.
+
+Compare uses the same read-only [Rehearsal](#rehearsal-unreleased) plan as Studio. **Mix** and **Saved** or **Draft** show underlying settings. **Targets** shows final projected output. **Reported** shows the last hardware response.
+
+| In Compare | Action |
+|---|---|
+| **m** | Switch between a scene and the current mix before editing. |
+| **e** / **r** | Edit B / review the final draft. |
+| **Space**, **−** / **+** | Toggle draft power or change brightness by 5 points. |
+| **[** / **]**, **;** / **'** | Adjust white by 100 K or hue by 10°; adjust HSV saturation by 5 points. |
+| **0–9**, **=** | Scrub a timed fade or jump to the end. |
+| **x** | Reset B to its source. |
+
+For high-resolution previews in the Inspector and Compare, run `gaffer-tui` directly in Ghostty or Kitty. Gaffer asks the terminal to confirm Kitty graphics support while the desk opens. If the terminal declines or doesn’t answer within one second, Compare uses colored cells. Gaffer also uses cells inside tmux, GNU Screen and Zellij. Monochrome terminals show the numbers only.
+
+In the development build, a notice on the desk and in Compare tells you when high-resolution previews are unavailable. Press **d** or click **Hide** to dismiss it for this session. Press **?** on the desk to check the preview mode and the reason for any fallback. `--no-images`, a nonempty `NO_COLOR`, or `OPENTUI_GRAPHICS=0` skips both the graphics check and the notice.
 
 ## Quick Reference
 

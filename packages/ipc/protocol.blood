@@ -50,6 +50,20 @@ pub struct LightView {
     pub settings: Option<gaffer.core.settings.LightSettings>
 }
 
+/// Use the driver's model, since the owner can rename the lamp.
+pub fn LightView.is_litra_glow(light: LightView) -> bool {
+    light.kind is .Unknown && light.capabilities.model_name == gaffer.core.glow.MODEL
+}
+
+/// Projected light as a percentage of maximum, after the desk's output masks.
+/// A powered Glow at the bottom of its fader still emits 20 lm.
+pub fn LightView.emission(light: LightView, out: gaffer.core.state.LightState) -> u8 {
+    if !light.online || !out.on { return 0 }
+    if !light.is_litra_glow() { return out.brightness }
+    let max = gaffer.core.glow.MAX_LUMENS
+    ((gaffer.core.glow.lumens(out.brightness) * 100 + max / 2) / max).to_u8()
+}
+
 /// The group placeholder used before any lights are known.
 pub fn LightView.empty_group() -> LightView {
     LightView {
@@ -135,7 +149,9 @@ pub struct DeskSnapshot {
     pub solo_id: str = "",
     pub blackout: bool = false,
     pub can_back: bool = false,
-    pub can_redo: bool = false
+    pub can_redo: bool = false,
+    // Optional IPC v2 extension. Older daemons only provide scene swatches.
+    pub can_plan_scene: bool = false
 }
 
 /// An empty desk, suitable for placing an all-offline placeholder.
@@ -198,6 +214,7 @@ pub enum Request {
     SetLinkLevel { pub selector: str, pub level: i32 },
     GetLinkLevel { pub selector: str },
     SaveScene { pub name: str },
+    PlanScene { pub name: str, pub edits: Vec<SceneEdit> = [] },
     ApplyScene { pub name: str },
     SaveSceneOnline { pub name: str, pub update: bool },
     ApplySceneOnline { pub name: str },
@@ -248,6 +265,7 @@ pub enum ResponsePayload {
     Pong,
     Version { pub version: str, pub build_id: str, pub protocol_version: u32, pub pid: i32, pub platform: str },
     Desk { pub desk: DeskSnapshot },
+    SceneReview { pub review: SceneReview },
     Light { pub light: LightView },
     Matched { pub ids: Vec<str>, pub desk: DeskSnapshot },
     LinkLevel { pub level: i32 },

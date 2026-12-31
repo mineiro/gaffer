@@ -84,6 +84,16 @@ fn sync_study(mut cache: StudyCache, mut sh: ui.Window, mut s: AppState, w: f32,
     let compare = s.open_panel is .Balance && studio_fill(s).is_some()
     if !compare { cache.shown_fill = .None }
     let changed = sync_fixtures(mut cache.fixtures, mut sh, mut s, layout)
+    if s.studio.page is .Rehearsal && s.studio.rehearsal.plan is .Some(plan) {
+        if cache.tone.is_empty() { cache.tone = gaffer.core.study.tone_table() }
+        let size = rehearsal_size(w, h)
+        if study_render(mut sh, mut cache.main, cache.tone, mut s.studio.image,
+            size.w, size.h, plan.mix(.A, !s.theme_dark)) { changed = true }
+        if study_render(mut sh, mut cache.compare, cache.tone, mut s.studio.comparison,
+            size.w, size.h, plan.mix(.B, !s.theme_dark, s.studio.rehearsal.draft.progress)) { changed = true }
+        return changed
+    }
+    if s.studio.page is .Rehearsal { return changed }
     if layout.preview <= 0.0 && !compare { return changed }
     if cache.tone.is_empty() { cache.tone = gaffer.core.study.tone_table() }
     if layout.preview > 0.0 {

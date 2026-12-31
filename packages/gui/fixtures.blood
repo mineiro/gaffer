@@ -5,7 +5,7 @@ enum FixtureKind { Key, Glow, Panel, Strip }
 
 fn fixture_kind(light: gaffer.ipc.LightView) -> FixtureKind {
     if light.kind is .KeyLightMk2 { return .Key }
-    if is_litra_glow(light) { return .Glow }
+    if light.is_litra_glow() { return .Glow }
     if light.kind is .LightStrip || light.kind is .LightStripPro || light.kind is .EveLightStrip { return .Strip }
     .Panel
 }
@@ -144,7 +144,8 @@ fn sync_fixtures(mut cache: FixtureCache, mut sh: ui.Window, mut s: AppState, la
     while s.studio.thumbs.len() > n {
         if s.studio.thumbs.try_pop() is .Some(old) { sh.release_image(old.image) }
     }
-    let devices = s.studio.page is .Devices && device_content_width(layout.body) >= 440.0
+    let devices = (s.studio.page is .Devices && device_content_width(layout.body) >= 440.0) ||
+        s.studio.page is .Rehearsal
     let bank = (s.studio.page is .Mixer || layout.split) && layout.height - layout.preview - 40.0 >= 300.0
     if devices || bank {
         let page = fixture_bank(s, layout.body)

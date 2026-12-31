@@ -1,0 +1,254 @@
+namespace gaffer.gui
+
+test "Studio scrubs only the right picture and edits only a private draft, by mouse and keyboard" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    let desk = s.desk.clone()
+    let w = ui.Scene.open<Msg>(4096, 1100.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root = ui.key("root")
+    let nav = root.child("studio").child("rail").child("pages").child("nav_rehearsal")
+    let .Some(button) = w.rect_of(nav) else { assert false; return }
+    let x = button.x + button.w * 0.5
+    let y = button.y + button.h * 0.5
+    w.input_with(mut s, .Down { x, y }, draw, step_msg)
+    w.input_with(mut s, .Up { x, y }, draw, step_msg)
+    let .Some(r) = s.studio.rehearsal.plan.clone() else { assert false; return }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let page = root.child("rehearsal")
+    let label = page.child("pair").child("scene").child("label")
+    let .Some(slider) = w.rect_of(label.child("scrub")) else { assert false; return }
+    let sx = slider.x + slider.w * 0.5
+    let sy = slider.y + slider.h * 0.5
+    w.input_with(mut s, .Down { x: sx, y: sy }, draw, step_msg)
+    assert s.studio.rehearsal.draft.progress == 50
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Move { x: slider.x, y: sy }, draw, step_msg)
+    w.input_with(mut s, .Up { x: slider.x, y: sy }, draw, step_msg)
+    assert s.studio.rehearsal.draft.progress == 0 && !s.studio.rehearsal.scrubbing
+    assert s.studio.rehearsal.plan == .Some(r)
+    w.input_with(mut s, .Key { key: .Char { ch: '=' } }, draw, step_msg)
+    assert s.studio.rehearsal.draft.progress == 100
+    let row = page.child("review_scroll").child("rows").child("lamp_3")
+    let .Some(strip) = w.rect_of(row) else { assert false; return }
+    let xx = strip.x + strip.w * 0.5
+    let yy = strip.y + strip.h * 0.5
+    w.input_with(mut s, .Down { x: xx, y: yy }, draw, step_msg)
+    w.input_with(mut s, .Up { x: xx, y: yy }, draw, step_msg)
+    assert s.studio.rehearsal.selected == desk.lights[3].id
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let .Some(up) = w.rect_of(page.child("editor").child("up")) else { assert false; return }
+    w.input_with(mut s, .Down { x: up.x + 5.0, y: up.y + 5.0 }, draw, step_msg)
+    w.input_with(mut s, .Up { x: up.x + 5.0, y: up.y + 5.0 }, draw, step_msg)
+    assert s.studio.rehearsal.draft.edits.len() == 1
+    assert s.studio.rehearsal.draft.edits[0].state.hue == 227
+    reduce(mut s, .ReviewScene { forward: true })
+    assert s.studio.rehearsal.name == "Product Shot"
+    reduce(mut s, .DraftReset)
+    reduce(mut s, .DraftSource)
+    reduce(mut s, .DraftEdit { change: .Power })
+    let .Some(b) = s.studio.rehearsal.plan else { assert false; return }
+    assert b.name.is_empty() && b.rows[0].saved.is_none() && b.rows[3].targets() == "70% → Off"
+    reduce(mut s, .EndRehearsal)
+    assert s.desk == desk && s.pending_cmds.is_empty() && s.studio.past.is_empty()
+    assert s.studio.rehearsal.draft.edits.is_empty()
+}
+
+test "a live mix draft follows fresh snapshots, discards old plans and cannot become a write" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    s.mode = .Live
+    s.desk.can_plan_scene = true
+    s.desk.scenes.clear()
+    reduce(mut s, .Rehearse { name: "" })
+    reduce(mut s, .DraftSource)
+    assert s.studio.rehearsal.draft.from_mix
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "" }]
+    let .Some(old) = s.studio.rehearsal.draft.local_mix(s.desk, 100, "") else { assert false; return }
+    handle_payload(mut s, .SceneReview { review: old.clone() })
+    reduce(mut s, .DraftSelect { id: s.desk.lights[1].id.clone() })
+    reduce(mut s, .DraftEdit { change: .Level { delta: 5 } })
+    let draft = s.studio.rehearsal.draft.clone()
+    assert draft.edits.len() == 1 && draft.edits[0].state.brightness == 60
+    handle_payload(mut s, .SceneReview { review: old })
+    assert s.studio.rehearsal.plan.is_none()
+    s.pending_cmds.clear()
+    s.studio.rehearsal.error = "Busy"
+    reduce(mut s, .RetryReview)
+    assert s.studio.rehearsal.error.is_empty()
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "", edits: draft.edits.clone() }]
+    let new = s.desk.clone()
+    new.revision += 1
+    new.lights[0].state.brightness = 13
+    apply_event(mut s, .Snapshot { desk: new.clone() })
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "", edits: draft.edits.clone() }]
+    let .Some(r) = draft.local_mix(new, 100, "") else { assert false; return }
+    handle_payload(mut s, .SceneReview { review: r.clone() })
+    assert s.studio.rehearsal.plan.is_some() && r.rows[0].current is .Some(a) && a.brightness == 13
+    apply_event(mut s, .Shutdown)
+    reduce(mut s, .DraftEdit { change: .Power })
+    reduce(mut s, .DraftReset)
+    assert s.studio.rehearsal.draft.edits == draft.edits && s.pending_cmds.is_empty()
+    new.pid += 1
+    new.blackout = true
+    new.revision += 1
+    apply_event(mut s, .Snapshot { desk: new.clone() })
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "", edits: draft.edits.clone() }]
+    handle_payload(mut s, .SceneReview { review: r })
+    assert s.studio.rehearsal.plan.is_none()
+    let .Some(dark) = draft.local_mix(new, 0, "") else { assert false; return }
+    handle_payload(mut s, .SceneReview { review: dark })
+    reduce(mut s, .Scrub { progress: 0 })
+    assert s.studio.rehearsal.draft.progress == 100 && s.blackout_active
+    reduce(mut s, .Escape)
+    assert s.desk == new && s.pending_cmds.is_empty()
+}
+
+test "Rehearsal blocks live controls and stale activations, including Escape during Solo" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    s.studio.scale = 50
+    s.studio.solo = s.desk.lights[1].id.clone()
+    let original = s.desk.clone()
+    let w = ui.Scene.open<Msg>(4096, 960.0, 690.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 118 } }, draw, step_msg)
+    assert s.studio.page is .Rehearsal && s.studio.rehearsal.name == "Product Shot"
+    let .Some(r) = s.studio.rehearsal.plan else { assert false; return }
+    assert r.complete && r.rows[0].targets() == "Off → Off"
+    assert r.rows[1].targets() == "84 lm → 101 lm"
+    assert r.mix(.A, false).peak < r.mix(.B, false).peak
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("rehearsal").child("pair")).is_some()
+    w.input_with(mut s, .Key { key: .Left }, draw, step_msg)
+    assert s.studio.rehearsal.name == "Interview"
+    let stale: Vec<Msg> = [
+        .ApplyScene { name: "Product Shot" }, .AskDelete { name: "Interview" }, .ToggleBlackout, .Back,
+        .StudioRedo, .ToggleMasterPower, .SetMasterBrightness { value: 7.0 }, .ToggleSaveScene,
+        .ResetOutput, .StudioSolo { id: "" }, .StudioScale { value: 77 }, .StudioClassic,
+        .SetBrightness { id: original.lights[0].id.clone(), value: 0.0 }
+    ]
+    for cmd in stale { reduce(mut s, cmd.clone()) }
+    assert !apply_menu_action(mut s, 1001)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 50 }, mods: ui.Mods { cmd: true } }, draw, step_msg)
+    assert s.studio.page is .Rehearsal && s.open_panel is .None
+    w.input_with(mut s, .Key { key: .Escape }, draw, step_msg)
+    assert s.studio.page is .Mixer && s.studio.solo == original.lights[1].id
+    assert s.studio.scale == 50 && !s.blackout_active && s.desk == original
+    assert s.pending_cmds.is_empty() && s.studio.past.is_empty() && s.studio.future.is_empty()
+}
+
+test "Studio requires a matching scene, daemon and snapshot, with no implicit recall on deletion" {
+    let s = AppState.for_demo(false)
+    s.studio.enabled = true
+    s.mode = .Live
+    s.desk.can_plan_scene = true
+    s.desk.pid = 77
+    s.desk.revision = 5
+    reduce(mut s, .StudioPageTo { page: .Devices })
+    reduce(mut s, .Rehearse { name: "Interview" })
+    reduce(mut s, .ReviewScene { forward: true })
+    assert s.studio.rehearsal.plan.is_none()
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "Product Shot" }]
+    let .Some(r) = gaffer.ipc.local_review(s.desk, s.desk.scene_previews[1], 100, "", .Some(s.desk.links.clone()))
+        else { assert false; return }
+    s.pending_cmds.clear()
+    let stale = r.clone()
+    stale.name = "Interview"
+    handle_payload(mut s, .SceneReview { review: stale.clone() })
+    stale.name = r.name.clone()
+    stale.pid += 1
+    handle_payload(mut s, .SceneReview { review: stale })
+    assert s.studio.rehearsal.plan.is_none()
+    handle_payload(mut s, .SceneReview { review: r.clone() })
+    assert s.studio.rehearsal.plan.is_some()
+    let desk = s.desk.clone()
+    desk.blackout = true
+    desk.revision += 1
+    apply_event(mut s, .Snapshot { desk: desk.clone() })
+    assert s.pending_cmds == [UiCommand.PlanScene { name: "Product Shot" }]
+    handle_payload(mut s, .SceneReview { review: r })
+    assert s.studio.rehearsal.plan.is_none() && s.blackout_active
+    desk.scenes = ["Interview"]
+    desk.revision += 1
+    apply_event(mut s, .Snapshot { desk })
+    assert s.studio.rehearsal.name == "Product Shot" && s.pending_cmds.is_empty()
+    reduce(mut s, .Escape)
+    assert s.studio.page is .Devices && s.blackout_active
+    s.desk.can_plan_scene = false
+    reduce(mut s, .Rehearse { name: "Interview" })
+    assert s.studio.rehearsal.plan is .Some(old) && !old.complete
+    assert s.pending_cmds.is_empty()
+}
+
+test "Rehearsal layouts fit small windows, long names, both themes and blocked links" {
+    for dark in [false, true] {
+        let s = AppState.for_demo(!dark)
+        s.studio.enabled = true
+        s.desk.lights[1].online = false
+        s.desk.lights[0].name = "Very long name for a key light · 長い名前の照明器具"
+        reduce(mut s, .Rehearse { name: "Product Shot" })
+        let .Some(r) = s.studio.rehearsal.plan else { assert false; return }
+        assert r.rows[0].blocked && r.rows[0].target.is_none()
+        for sz in [(640.0f32, 480.0f32), (880.0f32, 600.0f32), (1100.0f32, 760.0f32)] {
+            let w = ui.Scene.open<Msg>(4096, sz.0, sz.1)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            // Names and link lists use the host's single-line ellipsis.
+            // Their boxes must stay inside their columns at every width.
+            let rows = ui.key("root").child("rehearsal").child("review_scroll").child("rows")
+            let .Some(third) = w.rect_of(rows.child("lamp_2")) else { assert false; return }
+            let .Some(footer) = w.rect_of(ui.key("root").child("rehearsal").child("foot")) else { assert false; return }
+            assert third.y + third.h <= footer.y
+            let allowed: Vec<ui.Rect> = []
+            for key in ["lamp_0", "lamp_1"] {
+                let row = rows.child(key)
+                let .Some(name) = w.rect_of(row.child("fixture").child("copy").child("value")) else { assert false; return }
+                let .Some(a) = w.rect_of(row.child("mix").child("detail")) else { assert false; return }
+                let .Some(b) = w.rect_of(row.child("saved").child("detail")) else { assert false; return }
+                let .Some(out) = w.rect_of(row.child("output")) else { assert false; return }
+                assert name.x + name.w < a.x && a.x + a.w < b.x && b.x + b.w < out.x && out.x + out.w <= sz.0
+                allowed.push(name)
+                allowed.push(a)
+                allowed.push(b)
+            }
+            for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
+                if f.rule is .ContentOverflow {
+                    assert allowed.any({ box => box.x == f.target_rect.x && box.y == f.target_rect.y })
+                }
+                assert f.rule != ui.LayoutRule.CanvasOverflow
+            }
+        }
+        s.studio.rehearsal.name = "Removed"
+        refresh_rehearsal(mut s)
+        studio_layout_clean(s, 640.0, 480.0)
+    }
+}
+
+test "draft editor fits HSV controls and keeps the review action on screen at minimum width" {
+    let s = AppState.for_demo(false, .Mixed)
+    s.studio.enabled = true
+    reduce(mut s, .Rehearse { name: "Product Shot" })
+    reduce(mut s, .DraftSelect { id: s.desk.lights[3].id.clone() })
+    reduce(mut s, .DraftEdit { change: .Saturation { up: true } })
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root = ui.key("root").child("rehearsal")
+    let editor = root.child("editor")
+    let right = 0.0f32
+    for key in ["selected", "power", "lower", "level", "raise", "down", "tone", "up", "less", "sat", "more", "review"] {
+        let .Some(rect) = w.rect_of(editor.child(key)) else { assert false; return }
+        assert rect.x >= right && rect.w > 0.0 && rect.x + rect.w <= 624.0
+        right = rect.x + rect.w
+    }
+    let .Some(done) = w.rect_of(root.child("header").child("done")) else { assert false; return }
+    assert done.x + done.w <= 624.0
+}

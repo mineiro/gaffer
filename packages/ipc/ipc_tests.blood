@@ -290,6 +290,28 @@ test "request envelope survives a json round trip" {
     assert decoded == envelope
 }
 
+test "scene planning is opt-in on v2 and absolute edits round trip without device metadata" {
+    let desk = sample_desk()
+    let legacy = std.json.encode(desk).replace(",\"can_plan_scene\":false", "")
+    assert !legacy.contains("can_plan_scene")
+    assert std.json.decode<DeskSnapshot>(legacy)? == desk && !desk.can_plan_scene
+    desk.can_plan_scene = true
+    assert std.json.decode<DeskSnapshot>(std.json.encode(desk))?.can_plan_scene
+    let named = RequestEnvelope { id: 2, req: .PlanScene { name: "evening" } }
+    let wire = std.json.encode(named).replace(",\"edits\":[]", "")
+    assert std.json.decode<RequestEnvelope>(wire)? == named
+    let edit = SceneEdit { id: desk.lights[0].id.clone(), state: gaffer.core.state.LightState.cct(true, 18, 5100) }
+    let draft = RequestEnvelope { id: 3, req: .PlanScene { name: "", edits: [edit] } }
+    assert std.json.decode<RequestEnvelope>(std.json.encode(draft))? == draft
+    let preview = ScenePreview { name: "evening", active: false, drifted: false, swatches: [] }
+    let .Some(review) = local_review(desk, preview, 50, "") else { assert false; return }
+    assert review.matches(desk, "evening") && !review.complete
+    let result = ResponseEnvelope.ok(2, .SceneReview { review })
+    let data = std.json.encode(result)
+    assert std.json.decode<ResponseEnvelope>(data)? == result
+    assert !data.contains("SN-123") && !data.contains("192.168.1.20") && !data.contains("ssid")
+}
+
 test "request envelope round trips optional and nested payloads" {
     let add = RequestEnvelope {
         id: 11,

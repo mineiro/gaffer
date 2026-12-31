@@ -67,7 +67,7 @@ fn gang_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
 }
 
 fn scenes_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
-    studio_sheet(mut v, p, "scenes_sheet", "Saved scenes", 440.0, |mut v| {
+    studio_sheet(mut v, p, "scenes_sheet", "Saved scenes", 520.0, |mut v| {
         if s.desk.scenes.is_empty() {
             studio_text(mut v, "empty", "No scenes saved yet.", 12.0, ui.FACE_REGULAR, p.muted)
         }
@@ -85,6 +85,7 @@ fn scenes_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 let st = v.style(ui.Style { font: label_font(name, 12.5, ui.FACE_MEDIUM), color: .Some(p.ink) })
                 v.text_box("name", name, .Fill, .Hug, st)
                 studio_button(mut v, p, "delete", "Delete…", false, .AskDelete { name: name.clone() })
+                studio_button(mut v, p, "rehearse", "Rehearse", false, .Rehearse { name: name.clone() })
                 studio_button(mut v, p, "apply", "Apply", false, .ApplyScene { name: name.clone() })
             })
         }

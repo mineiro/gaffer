@@ -2064,7 +2064,7 @@ priv fn draw_device_details(mut v: ui.View<Msg>, p: Look, light: gaffer.ipc.Ligh
     let group = settings_group_style(mut v, p)
     v.col("details", ui.Box { style: group, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
         meta_line(mut v, p, "model", "Model", if light.model.is_empty() { "Not reported" } else { light.model })
-        if is_litra_glow(light) {
+        if light.is_litra_glow() {
             if !light.online { meta_line(mut v, p, "driver", "Driver", "USB · Experimental") }
         } else {
             if light.board_type > 0 { meta_line(mut v, p, "board", "Board", "${light.board_type}") }
@@ -2234,7 +2234,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, p: Look) {
                     return
                 }
                 let light = s.desk.lights[ix]
-                let glow = is_litra_glow(light)
+                let glow = light.is_litra_glow()
                 let cached = s.studio.enabled && !light.online
                 let uncertain = s.studio.enabled && device_needs_confirmation(s, light)
                 let lid: str = light.id.clone()
@@ -3239,6 +3239,18 @@ fn mini_hint(s: AppState) -> str {
 /// that floats over Zoom, OBS, or Keynote without stealing focus.
 pub fn draw_mini(s: AppState, mut v: ui.View<Msg>) {
     let p: Look = if s.studio.enabled { studio_look(s) } else { look_for(s) }
+    if s.studio.enabled && s.studio.page is .Rehearsal {
+        v.col("mini_review", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0,
+            style: v.style(ui.Style { bg: .Some(p.deck), radius: MINI_RADIUS, corners: .Squircle }) }, |mut v| {
+            let draft = s.studio.rehearsal.draft
+            let name = if draft.from_mix { "Current mix" } else { s.studio.rehearsal.name.clone() }
+            studio_text(mut v, "title", "Rehearsal · Read only", 14.0, ui.FACE_SEMIBOLD, p.ink)
+            studio_text(mut v, "scene", name, 12.0, ui.FACE_MEDIUM, p.muted, 270.0)
+            studio_button(mut v, p, "done", if draft.edits.is_empty() { "End rehearsal" } else { "Discard draft & exit" }, false, .EndRehearsal)
+            studio_button(mut v, p, "close", "Close Mini Desk", false, .CloseMiniDesk)
+        })
+        return
+    }
     let w: f32 = std.num.max<f32>(320.0, v.width())
     let slider_w: f32 = std.num.max<f32>(180.0, w - 46.0)
     let row_fader_w: f32 = std.num.max<f32>(80.0, w - 233.0)

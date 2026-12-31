@@ -316,6 +316,7 @@ fn studio_shortcuts(mut v: ui.View<Msg>, p: Look) {
             help_row(mut v, p, "close", "Close or end solo", "Esc")
             help_row(mut v, p, "trim", "Trim linked light", if std.os.macos() { "Option-drag" } else { "Alt-drag" })
             help_row(mut v, p, "recall", "Recall scene", "${mod} 1–9")
+            help_row(mut v, p, "rehearsal", "Rehearsal · compare scenes", "V then ←/→")
         })
         studio_text(mut v, "note", "Quick find accepts commands like 1 60% 3200K. Numbers follow mixer order.", 10.6, ui.FACE_REGULAR, p.muted)
     })
@@ -623,7 +624,7 @@ fn studio_color_sheet(s: AppState, mut v: ui.View<Msg>, p: Look) {
             })
         }
         v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End }, |mut v| {
-            if is_litra_glow(light) {
+            if light.is_litra_glow() {
                 let scale = kelvin_scale(light)
                 studio_line(mut v, "range", "${gaffer.core.color.MIN_KELVIN}–${scale.ceiling} K · ${scale.step} K steps",
                     11.0, ui.FACE_MEDIUM, p.muted)

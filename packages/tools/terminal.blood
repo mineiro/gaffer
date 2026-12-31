@@ -2,20 +2,30 @@
 // text fallback, independently of the terminal running make.
 namespace gaffer.tools.e2e
 
-priv fn open_tui(r: Rig, graphics: bool) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+@derive(Copy)
+priv enum TerminalCase { Kitty, Rejected, Silent, Tmux, Monochrome, NoImages, NoColor }
+
+priv fn open_tui(r: Rig, test_case: TerminalCase) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
     let env = r.environment()
-    if graphics {
+    // A silent demo has no subscription traffic to wake the poll loop.
+    let args: Vec<str> = ["--demo"]
+    if test_case is .Kitty | .Rejected {
+        args = ["--socket", r.socket.clone()]
         env.push(("TERM", "xterm-kitty"))
         env.push(("TERM_PROGRAM", "kitty"))
         env.push(("COLORTERM", "truecolor"))
     } else {
-        env.push(("TERM", "xterm-256color"))
+        env.push(("TERM", if test_case is .Monochrome { "dumb" } else { "xterm-256color" }))
+        if test_case is .Tmux { env.push(("TMUX", "/private/session,1,0")) }
+        if test_case is .NoColor { env.push(("NO_COLOR", "1")) }
+        if test_case is .NoImages { args.push("--no-images") }
     }
+    let cols = if test_case is .NoImages { 120u16 } else { 80u16 }
     let options = pty.SpawnOptions {
         env: .Clear(env),
-        size: pty.WinSize { rows: 24, cols: 80, xpixel: 800, ypixel: 480 }
+        size: pty.WinSize { rows: 24, cols, xpixel: cols * 10, ypixel: 480 }
     }
-    pty.Pty.spawn("${r.bin}/gaffer-tui", ["--socket", r.socket.clone()], options)?
+    pty.Pty.spawn("${r.bin}/gaffer-tui", args, options)?
 }
 
 priv fn until(mut p: pty.Pty, marker: str, count: u64 = 1) -> str
@@ -53,10 +63,11 @@ priv fn compare(mut p: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, Failure } {
     let first = until(mut p, "\x1b[c")?
     let id = probe_id(first)?
-    expect(!first.contains("a=T,"), "TUI uploaded an image before negotiation")?
+    expect(!first.contains("a=T,") && !first.contains("d Hide"), "TUI settled before negotiation")?
     p.write_all("\x1b_Gi=$id")?
     p.write_all(";OK\x1b\\\x1b[?62;c")?
-    expect(until(mut p, "\x1b8")?.contains("a=T,"), "missing desk image")?
+    let ready = until(mut p, "\x1b8")?
+    expect(ready.contains("a=T,") && !ready.contains("d Hide"), "missing desk image or false warning")?
 
     // A pasted block must not execute the live commands inside it.
     p.write_all("\x1b[200~BXi q\x1b[201~v")?
@@ -70,22 +81,72 @@ priv fn compare(mut p: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
     let wipe = until(mut p, "\x1b8", 2)?
     expect(wipe.contains("55% split") && wipe.count("a=p,") == 2 && !wipe.contains("a=T,"),
         "wipe should reposition the two existing images")?
+    // Toggle power in B, keeping the split. Wait for each complete image
+    // before the next key so we also exercise the asynchronous reply path.
+    p.write_all("e ")?
+    let edited = until(mut p, "\x1b8")?
+    expect(edited.contains("Private draft") && edited.count("a=T,") == 1, "missing private power edit")?
+    p.write_all("0")?
+    let start = until(mut p, "\x1b8")?
+    expect(start.count("a=T,") == 1 && !start.contains("a=d,"), "scrub replaced the mix or dropped B")?
+    p.write_all("r")?
+    let final = until(mut p, "\x1b8")?
+    expect(final.count("a=T,") == 1 && !final.contains("a=d,"), "review did not restore the final image")?
+    p.write_all("x")?
+    let reset = until(mut p, "\x1b8")?
+    expect(reset.contains("SAVED") && reset.count("a=T,") == 1, "reset did not restore the saved B")?
+    p.write_all("e ")?
+    expect(until(mut p, "\x1b8")?.contains("Private draft"), "could not edit again after reset")?
     p.write_all("jk\x1b")?
     expect(until(mut p, "\x1b8")?.contains("DESK"), "Escape did not restore the desk")?
 }
 
-priv fn run_tui(r: Rig, graphics: bool) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
+priv fn run_tui(r: Rig, test_case: TerminalCase) needs { pty.PtySys, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, Failure } {
-    let p = open_tui(r, graphics)?
+    let p = open_tui(r, test_case)?
     defer { let _ = pty.Pty.kill_and_close(move p) }
-    if graphics {
-        compare(mut p)?
-    } else {
-        let _ = until(mut p, "GAFFER")?
+    match test_case {
+        .Kitty => compare(mut p)?
+        .Rejected => {
+            // Even a terminal named "kitty" must actually accept the query.
+            let id = probe_id(until(mut p, "\x1b[c")?)?
+            p.write_all("\x1b_Gi=$id;EINVAL: unsupported\x1b\\\x1b[?62;c")?
+            let notice = until(mut p, "d Hide")?
+            expect(notice.contains("Low-res previews") && !notice.contains("a=T,"), "ignored graphics rejection")?
+            p.write_all("?")?
+            let _ = until(mut p, "Terminal rejected the graphics query")?
+            p.write_all("\t")?
+            let panels = until(mut p, "Discard and exit")?
+            expect(panels.contains("Ctrl-S") && panels.contains("PRIVATE DRAFT"), "missing panel shortcuts")?
+        }
+        .Silent => {
+            let notice = until(mut p, "d Hide")?
+            expect(notice.contains("a=q,") && notice.contains("Low-res previews") && notice.contains("Ghostty or Kitty")
+                && !notice.contains("a=T,"), "missing notice after an unanswered graphics probe")?
+            p.write_all("dv")?
+            let cells = until(mut p, "w wipe")?
+            expect(cells.contains("▀") && !cells.contains("d Hide") && !cells.contains("a=T,"),
+                "dismissing the notice should keep cell previews in Compare")?
+        }
+        .Tmux | .Monochrome => {
+            let notice = until(mut p, "d Hide")?
+            let reason = if test_case is .Tmux { "tmux: low-res previews" } else { "Text only" }
+            expect(notice.contains(reason) && !notice.contains("\x1b_G"), "wrong fallback for $reason")?
+        }
+        .NoImages | .NoColor => {
+            let first = until(mut p, if test_case is .NoImages { "? Shortcuts" } else { "? Help" })?
+            expect(first.contains("Master 100%") && first.contains("3 of 4 lit") && first.contains("Soft Switch")
+                && first.contains("Nod") && !first.contains("Space Power"), "missing desk output or clipped controls")?
+            if test_case is .NoImages { expect(first.contains("OUTPUT"), "missing wide output meter")? }
+            p.write_all("?")?
+            let help = until(mut p, "Previews disabled by")?
+            expect(!first.contains("\x1b_G") && !help.contains("\x1b_G")
+                && !first.contains("d Hide") && !help.contains("d Hide"), "graphics opt-out ignored")?
+        }
     }
     p.write_all("q")?
     let exit = until(mut p, "\x1b[?1049l")?
-    if graphics { expect(exit.contains("a=d,d=I,"), "TUI did not delete its images")? }
+    if test_case is .Kitty { expect(exit.contains("a=d,d=I,"), "TUI did not delete its images")? }
     let end = std.sys.Clock.now() + 4_000_000_000
     while std.sys.Clock.now() < end {
         if p.try_wait() is .Some(status) {
@@ -103,9 +164,9 @@ fn terminal(r: Rig) needs {
 } fails { Failure, std.sys.IoError, std.json.Bad, gaffer.ipc.IpcError } {
     let _ = r.cli(["scene", "save", "test-look"])?
     let before = snapshot(r)?
-    run_tui(r, true)?
-    expect(before == snapshot(r)?, "Compare changed the desk, scenes, simulator counters or config")?
-    passed("read-only TUI scene comparison with Kitty graphics")?
-    run_tui(r, false)?
-    passed("text TUI startup and exit")?
+    run_tui(r, .Kitty)?
+    expect(before == snapshot(r)?, "Compare changed the desk, history, scenes, settings, simulator counters or config")?
+    passed("read-only TUI scene comparison, draft and fade with Kitty graphics")?
+    for test_case in [TerminalCase.Rejected, .Silent, .Tmux, .Monochrome, .NoImages, .NoColor] { run_tui(r, test_case)? }
+    passed("TUI graphics timeout, fallback notices and explicit opt-outs")?
 }

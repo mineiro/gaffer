@@ -1,34 +1,77 @@
 namespace gaffer.tui
 
+/// Only a matching graphics reply enables image uploads. Color terminals
+/// can draw Compare with cells while we wait or if the probe fails.
+@derive(Eq, Show)
+pub enum PreviewMode {
+    Off { pub by: str }
+    Monochrome
+    Multiplexer { pub name: str }
+    Checking
+    Pixels
+    NoReply
+    Rejected
+    ImageError
+}
+
+fn PreviewMode.detect(caps: terminal.Caps, opts: CliOptions, no_color: bool) -> PreviewMode {
+    if opts.no_images { return .Off { by: "--no-images" } }
+    if caps.graphics_disabled { return .Off { by: "OPENTUI_GRAPHICS" } }
+    // caps.color alone cannot distinguish NO_COLOR from TERM=dumb.
+    if no_color { return .Off { by: "NO_COLOR" } }
+    if caps.color is .Mono { return .Monochrome }
+    match caps.mux {
+        .Tmux => .Multiplexer { name: "tmux" }
+        .Zellij => .Multiplexer { name: "Zellij" }
+        .Screen => .Multiplexer { name: "Screen" }
+        .None => if caps.in_screen { .Multiplexer { name: "Screen" } } else { .Checking }
+    }
+}
+
+fn PreviewMode.has_images(mode: PreviewMode) -> bool {
+    !(mode is .Off { .. } | .Monochrome)
+}
+
+fn PreviewMode.notice(mode: PreviewMode) -> str {
+    match mode {
+        .Off { .. } | .Checking | .Pixels => ""
+        .Monochrome => "Text only · Try Ghostty or Kitty for image previews"
+        .Multiplexer { name } => "$name: low-res previews · Run directly in Ghostty or Kitty"
+        .NoReply | .Rejected => "Low-res previews · Try Ghostty or Kitty for sharper images"
+        .ImageError => "Image failed · Compare switched to colored cells"
+    }
+}
+
+fn PreviewMode.detail(mode: PreviewMode) -> str {
+    match mode {
+        .Off { by } => "Previews disabled by $by"
+        .Monochrome => "This terminal reports no color support"
+        .Checking => "Checking for Kitty graphics support…"
+        .Pixels => "High-resolution images · Kitty graphics confirmed"
+        .Multiplexer { name } => "Compare uses colored cells inside $name"
+        .NoReply => "Colored cells · No reply to the Kitty graphics query"
+        .Rejected => "Colored cells · Terminal rejected the graphics query"
+        .ImageError => "Terminal reported an image error"
+    }
+}
+
+fn AppState.preview_notice(state: AppState) -> str {
+    if state.preview_notice_hidden || state.filter_editing || !(state.modal is .None | .Compare) { return "" }
+    state.preview.notice()
+}
+
 // Keep the scene and desk in the same fixture order. A lamp without a saved
 // setting keeps its current level. Missing or offline lamps emit no light in
 // the illustration; the numeric table still labels their output unknown.
 fn preview_mix(state: AppState, saved: bool) -> gaffer.core.study.StudyMix {
-    let desk = state.desk
-    let scene: Option<u64> = if saved { preview_index(desk, state.comparison.scene) } else { .None }
-    let lamps: Vec<gaffer.core.study.Lamp> = []
-    for lamp in desk.lights {
-        if lamp.is_group || lamp.hidden { continue }
-        let st = lamp.state
-        if scene is .Some(i) {
-            for sw in desk.scene_previews[i].swatches {
-                if sw.id == lamp.id {
-                    st = saved_setting(sw)
-                    break
-                }
-            }
-        }
-        let out = projected(state, lamp.id, st)
-        let rgb = match st.color_mode {
-            .Hsv => gaffer.core.color.hsv_to_rgb(st.hue, st.saturation, 100),
-            .Cct => gaffer.core.color.kelvin_to_rgb(st.kelvin)
-        }
-        lamps.push(gaffer.core.study.Lamp {
-            color: rgb, strip: lamp.capabilities.supports_color,
-            level: if lamp.online && out.on { out.brightness.to_f32() } else { 0.0 }
-        })
+    if state.modal is .Compare && compare_review(state) is .Some(review) {
+        return review.mix(if saved { .B } else { .A }, false, state.comparison.draft.progress)
     }
-    gaffer.core.study.mix(lamps.view_of(), false)
+    let scale = if state.blackout_active { 0u8 } else { state.desk.master_scale }
+    let empty = gaffer.ipc.ScenePreview { name: "", swatches: [], active: false, drifted: false }
+    let .Some(current) = gaffer.ipc.local_review(state.desk, empty, scale, state.desk.solo_id)
+        else { return gaffer.core.study.mix([], false) }
+    current.mix(.A, false)
 }
 
 priv fn split_column(width: u16, percent: u16) -> u16 {
@@ -37,13 +80,14 @@ priv fn split_column(width: u16, percent: u16) -> u16 {
 
 priv fn cell_image(
     mut v: tui.View<Msg>, left: gaffer.core.study.StudyMix, right: gaffer.core.study.StudyMix,
-    w: u16, h: u16, cut: u16,
+    w: u16, h: u16, cut: u16, waiting: bool = false,
 ) {
     let unit = 0.5f32 / h.to_f32()
     for y in 0..h.to_u64() {
         v.rich(width: .fixed(w), height: .fixed(1)) { v =>
             let top = (y.to_f32() * 2.0 + 0.5) * unit - 0.5
             for x in 0..w.to_u64() {
+                if waiting && x >= cut.to_u64() { break }
                 let mix = if x < cut.to_u64() { left } else { right }
                 let u = (x.to_f32() + 0.5 - w.to_f32() * 0.5) * unit
                 let a = gaffer.core.study.sample(mix, u, top)
@@ -57,24 +101,29 @@ priv fn cell_image(
     }
 }
 
-fn comparison_images(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan) -> u64 {
-    if (!state.pixels && !state.cell_preview) || state.desk.lights.len() == 0 { return 0 }
-    let h = std.num.min<u16>(std.num.min<u16>(plan.cols / 10, 12), plan.rows - 17)
-    let w = std.num.min<u16>((plan.cols - 4) / 2, 6 * h)
+fn comparison_images(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan: Plan, waiting: bool = false) -> u64 {
+    if !state.preview.has_images() || state.desk.lights.len() == 0 { return 0 }
+    // Reserve 12 rows of chrome, one caption and five fixture rows even
+    // during a request. Otherwise the arriving table shrinks A by one row.
+    let h = std.num.min<u16>(std.num.min<u16>(plan.cols / 10, 12), plan.rows - 18)
+    let w = std.num.min<u16>((plan.cols - 4) / 2, 6 * (h + 1))
     let wipe = state.comparison.wipe
     let split = state.comparison.split
+    let draft = state.comparison.draft
+    let side = if draft.from_mix || !draft.edits.is_empty() { "draft" } else { "scene" }
+    let label = if waiting { "…" } else if draft.progress < 100 { "${side} · ${draft.progress}%" } else { side }
     v.row_keyed("images", width: .Fill, height: .fixed(h), gap: 2, justify: .Center) { v =>
         if wipe {
             v.col_keyed("split", width: .fixed(w), height: .fixed(h)) { v =>
-                if !state.pixels {
-                    cell_image(mut v, preview_mix(state, false), preview_mix(state, true), w, h, split_column(w, split))
+                if !(state.preview is .Pixels) {
+                    cell_image(mut v, preview_mix(state, false), preview_mix(state, true), w, h, split_column(w, split), waiting)
                 }
             }
         } else {
             for saved in [false, true] {
-                let key = if saved { "saved" } else { "mix" }
+                let key = if saved && waiting { "pending" } else if saved { "saved" } else { "mix" }
                 v.col_keyed(key, width: .fixed(w), height: .fixed(h)) { v =>
-                    if !state.pixels {
+                    if !(state.preview is .Pixels) && !(saved && waiting) {
                         let mix = preview_mix(state, saved)
                         cell_image(mut v, mix, mix, w, h, w)
                     }
@@ -84,10 +133,11 @@ fn comparison_images(mut v: tui.View<Msg>, state: AppState, th: tui.Theme, plan:
     }
     v.row_keyed("captions", width: .Fill, height: .fixed(1), gap: 2, justify: .Center) { v =>
         if wipe {
-            v.text("Simulated mix │ scene · ${split}% split · , / . move", foreground: th.accent.foreground)
+            v.text("Simulated mix │ ${label} · ${split}% split · , / . move", foreground: th.accent.foreground)
         } else {
             v.text("Simulated mix", width: .fixed(w), align: .Center, foreground: th.quiet.foreground)
-            v.text("Simulated scene", width: .fixed(w), align: .Center, foreground: th.accent.foreground)
+            let caption = if draft.progress < 100 || waiting { label } else { "Simulated ${label}" }
+            v.text(caption, width: .fixed(w), align: .Center, foreground: th.accent.foreground)
         }
     }
     h.to_u64() + 1
@@ -117,21 +167,36 @@ fn Pictures.probe(mut p: Pictures, mut out: std.bytes.Bytes, now: u64) {
     out.push_str("\x1b_Ga=q,i=${p.id},t=d,f=24,s=1,v=1;AAAA\x1b\\\x1b[c")
 }
 
-fn Pictures.hear(mut p: Pictures, ev: terminal.Event, bytes: [u8], now: u64, mut state: AppState) -> bool {
-    if ev is .DeviceAttrs || now >= p.probe_until { p.probe_until = 0 }
+// Zero means the host can sleep indefinitely. Wake once even if the
+// terminal ignores both queries and the user hasn't pressed a key.
+fn Pictures.wait_deadline(p: Pictures, other: u64) -> u64 {
+    if other == 0 || (p.probe_until != 0 && p.probe_until < other) { p.probe_until } else { other }
+}
+
+priv fn Pictures.finish_probe(mut p: Pictures, mut state: AppState, move result: PreviewMode) -> bool {
+    if p.probe_until == 0 { return false }
+    p.probe_until = 0
+    state.preview = result
+    true
+}
+
+fn Pictures.expire(mut p: Pictures, now: u64, mut state: AppState) -> bool {
+    p.probe_until != 0 && now >= p.probe_until && p.finish_probe(mut state, .NoReply)
+}
+
+fn Pictures.hear(mut p: Pictures, ev: terminal.Event, bytes: [u8], mut state: AppState) -> bool {
+    if ev is .DeviceAttrs { return p.finish_probe(mut state, .NoReply) }
     let .Unknown { span } = ev else { return false }
     let a = span.off.to_u64()
     let b = a + span.len.to_u64()
     if b > bytes.len() { return false }
     let .Some(reply) = terminal.parse_kitty_apc_reply(bytes[a..b]) else { return false }
-    if p.probe_until != 0 && reply.image_id == p.id {
-        p.probe_until = 0
-        state.pixels = reply.status is .Ok
-        return state.pixels
+    if reply.image_id == p.id {
+        return p.finish_probe(mut state, if reply.status is .Ok { .Pixels } else { .Rejected })
     }
-    if state.pixels && reply.status is .Error &&
+    if state.preview is .Pixels && reply.status is .Error &&
         (reply.image_id == p.id + 1 || reply.image_id == p.id + 2) {
-        state.pixels = false
+        state.preview = .ImageError
         return true
     }
     false
@@ -214,7 +279,7 @@ priv fn sync_image(
 }
 
 fn Pictures.frame(mut p: Pictures, mut out: std.bytes.Bytes, rt: tui.Runtime<Msg>, state: AppState) {
-    if !state.pixels { p.clear(mut out); return }
+    if !(state.preview is .Pixels) { p.clear(mut out); return }
     let root = tui.Id.root()
     let pair = root.child("compare").child("images")
     let home = root.child("root").child("workspace").child("inspector_panel").child("mix_image")
@@ -223,5 +288,7 @@ fn Pictures.frame(mut p: Pictures, mut out: std.bytes.Bytes, rt: tui.Runtime<Msg
     if p.tone.is_empty() { p.tone = gaffer.core.study.tone_table() }
     let form = rt.keys.cursor.form
     sync_image(mut out, p.id + 1, mut p.mix, p.tone.view_of(), mut p.mix_area, rt.node_rect(left), form, state, false)
-    sync_image(mut out, p.id + 2, mut p.scene, p.tone.view_of(), mut p.scene_area, rt.node_rect(right), form, state, true)
+    let waiting = state.modal is .Compare && state.desk.can_plan_scene && state.comparison.review.is_none()
+    let scene = if waiting { Option<ui.tokens.Area>.None } else { rt.node_rect(right) }
+    sync_image(mut out, p.id + 2, mut p.scene, p.tone.view_of(), mut p.scene_area, scene, form, state, true)
 }

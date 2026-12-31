@@ -5,6 +5,7 @@ pub enum StudioPage {
     Mixer
     Devices
     Changes
+    Rehearsal
     Settings
 }
 
@@ -12,6 +13,7 @@ pub enum StudioPage {
 pub struct StudioState {
     pub enabled: bool = false
     pub page: StudioPage = .Mixer
+    rehearsal: Rehearsal = Rehearsal {}
     pub preview: bool = true
     pub garnet: bool = true
     pub scale: u8 = 100u8
@@ -104,9 +106,7 @@ fn glow_target_lumens(s: AppState, light: gaffer.ipc.LightView) -> u16 {
 /// scene ratios stay on the desk scale, even for a lamp with a nonzero floor.
 fn studio_emission(s: AppState, light: gaffer.ipc.LightView) -> u8 {
     if s.mode is .Offline { return 0 }
-    if !is_litra_glow(light) { return studio_output(s, light) }
-    let max = gaffer.core.glow.MAX_LUMENS
-    ((glow_target_lumens(s, light) * 100 + max / 2) / max).to_u8()
+    light.emission(studio_target(s, light))
 }
 
 fn studio_set_output(mut s: AppState, scale: u8, solo: str, record: bool) {
@@ -203,6 +203,7 @@ fn studio_accept(mut s: AppState, move desk: gaffer.ipc.DeskSnapshot) {
     s.studio.scale = desk.master_scale
     s.studio.solo = desk.solo_id.clone()
     s.desk = move desk
+    if s.studio.page is .Rehearsal { refresh_rehearsal(mut s) }
     if !s.studio.selected.is_empty() && find_light_index(s.desk, s.studio.selected).is_none() {
         s.studio.selected.clear()
     }

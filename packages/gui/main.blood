@@ -223,6 +223,14 @@ fn handle_payload(mut state: AppState, move payload: gaffer.ipc.ResponsePayload)
         return
     }
     match payload {
+        .SceneReview { review } => {
+            if state.studio.page is .Rehearsal && state.mode is .Live && state.desk.can_plan_scene &&
+                state.studio.rehearsal.draft.accepts(review, state.desk, state.studio.rehearsal.name) {
+                if review.duration_ms == 0 { state.studio.rehearsal.draft.progress = 100 }
+                state.studio.rehearsal.error.clear()
+                state.studio.rehearsal.plan = .Some(review)
+            }
+        }
         .Desk { desk } => studio_accept(mut state, move desk),
         .Matched { desk, .. } => studio_accept(mut state, move desk),
         .BackResult { desk, .. } => studio_accept(mut state, move desk),
@@ -247,10 +255,10 @@ fn apply_event(mut state: AppState, move ev: gaffer.ipc.Event) {
     }
     match ev {
         .Snapshot { desk } => {
-            studio_accept(mut state, move desk)
             if state.mode is .Offline {
                 state.mode = .Live
             }
+            studio_accept(mut state, move desk)
         }
         .Error { message } => set_toast(mut state, "Daemon: ${message}", .Danger),
         .Shutdown => {
@@ -282,6 +290,7 @@ fn disconnect(mut session: Session, mut state: AppState, reason: str) needs { st
 
 fn execute_command(mut session: Session, mut state: AppState, move cmd: UiCommand) needs { std.sys.Net } {
     let saved = cmd is .SaveScene { .. } || cmd is .SaveSceneOnline { .. }
+    let planning = cmd is .PlanScene { .. }
     let refresh = saved || cmd is .DeleteScene { .. }
     let req: gaffer.ipc.Request = match cmd {
         .Patch { selector, patch } => gaffer.ipc.Request.ApplyPatch { selector, patch }
@@ -299,6 +308,7 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
         .SetLinkLevel { selector, level } => gaffer.ipc.Request.SetLinkLevel { selector, level }
         .SaveScene { name } => gaffer.ipc.Request.SaveScene { name }
         .SaveSceneOnline { name, update } => .SaveSceneOnline { name, update }
+        .PlanScene { name, edits } => .PlanScene { name, edits }
         .ApplyScene { name } => .ApplyScene { name }
         .ApplySceneOnline { name } => .ApplySceneOnline { name }
         .DeleteScene { name } => gaffer.ipc.Request.DeleteScene { name }
@@ -338,6 +348,10 @@ fn execute_command(mut session: Session, mut state: AppState, move cmd: UiComman
                     match try gaffer.ipc.Client.get_desk(mut client, true) {
                         .Ok(desk) => {
                             studio_accept(mut state, move desk)
+                            if planning && state.studio.page is .Rehearsal {
+                                drop_review_requests(mut state)
+                                state.studio.rehearsal.error = msg.clone()
+                            }
                             let prior = std.mem.replace(mut session.client, Option<gaffer.ipc.Client>.Some(move client))
                             if move prior is .Some(c) { gaffer.ipc.Client.close(move c) }
                             set_toast(mut state, msg, .Danger)
@@ -467,8 +481,8 @@ fn pump_external(mut session: Session, mut state: AppState, sock: str) -> bool n
                     .None => {}
                 }
                 session.sub_fd = .Some(sub_fd)
-                studio_accept(mut state, move desk)
                 state.mode = .Live
+                studio_accept(mut state, move desk)
                 state.sub_fd = .Some(sub_fd)
                 state.want_connect = false
                 state.offline_ticks = 0u64
@@ -493,6 +507,13 @@ fn pump_external(mut session: Session, mut state: AppState, sock: str) -> bool n
     }
 
     if drain_subscription(mut session, mut state) {
+        dirty = true
+    }
+    // A settled window has no timer. Service the newest snapshot's review
+    // before returning to the host, even when no more events are pending.
+    if state.studio.page is .Rehearsal && state.pending_cmds.len() == 1 &&
+        state.pending_cmds[0] is .PlanScene { .. } && state.pending_cmds.try_pop() is .Some(cmd) {
+        execute_command(mut session, mut state, move cmd)
         dirty = true
     }
     if !(state.sub_fd == session.sub_fd) {
@@ -807,6 +828,17 @@ fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     mixed.accent_rgb = studio.accent_rgb
     mixed.studio.garnet = studio.studio.garnet
     if !capture_one(mixed, 1100.0, 800.0, "${dir}/fixtures_dark.png") { ok = false }
+    let review = mixed.clone()
+    reduce(mut review, .Rehearse { name: "Product Shot" })
+    if !capture_one(review, 1100.0, 760.0, "${dir}/rehearsal.png") { ok = false }
+    reduce(mut review, .DraftSelect { id: review.desk.lights[3].id.clone() })
+    reduce(mut review, .DraftEdit { change: .Tone { up: true } })
+    reduce(mut review, .Scrub { progress: 40 })
+    if !capture_one(review, 1100.0, 760.0, "${dir}/rehearsal_draft.png") { ok = false }
+    let small = studio.clone()
+    reduce(mut small, .SetTheme { dark: false })
+    reduce(mut small, .Rehearse { name: "Product Shot" })
+    if !capture_one(small, 640.0, 480.0, "${dir}/rehearsal_small.png") { ok = false }
     reduce(mut mixed, .ToggleInspectorFor { id: mixed.desk.lights[0].id.clone() })
     if !capture_one(mixed, 1180.0, 800.0, "${dir}/fixtures_key.png") { ok = false }
     reduce(mut mixed, .ToggleInspectorFor { id: mixed.desk.lights[1].id.clone() })

@@ -4,6 +4,21 @@ namespace gaffer.core.state
 
 pub const MAX_BRIGHTNESS: u8 = 100
 
+/// Desk constraints shared by the driver and read-only scene projection.
+@derive(Copy)
+pub enum Temperature {
+    ElgatoMired
+    Kelvin { pub min: u16, pub max: u16, pub step: u16 }
+}
+
+pub fn Temperature.limit(t: Temperature, state: LightState, color: bool) -> LightState {
+    // Elgato rounds in its codec. Keep the original Kelvin fader.
+    let .Kelvin { min, max, step } = t else { return state }
+    let kelvin = gaffer.core.color.stepped_kelvin(state.kelvin, min, max, step)
+    if !color { return LightState.cct(state.on, state.brightness, kelvin) }
+    LightState { kelvin, ..state }
+}
+
 /// Whether a light is driven by colour temperature or HSV.
 @derive(Copy, Eq, Show, std.Json)
 pub enum ColorMode {

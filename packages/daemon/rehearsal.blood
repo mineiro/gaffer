@@ -1,0 +1,46 @@
+namespace gafferd
+
+/// Keep the full membership until the review can explain why an instrument
+/// is blocked. Scene.plan normally drops absent lights during recall.
+fn World.plan_scene(w: World, pid: i32, name: str, edits: [gaffer.ipc.SceneEdit]) -> Result<gaffer.ipc.SceneReview, str> {
+    let scene = if name.is_empty() {
+        gaffer.core.scene.Scene.empty()
+    } else {
+        w.scene_named(name) ?? return .Err("No scene named ${name}")
+    }
+    let all: Set<str> = Set.new()
+    // Validate before Scene.plan folds independent lamps into a map, or
+    // converts a one-member link to an ordinary lamp during partial recall.
+    for gang in scene.gangs {
+        if gang.members.len() < 2 || gang.offsets.len() != gang.members.len() {
+            return .Err("Incomplete scene link")
+        }
+        for id in gang.members {
+            if !all.insert(id.clone()) { return .Err("Duplicate fixture in scene: ${id}") }
+        }
+    }
+    for lamp in scene.lamps {
+        if !all.insert(lamp.id.clone()) { return .Err("Duplicate fixture in scene: ${lamp.id}") }
+    }
+    let plan = scene.plan(all)
+    let formed: Vec<gaffer.core.link.Link> = []
+    for gang in plan.form {
+        let link = gang.to_link()
+        if link.len() != gang.members.len() { return .Err("Incomplete scene link") }
+        formed.push(link)
+    }
+    let d = gaffer.ipc.ReviewDesk {
+        pid, revision: w.revision, lights: [], links: w.links.clone(),
+        scale: if w.blackout { 0u8 } else { w.master_scale }, solo: w.solo_id.clone(),
+        tungsten: w.options.tungsten
+    }
+    for l in w.lights {
+        d.lights.push(gaffer.ipc.ReviewLamp {
+            id: l.id.clone(), name: l.name(), state: l.desired, reported: l.reported(),
+            online: l.online() && l.route_revision.is_some(), hidden: l.hidden,
+            color: l.profile.caps.supports_color, glow: l.endpoint is .LitraGlow { .. },
+            temperature: l.profile.temperature
+        })
+    }
+    d.plan(name, plan.detach, formed, plan.values(), edits, true)
+}

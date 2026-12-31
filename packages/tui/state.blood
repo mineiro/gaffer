@@ -55,8 +55,8 @@ pub struct AppState {
     pub modal: Modal,
     pub modal_cursor: u64,
     pub comparison: Comparison = Comparison {},
-    pub pixels: bool = false,
-    pub cell_preview: bool = true,
+    pub preview: PreviewMode = .Checking,
+    pub preview_notice_hidden: bool = false,
     pub scene_input: tui.TextInputState,
     pub add_addr: tui.TextInputState,
     pub add_name: tui.TextInputState,
@@ -77,6 +77,7 @@ pub enum Msg {
     ToggleSoloTrim,
     ToggleBlackout,
     ToggleInspector,
+    HidePreviewNotice,
     SetKelvin { pub kelvin: u16 },
     CueApply { pub index: u64 },
     AdjustTemp { pub delta: i32 },
@@ -93,10 +94,13 @@ pub enum Msg {
     OpenCompare,
     CompareScene { pub delta: i64 },
     CompareLight { pub id: str },
+    SceneReview { pub review: gaffer.ipc.SceneReview },
+    ReviewFailed { pub name: str, pub edits: Vec<gaffer.ipc.SceneEdit>, pub text: str },
     OpenHand,
     OpenGang,
     OpenAddDevice,
     OpenHelp,
+    HelpPage { pub panels: bool },
     CloseModal,
     SceneSelect { pub index: u64 },
     SceneApply,
@@ -1349,7 +1353,7 @@ priv fn norm_code(code: u32, mods: u8) -> u32 {
 
 priv fn is_ctrl_c(code: u32, mods: u8) -> bool {
     let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
-    if ctrl && (code == 'c' || code == 'C' || code == 19) {
+    if ctrl && (code == 'c' || code == 'C' || code == 3) {
         return true
     }
     code == 3 && mods == 0
@@ -1559,6 +1563,10 @@ priv fn handle_help_key(mut state: AppState, code: u32, mods: u8) -> tui.Action 
     }
     if code == terminal.KEY_ESCAPE || c == '?' {
         state.modal = .None
+    } else if code == terminal.KEY_TAB {
+        state.modal_cursor = if state.modal_cursor == 0 { 1 } else { 0 }
+    } else if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT {
+        state.modal_cursor = if code == terminal.KEY_LEFT { 0 } else { 1 }
     }
     .Redraw
 }
@@ -1568,6 +1576,13 @@ priv fn handle_help_key(mut state: AppState, code: u32, mods: u8) -> tui.Action 
 
 /// Apply one message: updates local state optimistically and queues any outbound request.
 pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
+    // Dismissing a terminal hint must leave the desk's own status (including
+    // command errors) alone. In text fields 'd' is still ordinary input.
+    if (msg is .HidePreviewNotice || (msg is .Key { code, mods } && code == 'd' && mods == 0))
+        && !state.preview_notice().is_empty() {
+        state.preview_notice_hidden = true
+        return .Redraw
+    }
     // A previous frame can still deliver a widget activation. Only review
     // controls and worker updates may pass while the desk is read-only.
     if state.modal is .Compare {
@@ -1575,6 +1590,16 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
             .Key { .. } | .DeskSnapshot { .. } | .Connected | .Disconnected { .. }
                 | .Toast { .. } | .CommandFailed { .. } => (),
             .CompareScene { delta } => return step_scene(mut state, delta),
+            .SceneReview { review } => return accept_comparison(mut state, review)
+            .ReviewFailed { name, edits, text } => {
+                let draft = state.comparison.draft
+                if state.status is .Connected && state.comparison.review.is_none() &&
+                    name == draft.source(state.comparison.scene) && edits == draft.edits {
+                    state.comparison.error = text.clone()
+                    return .Redraw
+                }
+                return .None
+            }
             .CompareLight { id } => {
                 state.comparison.light = id.clone()
                 return .Redraw
@@ -1679,6 +1704,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
                 },
                 _ if c == '?' => {
                     state.modal = .Help
+                    state.modal_cursor = 0
                     .Redraw
                 },
                 _ if code == terminal.KEY_ESCAPE => {
@@ -1703,6 +1729,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         .ToggleSoloTrim => begin_toggle_solo(mut state),
         .ToggleBlackout => begin_blackout(mut state),
         .ToggleInspector => begin_toggle_inspector(mut state),
+        .HidePreviewNotice => .None,
         .SetKelvin { kelvin } => begin_set_kelvin(mut state, kelvin),
         .CueApply { index } => begin_cue_recall(mut state, index),
         .AdjustTemp { delta } => begin_temp(mut state, delta),
@@ -1716,7 +1743,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         .Unlink => begin_unlink(mut state),
         .ToggleStudio => begin_toggle_studio(mut state),
         .OpenCompare => open_compare(mut state),
-        .CompareScene { .. } | .CompareLight { .. } => .None,
+        .CompareScene { .. } | .CompareLight { .. } | .SceneReview { .. } | .ReviewFailed { .. } => .None,
         .OpenScenes => {
             state.modal = .Scenes
             state.modal_cursor = 0
@@ -1743,6 +1770,12 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         },
         .OpenHelp => {
             state.modal = .Help
+            state.modal_cursor = 0
+            .Redraw
+        },
+        .HelpPage { panels } => {
+            if !(state.modal is .Help) { return .None }
+            state.modal_cursor = if panels { 1 } else { 0 }
             .Redraw
         },
         .CloseModal => {
@@ -1791,6 +1824,7 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
             if !(state.status is .Demo) {
                 state.status = .Connected
             }
+            if state.modal is .Compare { request_comparison(mut state) }
             if !had_lights && state.selected == 0 && incoming > 0 {
                 state.selected = 1
                 let visible: Vec<u64> = visible_display_indices(state.desk.lights, state.filter)
@@ -1814,6 +1848,10 @@ pub fn reduce(mut state: AppState, move msg: Msg) -> tui.Action {
         .Disconnected { reason } => {
             if !(state.status is .Demo) {
                 state.status = .Reconnecting
+                if state.modal is .Compare {
+                    drop_comparison(mut state)
+                    state.comparison.queued.clear()
+                }
             }
             state.toast = reason
             state.toast_error = true
