@@ -399,8 +399,15 @@ priv fn draft_controls(s: AppState, mut v: ui.View<Msg>, p: Look, r: gaffer.ipc.
         } else {
             studio_text(mut v, "issue", row.issue(), 12.0, ui.FACE_MEDIUM, p.warn)
         }
-        studio_button(mut v, p, "review", "Review", true, .DraftSelect { id: "" })
     })
+}
+
+priv fn review_label(r: gaffer.ipc.SceneReview) -> str {
+    let n = 0u64
+    for row in r.rows {
+        if !row.hidden && row.mix.is_some() && row.differs() { n += 1 }
+    }
+    if n == 0 { "Review B" } else if n == 1 { "Review 1 change" } else { "Review ${n} changes" }
 }
 
 priv fn review_cell(mut v: ui.View<Msg>, key: str, main: str, sub: str, ink: ui.Color, secondary: ui.Color) {
@@ -410,11 +417,18 @@ priv fn review_cell(mut v: ui.View<Msg>, key: str, main: str, sub: str, ink: ui.
     })
 }
 
-priv fn review_table(s: AppState, mut v: ui.View<Msg>, p: Look, r: gaffer.ipc.SceneReview, width: f32) {
+priv fn review_table(s: AppState, mut v: ui.View<Msg>, p: Look, r: gaffer.ipc.SceneReview, width: f32, available: f32) {
     let wide = width >= 802.0
     let height = if wide { 36.0f32 } else { 27.0f32 }
-    v.row("columns", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0 }, |mut v| {
-        studio_line(mut v, "light", "Fixture", 11.5, ui.FACE_MEDIUM, p.muted)
+    let row_h = if wide { 54.0f32 } else { 48.0f32 }
+    // Ignore sub-point rounding in the last row's padding. Keep the cue
+    // in the fixed heading as the rows move underneath it.
+    let heading = 28.0f32
+    let overflow = r.rows.len().to_f32() * (row_h + 1.0) - (available - heading) >= 1.0
+    v.row("columns", ui.Box { w: .Fill, h: .Fixed { pt: heading }, align: .Center, gap: 8.0 }, |mut v| {
+        if overflow {
+            studio_line(mut v, "scroll_hint", "${r.rows.len()} fixtures · Scroll", 11.5, ui.FACE_MEDIUM, p.ink)
+        } else { studio_line(mut v, "light", "Fixture", 11.5, ui.FACE_MEDIUM, p.muted) }
         studio_line(mut v, "a", "A · Mix", 11.5, ui.FACE_MEDIUM, p.muted)
         let side = if !r.edits.is_empty() || r.name.is_empty() { "B · Draft" } else { "B · Scene" }
         studio_line(mut v, "b", side, 11.5, ui.FACE_MEDIUM, p.accent_ink)
@@ -440,7 +454,7 @@ priv fn review_table(s: AppState, mut v: ui.View<Msg>, p: Look, r: gaffer.ipc.Sc
                 let style = v.style(ui.Style { bg: if selected { .Some(p.accent_soft) } else { .None },
                     hover_bg: if r.complete { .Some(p.well) } else { .None } })
                 studio_rule(mut v, p, "divider_${i}")
-                v.row("lamp_${i}", ui.Box { style, w: .Fill, h: .Fixed { pt: if wide { 54.0 } else { 48.0 } }, align: .Center, gap: 8.0 }, |mut v| {
+                v.row("lamp_${i}", ui.Box { style, w: .Fill, h: .Fixed { pt: row_h }, align: .Center, gap: 8.0 }, |mut v| {
                     v.row("fixture", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }, |mut v| {
                         if row.mix.is_some() && find_light_index(s.desk, row.id) is .Some(ix) {
                             fixture_thumb(s, mut v, ix, height)
@@ -489,8 +503,13 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
         if s.studio.rehearsal.plan is .Some(r) {
             let draft = s.studio.rehearsal.draft
             let editable = r.complete && !(s.mode is .Offline) && !r.rows.is_empty() && apply is .Idle
+            // Header, preview and captions, summary, both rules and footer.
+            let available = v.height() - 54.0 - size.h - 33.0 - 40.0 - 2.0 - 38.0
             review_pair(s, mut v, p, size, r.duration_ms > 0)
-            if r.complete && (s.mode is .Demo || s.desk.can_time_review) { review_timing(s, mut v, p, editable) }
+            if r.complete && (s.mode is .Demo || s.desk.can_time_review) {
+                review_timing(s, mut v, p, editable)
+                available -= 36.0
+            }
             v.row("summary", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0 }, |mut v| {
                 studio_line(mut v, "counts", r.summary(), 12.0, ui.FACE_MEDIUM, p.ink)
                 studio_text(mut v, "mask", review_output(s), 12.0, ui.FACE_MEDIUM, if s.blackout_active { p.warn } else { p.muted }, width * 0.46)
@@ -500,8 +519,11 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
                 if editable && !draft.editing { studio_button(mut v, p, "edit", "Edit B", false, .DraftSelect { id: "" }) }
             })
             studio_rule(mut v, p, "head_rule")
-            if editable && draft.editing { draft_controls(s, mut v, p, r) }
-            review_table(s, mut v, p, r, width)
+            if editable && draft.editing {
+                draft_controls(s, mut v, p, r)
+                available -= 42.0
+            }
+            review_table(s, mut v, p, r, width, available)
         } else if s.studio.rehearsal.timing_pending && s.mode is .Live {
             review_pair(s, mut v, p, size, false)
             review_timing(s, mut v, p, true)
@@ -569,6 +591,9 @@ fn draw_rehearsal(s: AppState, mut v: ui.View<Msg>, p: Look) {
             }
             keys.push(if draft.edited() { "Esc  Discard" } else { "Esc  Back" })
             studio_text(mut v, "keys", keys, 11.5, ui.FACE_MEDIUM, p.muted)
+            if draft.editing && !(s.mode is .Offline) && s.studio.rehearsal.plan is .Some(r) && r.complete && !r.rows.is_empty() {
+                studio_button(mut v, p, "review", review_label(r), true, .DraftSelect { id: "" })
+            }
         })
     })
 }

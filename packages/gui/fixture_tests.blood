@@ -7,8 +7,9 @@ test "Glow demo stays local, uses driver identities and keeps both demo scenes c
     assert s.mode is .Demo && s.desk.links.is_empty()
     assert fixture_kind(s.desk.lights[0]) is .Key
     assert fixture_kind(s.desk.lights[1]) is .Glow
-    assert fixture_kind(s.desk.lights[2]) is .Panel
-    assert fixture_kind(s.desk.lights[3]) is .Strip
+    assert fixture_kind(s.desk.lights[2]) is .Mini
+    assert fixture_kind(s.desk.lights[3]) is .Pro
+    assert fixture_kind(s.desk.lights[4]) is .Neo
     for cue in s.desk.scene_previews {
         assert cue.swatches[1].id == s.desk.lights[1].id && cue.swatches[1].gang_group == -1
     }
@@ -20,6 +21,19 @@ test "Glow demo stays local, uses driver identities and keeps both demo scenes c
     l.name = "Logitech Litra Glow"
     l.capabilities.model_name = "Unknown panel"
     assert fixture_kind(l) is .Panel
+}
+
+test "fixture models follow the board revision even with misleading names" {
+    let s = AppState.for_demo(false, .Mixed)
+    let lamp = s.desk.lights[0].clone()
+    lamp.name = "Ring Light"
+    lamp.model = "Key Light Air"
+    for pair in [(200u16, FixtureKind.Air), (201, .Ring), (202, .Mini), (205, .Key),
+        (206, .Pro), (210, .Neo), (53, .Panel), (204, .Panel), (214, .Panel),
+        (54, .Strip), (57, .Strip), (70, .Strip), (0, .Panel)] {
+        lamp.kind = gaffer.core.accessory.capabilities_for_board(pair.0).kind
+        assert fixture_kind(lamp) == pair.1
+    }
 }
 
 test "Glow edits use the lamp's range in the color sheet, Quick Find and mixed groups" {
@@ -115,7 +129,7 @@ test "fixture illumination follows power, zero, Master, Solo, Blackout and disco
 
 test "fixture silhouettes fit through a full turn and buffer reuse never leaks the previous lamp" {
     let rgba: Vec<u8> = []
-    for kind in [FixtureKind.Glow, .Key, .Panel, .Strip] {
+    for kind in [FixtureKind.Glow, .Key, .Panel, .Strip, .Air, .Mini, .Neo, .Ring, .Pro] {
         let model = fixture_model(kind)
         for step in 0..12u64 {
             let plate = fixture_plate(model, (step * 30).to_f32(), 80)
@@ -139,7 +153,7 @@ test "fixture silhouettes fit through a full turn and buffer reuse never leaks t
 }
 
 test "Devices thumbnails leave clearance around mounts and lit edges" {
-    for kind in [FixtureKind.Key, .Glow, .Panel, .Strip] {
+    for kind in [FixtureKind.Key, .Glow, .Panel, .Strip, .Air, .Mini, .Neo, .Ring, .Pro] {
         let plate = fixture_plate(thumbnail_model(kind), FIXTURE_ANGLE.to_f32(), 160)
         for i in 0..plate.pixels.len() {
             let x = i % 160
@@ -149,14 +163,48 @@ test "Devices thumbnails leave clearance around mounts and lit edges" {
             }
             if x == 0 || x == 159 || y == 0 || y == 127 { assert plate.halo[i] == 0.0 }
         }
-        assert plate.pixels[64 * 160 + 80].emit > 0.0
+        // The controller shifts the coil left, and the elevated camera
+        // puts the near row of LEDs across the middle of the frame.
+        if kind is .Pro { assert plate.pixels[53 * 160 + 76].alpha == 0.0 }
+        else if kind is .Ring { assert plate.pixels[64 * 160 + 80].alpha == 0.0 }
+        else { assert plate.pixels[64 * 160 + 80].emit > 0.0 }
     }
+}
+
+test "the ring has an open center, a camera mount and an opaque rear" {
+    for angle in [0.0f32, 26.0, 180.0] {
+        let plate = fixture_plate(ring_model(), angle, 200)
+        let hole = 68 * 200u64 + 100
+        assert plate.pixels[hole].alpha == 0.0 && plate.halo[hole] < 0.001
+        assert plate.pixels[111 * 200 + 100].alpha == 1.0
+        let top = plate.pixels[18 * 200 + 100]
+        assert top.alpha == 1.0 && top.emit == (if angle == 180.0 { 0.0f32 } else { 1.0f32 })
+    }
+}
+
+test "the coiled strip keeps separate LEDs and a non-emitting controller at thumbnail size" {
+    let plate = fixture_plate(pro_model(), 0.0, 160)
+    let lit = 0u64
+    let runs = 0u64
+    let rgba: Vec<u8> = []
+    let tint = gaffer.core.color.Rgb { r: 0, g: 80, b: 255 }
+    light_fixture(plate, FixtureView { kind: .Pro, level: 100, angle: 0, color: tint }, mut rgba)
+    for i in 0..plate.pixels.len() {
+        if plate.pixels[i].emit < 0.75 { continue }
+        lit += 1
+        assert rgba[i * 4 + 2] > rgba[i * 4]
+        if plate.pixels[i - 1].emit < 0.75 { runs += 1 }
+    }
+    assert lit > 100 && runs > 30
+    let button = plate.pixels[64 * 160 + 131]
+    assert button.alpha == 1.0 && button.emit == 0.0
 }
 
 test "turning a fixture reveals an opaque rear and lit faces retain a neutral unlit surface" {
     let s = AppState.for_demo(false, .Mixed)
-    for i in 0..2u64 {
-        let l = s.desk.lights[i].clone()
+    for kind in [gaffer.core.accessory.AccessoryKind.KeyLightMk2, .Unknown, .KeyLightAir, .KeyLightMini, .KeyLightNeo] {
+        let l = s.desk.lights[if kind is .Unknown { 1u64 } else { 0u64 }].clone()
+        l.kind = kind
         let model = fixture_model(fixture_kind(l))
         let front = fixture_plate(model, 26.0, 100)
         let rear = fixture_plate(model, 180.0, 100)
@@ -254,7 +302,7 @@ test "fixture textures are independent of the sphere preview and refresh only fo
         defer sh.close()
         let cache = StudyCache {}
         assert sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
-        assert s.studio.image.is_none() && cache.fixtures.thumbs.len() == 4
+        assert s.studio.image.is_none() && cache.fixtures.thumbs.len() == 5
         let glow = s.studio.thumbs[1].image
         assert !glow.is_none() && !sync_study(mut cache, mut sh, mut s, 1100.0, 760.0)
         s.desk.lights[1].name = "My fill"

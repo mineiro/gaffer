@@ -831,6 +831,45 @@ fn snapshot_state(dark: bool, cfg: Config) -> AppState needs { SystemSys } {
     s
 }
 
+// Exercise the production cache, faders and Inspector for the five Elgato
+// models together, without changing either of the interactive demo rigs.
+priv fn capture_fixtures(mixed: AppState, dir: str) -> bool needs { ui.WindowHost } {
+    let rig = mixed.clone()
+    for i in 0..2u64 {
+        let board = if i == 0 { 200u16 } else { 201u16 }
+        let caps = gaffer.core.accessory.capabilities_for_board(board)
+        let lamp = rig.desk.lights[0].clone()
+        lamp.id = "SIM${board}"
+        lamp.board_type = board
+        lamp.kind = caps.kind
+        lamp.name = caps.model_name.clone()
+        lamp.device_name = "Elgato ${lamp.name}"
+        lamp.model = lamp.name.clone()
+        lamp.capabilities = caps
+        lamp.serial_number.clear()
+        lamp.address.clear()
+        lamp.remote_info = .None
+        lamp.state = mixed.desk.lights[i].state
+        rig.desk.lights[i] = lamp
+    }
+    rig.desk.lights[2].state.on = true
+    rig.desk.lights[3].state.hue = 218
+    rig.desk.scenes.clear()
+    rig.desk.scene_previews.clear()
+    rig.scene_snaps.clear()
+    refresh_desk(mut rig.desk)
+    let names = ["air", "ring", "mini", "pro", "neo"]
+    for i in 0..names.len() {
+        let s = rig.clone()
+        reduce(mut s, .ToggleInspectorFor { id: s.desk.lights[i].id.clone() })
+        if !capture_one(s, 1180.0, 800.0, "${dir}/fixtures_${names[i]}.png") { return false }
+        reduce(mut s, .TurnFixture { degrees: 120 })
+        reduce(mut s, .SetTheme { dark: false })
+        if !capture_one(s, 1180.0, 800.0, "${dir}/fixtures_${names[i]}_back.png") { return false }
+    }
+    true
+}
+
 fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     let ok = true
     let dir: str = cfg.snapshot_dir.clone()
@@ -842,6 +881,7 @@ fn run_snapshots(cfg: Config) -> u8 needs { ui.WindowHost, SystemSys } {
     mixed.studio.enabled = true
     mixed.accent_rgb = studio.accent_rgb
     mixed.studio.garnet = studio.studio.garnet
+    if !capture_fixtures(mixed, dir) { ok = false }
     if !capture_one(mixed, 1100.0, 800.0, "${dir}/fixtures_dark.png") { ok = false }
     let review = mixed.clone()
     reduce(mut review, .Rehearse { name: "Product Shot" })

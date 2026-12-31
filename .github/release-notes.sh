@@ -37,7 +37,18 @@ notes=$(awk -v want="$version" '
         found = (line == want)
         next
     }
-    found { print }
+    # Release pages have no checkout-relative base. Point gallery, driver
+    # and contributor links at the files shipped with this tag.
+    found {
+        if (want ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+            base = "](https://github.com/mineiro/gaffer/blob/v" want "/"
+            gsub(/\]\(assets\//, base "assets/")
+            gsub(/\]\(docs\//, base "docs/")
+            gsub(/\]\(packages\//, base "packages/")
+            gsub(/\]\(CONTRIBUTING\.md/, base "CONTRIBUTING.md")
+        }
+        print
+    }
 ' "$changelog" |
     # Drop blank lines at the start and end while keeping the ones between
     # sections: a blank line before `### Fixed` is what makes it a heading

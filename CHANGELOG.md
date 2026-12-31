@@ -12,12 +12,13 @@ below 1.0 the minor slot carries features and the patch slot carries fixes.
 
 ### Rehearsal
 
-- Press **V** in Studio or **v** in the terminal to compare the live mix with a saved scene or a private draft. Edit B, scrub a simulated fade and review the final output. Previewing leaves lights, scenes, history and configuration untouched.
+- Press **V** in Studio or **v** in the terminal to compare the live mix with a saved scene or a private draft. Edit B, [scrub a simulated fade](assets/fixtures/rehearsal.png) and review the final output. Previewing leaves lights, scenes, history and configuration untouched.
 - **Safe Apply** commits final B as one undoable move. Choose **Apply B…** then **Apply live**, or press **a** then **y** in Compare. **Esc** cancels the confirmation. Master, Solo, Blackout and saved scenes stay unchanged.
 - Rehearsal and Compare can use the desk’s Hand settings, cut directly to B or fade over 800 ms, 2 s or 5 s. Choose the curve and whether instruments start together or in turn. Custom timing belongs to one review and leaves saved scenes and preferences untouched.
 - The daemon rejects expired reviews, changed inputs and unavailable members before changing the desk. A rejected draft stays open for another review. After a lost reply, clients check the receipt without replaying the move.
 - Reviews show link modes, reference lights, offsets, device limits and last reports. A missing, hidden or offline member holds affected groups at their current output while independent lights can still be previewed.
 - IPC v2 adds `DeskSnapshot.can_plan_scene`, `can_apply_review` and `can_time_review`. `PlanScene` returns a `SceneReview`; an empty name starts from the mix. `ApplyReview` consumes a single-use ticket and `CheckReview` checks a receipt or cancels an unused ticket. Older daemons retain limited swatch comparison.
+- **Upgrading from 0.3.0:** update the clients and restart the updated `gafferd` to enable editing, timing and Safe Apply. The 0.3.0 CLI still works with the new daemon.
 
 ### Terminal desk
 
@@ -26,7 +27,7 @@ below 1.0 the minor slot carries features and the patch slot carries fixes.
 
 ### Studio
 
-- The Mixer, Devices and Inspector show [3D fixtures](assets/fixtures/studio.png) that light up with the mix. The Elgato Key Light MK.2 and Logitech Litra Glow have dedicated models. Other lights use a generic panel or strip. Drag an Inspector model to turn it or click to reset the view.
+- The Mixer, Devices, Rehearsal and Inspector show [3D fixtures](assets/fixtures/studio.png) that light up with the mix. The [gallery](assets/fixtures/README.md) includes the Logitech Litra Glow and Elgato Key Light MK.2, Key Light Air, Key Light Mini, Key Light Neo, Ring Light and Light Strip Pro. Other lights use a generic panel or strip. Drag an Inspector model to turn it or click to reset the view.
 - [Devices](assets/fixtures/devices.png) shows the online count above the list. Select a row to inspect a light. Offline lights retain their last known details and the **Hide Light** or **Show Light** action.
 - Devices distinguishes failed output changes from the light’s last report and marks missing readings **Unconfirmed**. Low battery and weak Wi-Fi warnings stay visible in narrow windows.
 - Try `gaffer-gui --demo-glow` to mix the two lights independently without a daemon or hardware. The original `--demo` keeps its linked Elgato pair.

@@ -1,19 +1,31 @@
 namespace gaffer.gui
 
 @derive(Copy, Eq)
-enum FixtureKind { Key, Glow, Panel, Strip }
+enum FixtureKind { Key, Glow, Air, Mini, Neo, Ring, Pro, Panel, Strip }
 
 fn fixture_kind(light: gaffer.ipc.LightView) -> FixtureKind {
-    if light.kind is .KeyLightMk2 { return .Key }
     if light.is_litra_glow() { return .Glow }
-    if light.kind is .LightStrip || light.kind is .LightStripPro || light.kind is .EveLightStrip { return .Strip }
-    .Panel
+    match light.kind {
+        .KeyLightMk2 => .Key
+        .KeyLightAir => .Air
+        .KeyLightMini => .Mini
+        .KeyLightNeo => .Neo
+        .RingLight => .Ring
+        .LightStripPro => .Pro
+        .LightStrip | .EveLightStrip => .Strip
+        _ => .Panel
+    }
 }
 
 fn fixture_model(kind: FixtureKind) -> FixtureModel {
     match kind {
         .Key => key_model()
         .Glow => glow_model()
+        .Air => air_model()
+        .Mini => mini_model()
+        .Neo => neo_model()
+        .Ring => ring_model()
+        .Pro => pro_model()
         .Strip => FixtureModel { center: 0.0, span: 160.0, parts: [
             part(.Graphite, (0.0, 0.0, 0.0), (132.0, 15.0, 20.0), (7.0, 3.0, 0.0, 0.0)),
             part(.Diffuser, (0.0, -6.0, 0.0), (124.0, 7.0, 13.0), (5.0, 3.0, 0.0, 0.0)),
@@ -55,6 +67,7 @@ fn thumbnail_model(kind: FixtureKind) -> FixtureModel {
             model.center = -1.5
         }
         .Panel => model.center = -1.5
+        .Air | .Mini | .Neo | .Ring | .Pro => {}
     }
     model
 }

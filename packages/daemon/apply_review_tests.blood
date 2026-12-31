@@ -442,6 +442,24 @@ test "cut bypasses live fades and blackout cancels every step of a custom fade" 
     }
 }
 
+test "blackout interrupts a reviewed fade to off even though the final target is already dark" {
+    provide { std.sys.Host } {
+        let s = review_rig()
+        let off = gaffer.ipc.SceneEdit { id: "a", state: ls(false, 40, 4000) }
+        let plan = reviewed(mut s, "", [off], .Fade { ms: 5000, curve: .Linear, in_turn: false })
+        assert ipc_live_call(mut s, .ApplyReview { ticket: plan.ticket }, 42).ok
+        let first = s.world.take_due(2_500_000_000, 0)
+        assert first.len() == 1 && first[0].state.on && first[0].state.brightness < 40
+        assert !s.world.lights[0].desired.on && !s.world.lights[0].flight.is_empty()
+        s.world.set_blackout(true, 2_510_000_000)
+        assert s.world.lights[0].flight.is_empty()
+        let pushes = s.world.take_due(2_700_000_000, DEBOUNCE_NS)
+        assert pushes.len() == 2
+        for push in pushes { assert !push.state.on }
+        assert s.world.take_due(6_000_000_000, 0).is_empty()
+    }
+}
+
 test "first move on a write-only panel goes straight to B and later moves can fade" {
     provide { std.sys.Host } {
         let s = review_rig()

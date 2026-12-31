@@ -134,7 +134,9 @@ make DESTDIR=/tmp/root PREFIX=/usr install
 
 Click a fixture above its fader to open the [3D Inspector](assets/fixtures/studio.png). Drag the model sideways to see the [rear controls and mount](assets/fixtures/inspector.png), use the arrow buttons for 30° steps, or click the model to reset the view. On short windows, use **…** to open the Inspector. The models also appear in **Devices** when space allows.
 
-The diffuser follows the requested output, including Master, Solo and Blackout. Offline fixtures go dark. A powered Glow at 0% still emits its 20 lm minimum; use its power switch to turn it off. The Glow Inspector shows the target in lumens and, on a live desk, the lamp’s last report separately. Other fixtures currently use [generic panels or strips](assets/fixtures/README.md).
+The [fixture gallery](assets/fixtures/README.md) includes the Logitech Litra Glow and six Elgato models: Key Light MK.2, Key Light Air, Key Light Mini, Key Light Neo, Ring Light and Light Strip Pro. Other revisions use a generic panel or strip.
+
+The diffuser follows the requested output, including Master, Solo and Blackout. Offline fixtures go dark. A powered Glow at 0% still emits its 20 lm minimum; use its power switch to turn it off. The Glow Inspector shows the target in lumens and, on a live desk, the lamp’s last report separately.
 
 Studio follows the system theme by default. In **Settings** you can switch themes, hide the preview, change the accent, or choose **Use Classic** for horizontal faders. Classic has **Switch to Studio** in its settings.
 
@@ -164,7 +166,7 @@ Press **V** in Studio or choose **Rehearse** beside a saved scene. **A** follows
 2. Select a fixture or choose **Edit B** (**E**) to change power, brightness, white temperature, or an HSV strip’s hue and saturation. Linked lights move together using B’s offsets.
 3. Choose a **Transition**. **Hand** follows the desk’s motion settings. Click it or press **T** to cycle through **800 ms**, **2 s**, **5 s**, **Cut** and back to **Hand**. For a fixed fade, choose **Smooth**, **Linear** or **Ease out** with **C**, and **Together** or **In turn** with **S**.
 4. Drag **Fade** to scrub a timed move. **0–9** samples 0–90% and **=** returns to the end. The clock includes any stagger. The table always shows the final settings and output.
-5. Choose **Review** to return to the final comparison. **Reset B** clears edits and timing and unlocks scene selection. **Esc** discards the private draft and exits.
+5. Choose **Review** in the footer to see final B for the whole desk. If the fixture list is longer than the window, scroll through it to check every target. **Reset B** clears edits and timing and unlocks scene selection. **Esc** discards the private draft and exits.
 6. On a live desk, choose **Apply B…** at 100% and then **Apply live**. **Esc** at the confirmation returns to the comparison with your edits intact. The demo stays in preview.
 
 **Until you confirm**, reviewing and editing send no device commands and leave scenes, output controls, history and configuration untouched. Drafts are private to each window or terminal. Other clients can still change the desk.
@@ -183,7 +185,7 @@ IPC v2 advertises `can_plan_scene`, `can_apply_review` and `can_time_review` sep
 
 ### Shared output and upgrades
 
-**Upgrading from 0.2.0:** install 0.3.0 for all clients and `gafferd`, then restart the daemon. Studio can read older snapshots, but needs IPC v2 for Master, Solo, shared Blackout and Studio scene operations. Classic retains its older scene commands.
+**Upgrading:** update the clients and `gafferd` together, then restart the daemon. A 0.3.0 daemon offers swatch comparison. To use private drafts, timing and Safe Apply, run a daemon with Rehearsal support. The 0.3.0 CLI still works with the new daemon. Studio needs IPC v2 for Master, Solo, shared Blackout and Studio scene operations. Classic retains its older scene commands.
 
 | How you run `gafferd` | How to restart it after upgrading |
 |---|---|

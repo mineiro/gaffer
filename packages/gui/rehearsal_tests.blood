@@ -382,13 +382,52 @@ test "draft editor fits HSV controls and keeps the review action on screen at mi
     let root = ui.key("root").child("rehearsal")
     let editor = root.child("editor")
     let right = 0.0f32
-    for key in ["selected", "power", "lower", "level", "raise", "down", "tone", "up", "less", "sat", "more", "review"] {
+    for key in ["selected", "power", "lower", "level", "raise", "down", "tone", "up", "less", "sat", "more"] {
         let .Some(rect) = w.rect_of(editor.child(key)) else { assert false; return }
         assert rect.x >= right && rect.w > 0.0 && rect.x + rect.w <= 624.0
         right = rect.x + rect.w
     }
     let .Some(done) = w.rect_of(root.child("header").child("done")) else { assert false; return }
     assert done.x + done.w <= 624.0
+    let .Some(review) = w.rect_of(root.child("foot").child("review")) else { assert false; return }
+    assert review.x + review.w <= 624.0 && review.y + review.h <= 480.0
+    let .Some(r) = s.studio.rehearsal.plan else { assert false; return }
+    assert review_label(r) == "Review 5 changes"
+    let hint = root.child("columns").child("scroll_hint")
+    assert w.rect_of(hint).is_some()
+    let wide = ui.Scene.open<Msg>(4096, 1100.0, 760.0)
+    let _ = wide.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert wide.rect_of(hint).is_none() && wide.rect_of(root.child("columns").child("light")).is_some()
+    reduce(mut s, .Scrub { progress: 40 })
+    w.input_with(mut s, .Down { x: review.x + 6.0, y: review.y + 6.0 }, draw, step_msg)
+    w.input_with(mut s, .Up { x: review.x + 6.0, y: review.y + 6.0 }, draw, step_msg)
+    assert !s.studio.rehearsal.draft.editing && s.studio.rehearsal.draft.progress == 100
+    assert s.studio.rehearsal.apply is .Idle && s.pending_cmds.is_empty()
+}
+
+test "confirmation marks scrollable comparisons and keeps Apply live fixed while inspecting the last fixture" {
+    let s = ready_studio()
+    s.desk.can_time_review = true
+    reduce(mut s, .ApplyReview { ticket: "one", confirm: false })
+    let w = ui.Scene.open<Msg>(4096, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root = ui.key("root").child("rehearsal")
+    let hint = root.child("columns").child("scroll_hint")
+    let confirm = root.child("header").child("confirm")
+    let scroll = root.child("review_scroll")
+    let .Some(button) = w.rect_of(confirm) else { assert false; return }
+    let .Some(box) = w.rect_of(scroll) else { assert false; return }
+    let .Some(last) = w.rect_of(scroll.child("rows").child("lamp_4")) else { assert false; return }
+    assert w.rect_of(hint).is_some() && last.y >= box.y + box.h
+    w.input_with(mut s, .Wheel { x: box.x + 20.0, y: box.y + 20.0, dy: 320.0 }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.scroll_of(scroll) + box.y + box.h >= last.y + last.h
+    assert w.rect_of(confirm) == .Some(button) && s.pending_cmds.is_empty()
+    w.input_with(mut s, .Resize { width: 1100.0, height: 760.0 }, draw, step_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(hint).is_none() && w.rect_of(confirm).is_some()
 }
 
 test "Studio timing requires an acknowledged replacement plan and stays locked during confirmation" {

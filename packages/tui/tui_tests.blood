@@ -767,6 +767,27 @@ priv fn ready_compare() -> AppState {
     state
 }
 
+test "Compare keeps Space on the selected draft light after clicking timing" {
+    let state = demo()
+    let desk = state.desk.clone()
+    let app = tui.TestApp.new<Msg>(100, 30)
+    let _ = reduce(mut state, .OpenCompare)
+    let _ = redraw(mut app, state)
+    let id = desk.lights[2].id.clone()
+    assert click_msg(mut app, mut state, .CompareLight { id: id.clone() })
+    let _ = redraw(mut app, state)
+    assert click_msg(mut app, mut state, .ReviewTiming { change: .Duration })
+    let _ = redraw(mut app, state)
+    let _ = press_key(mut app, mut state, 'e', 0)
+    let _ = redraw(mut app, state)
+    let _ = press_key(mut app, mut state, ' ', 0)
+    let draft = state.comparison.draft
+    assert draft.transition is .Fade { ms: 800, .. }
+    assert draft.edits.len() == 1 && draft.edits[0].id == id
+    assert draft.edits[0].state.on != desk.lights[2].state.on
+    assert state.desk == desk && state.pending_cmds.is_empty()
+}
+
 test "Compare matches timing on replies, handles rapid changes and locks the chosen cue at 72 by 20" {
     let state = ready_compare()
     let app = tui.TestApp.new<Msg>(72, 20)

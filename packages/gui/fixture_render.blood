@@ -1,10 +1,10 @@
 namespace gaffer.gui
 
 // Small orthographic product renderer. Each part is a rounded XZ section
-// with a separate bevel in depth. Cylinders use a circular section. The
-// camera looks along +Y, ten degrees above the horizon.
+// with a separate bevel in depth. Circular sections may have an open bore.
+// The camera looks along +Y, ten degrees above the horizon by default.
 @derive(Copy)
-enum Finish { Black, Graphite, Rubber, Metal, Frost, Diffuser }
+enum Finish { Black, Graphite, Rubber, Metal, Porcelain, Frost, Diffuser }
 
 @derive(Copy)
 struct FixturePart {
@@ -15,18 +15,20 @@ struct FixturePart {
     bevel: f32
     pitch: f32
     yaw: f32
+    bore: f32
 }
 
 struct FixtureModel {
     center: f32
     span: f32
+    elevation: f32 = 10.0
     parts: Vec<FixturePart>
 }
 
 fn part(finish: Finish, pos: (f32, f32, f32), size: (f32, f32, f32),
-        profile: (f32, f32, f32, f32)) -> FixturePart {
+        profile: (f32, f32, f32, f32), bore: f32 = 0.0) -> FixturePart {
     let (radius, bevel, pitch, yaw) = profile
-    FixturePart { finish, pos, size, radius, bevel, pitch, yaw }
+    FixturePart { finish, pos, size, radius, bevel, pitch, yaw, bore }
 }
 
 @derive(Copy)
@@ -122,6 +124,7 @@ priv fn studio_shade(finish: Finish, x: f32, y: f32, z: f32, height: f32) -> f32
         .Black => base * 0.76 + spec * 0.82
         .Graphite => base + spec
         .Metal => 1.8 * base + 1.6 * spec
+        .Porcelain => 168.0 + 58.0 * key + 0.54 * spec + 25.0 * height
         .Frost => 95.0 + 59.0 * key + 38.0 * height
         .Diffuser => 80.0 + 41.0 * key + 48.0 * height - 24.0 * x
     }
@@ -134,18 +137,26 @@ priv fn draw_part(mut dst: Raster, p: FixturePart, model: FixtureModel, angle: f
     let (w, d, h) = p.size
     let (px, py, pz) = p.pos
     let (sn, cs) = std.f32.sin_cos(angle)
+    let (rise, run) = std.f32.sin_cos(model.elevation * 0.017453293)
     let (s, c) = std.f32.sin_cos(angle - p.yaw * 0.017453293)
     let (sp, cp) = std.f32.sin_cos(p.pitch * 0.017453293)
     let emit: f32 = match p.finish { .Diffuser => 1.0, .Frost => 0.68, _ => 0.0 }
-    let steps = if w > 0.25 * model.span { 10u64 } else { 5u64 }
+    let hollow = p.bore > 0.0
+    let steps = if hollow && w > 0.25 * model.span { 25u64 }
+        else if w > 0.25 * model.span { 10u64 } else { 5u64 }
     let count = steps * 4
-    let vertices: Vec<Vertex> = Vec.with_capacity(count * 8)
-    // Eight rings from back to front, including the two sides of the barrel.
-    for j in 0..8u64 {
-        let t = (if j < 4 { j.to_f32() - 3.0 } else { j.to_f32() - 4.0 }) * 0.52359878
+    let layers = if hollow { 16u64 } else { 8u64 }
+    let vertices: Vec<Vertex> = Vec.with_capacity(count * layers)
+    // Sweep the outer wall from back to front. For an annulus, return
+    // along the inside with inverted normals and close the rear lip.
+    for j in 0..layers {
+        let band = j % 8
+        let t = (if band < 4 { band.to_f32() - 3.0 } else { band.to_f32() - 4.0 }) * 0.52359878
         let (st, ct) = std.f32.sin_cos(t)
-        let y = (if j < 4 { 1.0f32 } else { -1.0f32 }) * (d * 0.5 - p.bevel) - p.bevel * st
-        let r = p.radius - p.bevel * (1.0 - ct)
+        let y = (if band < 4 { 1.0f32 } else { -1.0f32 }) * (d * 0.5 - p.bevel) - p.bevel * st
+        let lip = p.bevel * (1.0 - ct)
+        let r = if j < 8 { p.radius - lip } else { p.bore + lip }
+        if j >= 8 { y = -y; st = -st; ct = -ct }
         for k in 0..count {
             let corner = k / steps
             let a = (corner.to_f32() + (k % steps).to_f32() / (steps - 1).to_f32()) * 1.57079633
@@ -160,18 +171,24 @@ priv fn draw_part(mut dst: Raster, p: FixturePart, model: FixtureModel, angle: f
             let shade = studio_shade(p.finish, c * ca * ct + s * ny, c * ny - s * ca * ct, nz, up / model.span)
             vertices.push(Vertex {
                 x: (cs * px + sn * py + c * x + s * side) * unit + dst.w.to_f32() * 0.5
-                y: (0.173648 * near - 0.984808 * up) * unit + dst.h.to_f32() * 0.5
-                depth: 0.984808 * near + 0.173648 * up, shade
+                y: (rise * near - run * up) * unit + dst.h.to_f32() * 0.5
+                depth: run * near + rise * up, shade
             })
         }
-        if j == 0 { continue }
+    }
+    for j in 0..layers {
+        if j == 0 && !hollow { continue }
+        let prev = if j == 0 { layers - 1 } else { j - 1 }
         for k in 0..count {
             let i = j * count + k
             let n = j * count + (k + 1) % count
-            triangle(mut dst, vertices[i - count], vertices[n - count], vertices[n], emit)
-            triangle(mut dst, vertices[i - count], vertices[n], vertices[i], emit)
+            let a = vertices[prev * count + k]
+            let b = vertices[prev * count + (k + 1) % count]
+            triangle(mut dst, a, b, vertices[n], emit)
+            triangle(mut dst, a, vertices[n], vertices[i], emit)
         }
     }
+    if hollow { return }
     let front = 7 * count
     for k in 1..(count - 1) {
         triangle(mut dst, vertices[0], vertices[k + 1], vertices[k], emit)
