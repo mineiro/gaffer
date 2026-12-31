@@ -40,7 +40,7 @@ notes=$(awk -v want="$version" '
     # Release pages have no checkout-relative base. Point gallery, driver
     # and contributor links at the files shipped with this tag.
     found {
-        if (want ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+        if (want ~ /^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$/) {
             base = "](https://github.com/mineiro/gaffer/blob/v" want "/"
             gsub(/\]\(assets\//, base "assets/")
             gsub(/\]\(docs\//, base "docs/")

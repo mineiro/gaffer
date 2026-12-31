@@ -12,6 +12,11 @@ tap=mineiro/homebrew-tap
 team=Q6KH6YC652
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' packages/core/package.blood)
 tag="v$version"
+channel=$(scripts/release-version.sh channel "$version")
+[[ $channel == stable ]] || fail "Homebrew and Nix only accept stable releases; refusing $tag."
+latest=$(gh release view -R "$repo" --json tagName,isDraft,isPrerelease \
+    --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')
+[[ $latest == "$tag" ]] || fail "$tag must be the latest stable GitHub release before publishing."
 [ -z "$(git status --porcelain)" ] || fail "commit or stash your changes first."
 [ "$(git branch --show-current)" = main ] || fail "publish from main."
 git fetch --quiet origin main

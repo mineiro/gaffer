@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Releases a version everywhere: release.sh 0.1.3 ["Release Name"]. Checks everything here first,
-# then pushes the tag that makes GitHub build, sign and publish it, waits, and points Homebrew
-# and Nix at it.
+# release.sh VERSION ["Release Name"]. Every channel builds, signs and publishes
+# on GitHub. Only a stable release updates Homebrew and Nix.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,7 +10,7 @@ repo=mineiro/gaffer
 (( $# == 1 || $# == 2 )) || fail 'usage: release.sh VERSION [NAME]'
 version=$1
 tag="v$version"
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$version isn't a version like 0.1.0."
+channel=$(scripts/release-version.sh channel "$version")
 title=$tag
 if (( $# == 2 )); then
     [[ $2 =~ [^[:space:]] && ! $2 =~ [[:cntrl:]] ]] || fail "give the release a nonempty, single-line name."
@@ -30,6 +29,7 @@ for pkg in packages/*/package.blood; do
 done
 sed -i '' "s/^pub const VERSION: str = \".*\"$/pub const VERSION: str = \"$version\"/" packages/core/lib.blood
 sed -i '' "s/^VERSION     ?= .*$/VERSION     ?= $version/" Makefile
+scripts/release-version.sh check-tag "$tag"
 
 scripts/check
 scripts/audit.sh
@@ -52,6 +52,12 @@ for _ in {1..30}; do
     [ -z "$run" ] || break
     sleep 2
 done
-[ -n "$run" ] || fail "GitHub didn't start. look there, and run scripts/publish.sh once it is done."
+[ -n "$run" ] || fail "couldn't find the workflow for $tag. check GitHub Actions."
 gh run watch "$run" -R "$repo" --exit-status --compact || fail "it failed. see: gh run view $run --log-failed"
-scripts/publish.sh
+if [[ $channel == stable ]]; then
+    scripts/publish.sh
+else
+    prerelease=$(gh release view "$tag" -R "$repo" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)')
+    [[ $prerelease == true ]] || fail "expected a published prerelease for $tag"
+    echo "$tag is a GitHub prerelease. Homebrew and Nix are unchanged."
+fi

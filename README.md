@@ -33,7 +33,7 @@ Because light state should outlive a window. A GUI that owns discovery loses eve
   - Key Light Mini (`202`) & Ring Light Air (`204`) — live `/elgato/battery-info`, Studio Mode (`bypass`), Energy Saving thresholds
   - Ring Light (`201`)
   - Light Strip (`57`/`70`), Light Strip Pro (`206`), Eve Light Strip (`54`) — full CCT **and** HSV/RGB color control (`#rrggbb`, `hue:`, `sat:`)
-- **Logitech Litra Glow** (experimental, unreleased): opt in with `gafferd --experimental-litra-glow` for one wired USB light. Power, brightness and white temperature have simulator coverage. [Help verify a real Glow](docs/litra-glow.md) with a read-only diagnostic.
+- **Logitech Litra Glow** (experimental in 0.4): opt in with `gafferd --experimental-litra-glow` for one wired USB light. Power, brightness and white temperature have simulator coverage. [Help verify a real Glow](docs/litra-glow.md) with a read-only diagnostic.
 
 **Have a different light?** [Tell us about your model](https://github.com/mineiro/gaffer/issues/new?template=device.yml)
 or [contribute a driver](CONTRIBUTING.md). You can volunteer to test, share
@@ -55,6 +55,10 @@ Pure libraries: `gaffer.core` (`packages/core`, `caps: []`, zero external deps) 
 Drivers compile into `gafferd`. The [driver guide](CONTRIBUTING.md#connecting-a-tested-protocol) walks through the Elgato implementation and a simulated write-only panel. The [generator](CONTRIBUTING.md#write-an-adapter) and [end-to-end tests](packages/tools/e2e.blood) live in `packages/tools` and stay out of release archives.
 
 ## Install
+
+**Stable:** [GitHub Latest](https://github.com/mineiro/gaffer/releases/latest), Homebrew and Nix track stable releases.
+
+**Testing:** download [0.4.0-rc.1 — Rehearsal](https://github.com/mineiro/gaffer/releases/tag/v0.4.0-rc.1) to try [private scene drafts](#rehearsal), timed transitions and the new fixtures. For an offline preview, use `--demo-glow` as described in the release notes. Live use shares the regular desk and configuration. Use the matching daemon and clients for the full feature set.
 
 ### Homebrew (macOS & Linux)
 
@@ -130,7 +134,7 @@ make DESTDIR=/tmp/root PREFIX=/usr install
 ./build/release/gaffer-gui --demo-glow
 ```
 
-**New in the development build:** `--demo-glow` puts a warm Elgato Key Light MK.2 beside a cool Logitech Litra Glow. The two faders move independently. The regular `--demo` keeps the linked Elgato pair. Both demos work without hardware.
+**New in 0.4:** `--demo-glow` puts a warm Elgato Key Light MK.2 beside a cool Logitech Litra Glow. The two faders move independently. The regular `--demo` keeps the linked Elgato pair. Both demos work without hardware.
 
 Click a fixture above its fader to open the [3D Inspector](assets/fixtures/studio.png). Drag the model sideways to see the [rear controls and mount](assets/fixtures/inspector.png), use the arrow buttons for 30° steps, or click the model to reset the view. On short windows, use **…** to open the Inspector. The models also appear in **Devices** when space allows.
 
@@ -158,7 +162,7 @@ On macOS, `make macos-app` builds a locally signed bundle. Run `open -n build/Ga
 
 Use **⌘** on macOS or **Ctrl** on Linux: **K** opens Quick Find (try `1 60% 3200K`), **S** saves a scene, **1–9** recalls a scene, **Z** undoes, **Shift Z** redoes, and **Shift M** toggles Mini Desk. Without a modifier, **1–9** selects a channel, **0** selects Master, **←/→** changes the level, **B** toggles Blackout, and **/** lists shortcuts.
 
-### Rehearsal (unreleased)
+### Rehearsal
 
 Press **V** in Studio or choose **Rehearse** beside a saved scene. **A** follows the desk. **B** starts from a saved scene or the current mix. Try it offline with `gaffer-gui --demo-glow` or [see a draft at 40% of the fade](assets/fixtures/rehearsal.png).
 
@@ -218,13 +222,13 @@ mkdir -p build/screens
 
 Try `gaffer-tui --demo` in a terminal at least 72 columns by 20 rows. The demo runs offline. Omit `--demo` to control your lights.
 
-**New in the development build:** the bottom row shows Master and how many online lights are projected to emit light. During Solo it shows the solo selection. On wide terminals, a colored bar shows each light’s output after Master, Solo and Blackout (`░` dark, `×` offline). Filtering the list leaves this overview intact. Click a Hand switch to toggle it, or press **o** to see what each switch does.
+**New in 0.4:** the bottom row shows Master and how many online lights are projected to emit light. During Solo it shows the solo selection. On wide terminals, a colored bar shows each light’s output after Master, Solo and Blackout (`░` dark, `×` offline). Filtering the list leaves this overview intact. Click a Hand switch to toggle it, or press **o** to see what each switch does.
 
 Press **?** or click **Shortcuts** (**Help** on smaller terminals). **Tab** or **←/→** switches between **Desk** and **Panels & Compare**. Press **Esc** or **?** to close the sheet.
 
 Press **v** on the desk or **Tab** in Scenes to open **Compare**. Use **←/→** to browse scenes and **↑/↓** to inspect lights. Press **w** for a wipe, then **`,`** and **`.`** to move the divider. **Esc** discards any draft and returns to where you started. On the live desk, **F1–F9 recall scenes immediately**.
 
-Compare uses the same [Rehearsal](#rehearsal-unreleased) plan and confirmation rules as Studio. **Mix** and **Saved** or **Draft** show underlying settings. **Targets** shows final projected output. **Reported** shows the last hardware response.
+Compare uses the same [Rehearsal](#rehearsal) plan and confirmation rules as Studio. **Mix** and **Saved** or **Draft** show underlying settings. **Targets** shows final projected output. **Reported** shows the last hardware response.
 
 | In Compare | Action |
 |---|---|
@@ -240,7 +244,7 @@ Compare uses the same [Rehearsal](#rehearsal-unreleased) plan and confirmation r
 
 For high-resolution previews in the Inspector and Compare, run `gaffer-tui` directly in Ghostty or Kitty. Gaffer asks the terminal to confirm Kitty graphics support while the desk opens. If the terminal declines or doesn’t answer within one second, Compare uses colored cells. Gaffer also uses cells inside tmux, GNU Screen and Zellij. Monochrome terminals show the numbers only.
 
-In the development build, a notice on the desk and in Compare tells you when high-resolution previews are unavailable. Press **d** or click **Hide** to dismiss it for this session. Press **?** on the desk to check the preview mode and the reason for any fallback. `--no-images`, a nonempty `NO_COLOR`, or `OPENTUI_GRAPHICS=0` skips both the graphics check and the notice.
+In 0.4, a notice on the desk and in Compare tells you when high-resolution previews are unavailable. Press **d** or click **Hide** to dismiss it for this session. Press **?** on the desk to check the preview mode and the reason for any fallback. `--no-images`, a nonempty `NO_COLOR`, or `OPENTUI_GRAPHICS=0` skips both the graphics check and the notice.
 
 ## Quick Reference
 

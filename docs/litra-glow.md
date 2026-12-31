@@ -5,23 +5,25 @@ tests. We need owners to check a real Glow. The Beam and Beam LX use other
 product IDs and are excluded. One read-only result is useful, even if the
 test fails. You can stop after step 1.
 
-Use the **Litra Glow test build** linked by a maintainer in the
-[hardware testing issue](https://github.com/mineiro/gaffer/issues?q=is%3Aissue+%22Litra+Glow%22).
+Download `gaffer-<platform>.tar.gz` and its `.sha256` file from
+[0.4.0-rc.1](https://github.com/mineiro/gaffer/releases/tag/v0.4.0-rc.1).
 The stable 0.3.0 release lacks this driver. Choose `macos-arm64` (Apple
 silicon), `macos-x86_64` (Intel), `linux-x86_64` or `linux-arm64`.
-Sign in to GitHub to download the Actions artifact, then unzip it.
-In a terminal in the unzipped folder, check
-the checksum and extract the archive into an empty directory. For example:
+The smaller test kits in the [hardware testing issue](https://github.com/mineiro/gaffer/issues/1)
+also work. Unzip the kit first and substitute its `litra-glow-` filename below.
+
+In a terminal in the download folder, check the checksum and extract the
+archive into an empty directory. For example:
 
 ```sh
-shasum -a 256 -c litra-glow-macos-arm64.tar.gz.sha256
+shasum -a 256 -c gaffer-macos-arm64.tar.gz.sha256
 mkdir glow-test
-tar -xzf litra-glow-macos-arm64.tar.gz -C glow-test
+tar -xzf gaffer-macos-arm64.tar.gz -C glow-test
 cd glow-test
 ```
 
 Substitute your filename. Continue only if the checksum says `OK`.
-These are development binaries without release signing or notarization.
+Apple signing and notarization cover the Mac app and disk image only.
 If your OS blocks them, stop and tell us. Keep system protections enabled.
 The test itself runs locally without installation, a vendor account or a vendor app.
 
@@ -39,7 +41,7 @@ brightness or temperature, start the daemon, or read your Gaffer configuration.
 Example output:
 
 ```text
-Gaffer 0.3.0 | macos | Litra Glow (experimental, USB) | on=true brightness=50% temperature=4000K
+Gaffer 0.4.0-rc.1 | macos | Litra Glow (experimental, USB) | on=true brightness=50% temperature=4000K
 ```
 
 Try a brightness button on the lamp and run the command again. Does the

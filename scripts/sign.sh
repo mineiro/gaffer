@@ -12,7 +12,9 @@ app=build/Gaffer.app
 team=Q6KH6YC652
 out=build/release
 : "${SIGN_ID:?needs a Developer ID Application identity}"
-version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")
+version=$(/usr/libexec/PlistBuddy -c 'Print GafferVersion' "$app/Contents/Info.plist")
+[[ $version == "$(sed -n 's/^ *version: "\(.*\)"$/\1/p' packages/gui/package.blood)" ]] ||
+    { echo "app version does not match the GUI package" >&2; exit 1; }
 rm -rf "$out"
 mkdir -p "$out/disk"
 

@@ -18,11 +18,14 @@ for app in "$work/disk/Gaffer.app" "$work/zip/Gaffer.app"; do
     # As if a browser had just downloaded it.
     spctl --assess --type execute --verbose "$app"
     xcrun stapler validate -q "$app"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print GafferVersion' "$app/Contents/Info.plist")" = "$version" ]
+    [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${version%%-*}" ]
+    grep -qF "Gaffer $version<br>" "$app/Contents/Resources/Credits.html"
     gui_said=$("$app/Contents/MacOS/gaffer-gui" --version)
     [ "$gui_said" = "gaffer-gui $version" ] || { echo "gaffer-gui says '$gui_said'" >&2; exit 1; }
     daemon_said=$("$app/Contents/MacOS/gafferd" --version)
     case "$daemon_said" in
-        "gafferd $version"*) ;;
+        "gafferd $version"|"gafferd $version ("*")") ;;
         *) echo "gafferd says '$daemon_said'" >&2; exit 1 ;;
     esac
     [ -f "$app/Contents/Resources/Gaffer.icns" ] || { echo "Gaffer.icns is missing" >&2; exit 1; }

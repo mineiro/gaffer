@@ -10,6 +10,14 @@ below 1.0 the minor slot carries features and the patch slot carries fixes.
 
 ## [Unreleased]
 
+## [0.4.0-rc.1] — Rehearsal
+
+This is the first release candidate for 0.4.0. [0.3.0](https://github.com/mineiro/gaffer/releases/tag/v0.3.0) remains the stable release on GitHub, Homebrew and Nix.
+
+**Try it offline:** on macOS, open the disk image and run `"/Volumes/Gaffer/Gaffer.app/Contents/MacOS/gaffer-gui" --demo-glow` from Terminal. On Linux, extract the `gaffer-app-linux` archive for your CPU and run `./bin/gaffer-gui --demo-glow`. Press **V**, select a fixture, edit B and scrub the fade. This demo never connects to your desk.
+
+Please [report issues](https://github.com/mineiro/gaffer/issues/new) with your OS, Gaffer version and steps to reproduce. We especially welcome feedback on Compare in different terminals, real Litra Glow hardware and Linux Vulkan rendering.
+
 ### Rehearsal
 
 - Press **V** in Studio or **v** in the terminal to compare the live mix with a saved scene or a private draft. Edit B, [scrub a simulated fade](assets/fixtures/rehearsal.png) and review the final output. Previewing leaves lights, scenes, history and configuration untouched.
@@ -46,6 +54,7 @@ below 1.0 the minor slot carries features and the patch slot carries fixes.
 - If a different light advertises a previously used address, Gaffer keeps the previous light offline until it reappears. Adding a static duplicate of a discovered endpoint now returns an error.
 - [Request a device or start a driver](CONTRIBUTING.md) with anonymized examples. `make test-drivers` runs offline checks against the lighting engine.
 - The CLI mock daemon and simulator checks now run in Blood. Use `make e2e` to build and test, or `blood run gaffer.tools.e2e.main -- PATH_TO_BINARIES` to test an existing build. Linux release builds use `unzip` to extract the verified wgpu-native archive.
+- Numbered alpha, beta and RC builds use the full release workflow. They appear as GitHub prereleases and leave the stable downloads, Homebrew and Nix unchanged.
 
 ## [0.3.0]
 

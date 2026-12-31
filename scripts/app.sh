@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 
 targets=$(uname -m | sed 's/arm64/aarch64/')
 [ "${1:-}" = --universal ] && targets="aarch64 x86_64"
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' packages/gui/package.blood)
+plist=$(scripts/release-version.sh plist "$version")
 
 rm -rf build/app-gui-* build/app-daemon-*
 mkdir -p build
@@ -35,8 +37,9 @@ fi
 if [ -f assets/icon/Gaffer.icns ]; then
     cp assets/icon/Gaffer.icns "$app/Contents/Resources/Gaffer.icns"
 fi
-cat > "$app/Contents/Resources/Credits.html" <<'HTML'
+cat > "$app/Contents/Resources/Credits.html" <<HTML
 <div style="font: 11px -apple-system; text-align: center">
+Gaffer $version<br>
 Studio lights, on cue.<br><br>
 <a href="https://github.com/mineiro/gaffer">github.com/mineiro/gaffer</a> &middot; <a href="https://mineiro.io/oficina/gaffer">mineiro.io/oficina/gaffer</a><br><br>
 Written in <a href="https://github.com/anomalyco/blood">Blood</a>. Licences are in the app's Resources.
@@ -46,8 +49,8 @@ cp COPYING "$app/Contents/Resources/Licenses/Gaffer.txt"
 cat licenses/blood/LICENSE licenses/blood/THIRD-PARTY-NOTICES.md licenses/blood/UNICODE-LICENSE.txt \
     > "$app/Contents/Resources/Licenses/Blood.txt"
 
-version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' packages/gui/package.blood)
-sed "s|@VERSION@|$version|g" data/Info.plist.in > "$app/Contents/Info.plist"
+printf '%s\n' "$plist" > "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
 
 # Inside out: auxiliary executable first, then the app bundle itself.
 codesign --force --sign - "$app/Contents/MacOS/gafferd"

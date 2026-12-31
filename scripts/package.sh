@@ -63,8 +63,8 @@ if [ ${#run[@]} -gt 0 ] && ! ${run[@]+"${run[@]}"} /usr/bin/true 2>/dev/null; th
 else
     for bin in "${bins[@]}"; do
         said=$(${run[@]+"${run[@]}"} "$dir/bin/$bin" --version 2>&1)
-        case "$said" in
-            "$bin $version"*) ;;
+        case "$bin:$said" in
+            "$bin:$bin $version"|"gafferd:gafferd $version ("*")") ;;
             *)
                 echo "$bin says '$said', expected '$bin $version'" >&2
                 exit 1 ;;
