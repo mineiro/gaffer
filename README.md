@@ -56,27 +56,57 @@ Drivers compile into `gafferd`. The [driver guide](CONTRIBUTING.md#connecting-a-
 
 ## Install
 
-**Stable:** [GitHub Latest](https://github.com/mineiro/gaffer/releases/latest), Homebrew and Nix track stable releases.
+**Stable** is the default on [GitHub Latest](https://github.com/mineiro/gaffer/releases/latest), Homebrew and Nix.
 
-**Testing:** download [0.4.0-rc.1 — Rehearsal](https://github.com/mineiro/gaffer/releases/tag/v0.4.0-rc.1) to try [private scene drafts](#rehearsal), timed transitions and the new fixtures. For an offline preview, use `--demo-glow` as described in the release notes. Live use shares the regular desk and configuration. Use the matching daemon and clients for the full feature set.
+**Preview** follows numbered alpha, beta and RC builds, then the final release and the next development cycle. It starts with [0.4.0-rc.1 — Rehearsal](https://github.com/mineiro/gaffer/releases/tag/v0.4.0-rc.1). To try [private scene drafts](#rehearsal) without changing your installation or connecting to your lights, use `--demo-glow` from the release download.
+
+Choose one channel for the app and CLI. Both channels use the same commands, `Gaffer.app`, daemon socket and configuration. [Switching channels](#switching-channels) requires stopping the old daemon.
 
 ### Homebrew (macOS & Linux)
+
+Stable:
 
 ```sh
 brew install mineiro/tap/gaffer            # CLI, daemon (with brew services), TUI, MCP, simulator
 brew install --cask mineiro/tap/gaffer-app # Signed, notarized universal Gaffer.app (macOS 15+)
 ```
 
+Preview:
+
+```sh
+brew install mineiro/tap/gaffer@preview
+brew install --cask mineiro/tap/gaffer-app@preview  # macOS 15+
+```
+
+`gaffer@preview` is an alias. Homebrew lists the installed formula and service as `gaffer-preview`.
+
 ### Nix
 
 The pinned Nixpkgs supports Linux and Apple silicon Macs. On an Intel Mac, use Homebrew or download the universal app and `gaffer-macos-x86_64.tar.gz` from [Releases](https://github.com/mineiro/gaffer/releases).
 
+Stable:
+
 ```sh
-nix profile install github:mineiro/gaffer              # CLI, daemon, TUI, MCP, simulator
-nix profile install github:mineiro/gaffer#gaffer-app   # Gaffer.app (macOS)
+nix profile add github:mineiro/gaffer              # CLI, daemon, TUI, MCP, simulator
+nix profile add github:mineiro/gaffer#gaffer-app   # Gaffer.app (macOS)
+```
+
+Preview:
+
+```sh
+nix profile add github:mineiro/gaffer#gaffer-preview
+nix profile add github:mineiro/gaffer#gaffer-app-preview  # macOS
 ```
 
 On NixOS, import `nixosModules.gaffer` and set `services.gaffer.enable = true` to register the systemd user unit and D-Bus activation. Set `services.gaffer.autoStart = true` to start it at login, or run `systemctl --user start gaffer.service` before opening a client. If the socket is unavailable, clients can launch a standalone daemon. Lighting commands use the socket; D-Bus handles service activation only.
+
+With the flake’s default overlay, `services.gaffer.package` defaults to `pkgs.gaffer`. Set it to `pkgs.gaffer-preview` to follow preview.
+
+### Switching channels
+
+1. [Save your mix](#shared-output-and-upgrades) if needed. Quit the clients and stop the running daemon. For a Homebrew service, use `brew services stop gaffer` or `brew services stop gaffer-preview`. For a standalone daemon, use `gaffer daemon stop`.
+2. Remove only the packages you installed. For example, to leave stable, use `brew uninstall gaffer` and `brew uninstall --cask gaffer-app`, or `nix profile remove gaffer gaffer-app`. Skip `--zap` to keep your settings.
+3. Install the matching packages from the other channel. If you use Homebrew services, start the new service with `brew services start gaffer-preview` or `brew services start gaffer`. Otherwise the next client can start the daemon.
 
 ### Linux Desktop App (Prebuilt)
 
@@ -193,7 +223,7 @@ IPC v2 advertises `can_plan_scene`, `can_apply_review` and `can_time_review` sep
 
 | How you run `gafferd` | How to restart it after upgrading |
 |---|---|
-| Homebrew service | `brew services restart gaffer` |
+| Homebrew service | `brew services restart gaffer` (stable) or `brew services restart gaffer-preview` (preview) |
 | systemd user service | `systemctl --user restart gaffer.service` |
 | Standalone daemon | Quit the clients, then run `gaffer daemon stop` followed by `gaffer daemon start`. |
 | Mac app only | Quit Gaffer with **⌘Q**, quit `gafferd` in Activity Monitor, then reopen the updated app. |

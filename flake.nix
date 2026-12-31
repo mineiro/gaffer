@@ -6,8 +6,9 @@
   outputs =
     { self, nixpkgs }:
     let
-      # The latest release, written by scripts/publish.sh.
-      release = builtins.fromJSON (builtins.readFile ./nix/release.json);
+      # Preview follows each alpha, beta, RC and final. Stable advances only on finals.
+      stable = builtins.fromJSON (builtins.readFile ./nix/release.json);
+      preview = builtins.fromJSON (builtins.readFile ./nix/preview.json);
       archives = {
         aarch64-darwin = "macos-arm64";
         x86_64-darwin = "macos-x86_64";
@@ -21,12 +22,10 @@
           builtins.attrNames archives
         )
       );
-      hasApp = system: release ? app && nixpkgs.lib.hasSuffix "darwin" system;
-
       gafferAppFor =
-        pkgs:
+        pkgs: pname: release:
         pkgs.stdenvNoCC.mkDerivation {
-          pname = "gaffer-app";
+          inherit pname;
           inherit (release) version;
           src = pkgs.fetchurl {
             url = "https://github.com/mineiro/gaffer/releases/download/v${release.version}/Gaffer-${release.version}.zip";
@@ -57,14 +56,14 @@
         };
 
       gafferFor =
-        pkgs:
+        pkgs: pname: release:
         let
           system = pkgs.stdenv.hostPlatform.system;
           archive = archives.${system};
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
         in
         pkgs.stdenvNoCC.mkDerivation {
-          pname = "gaffer";
+          inherit pname;
           inherit (release) version;
           src = pkgs.fetchurl {
             url = "https://github.com/mineiro/gaffer/releases/download/v${release.version}/gaffer-${archive}.tar.gz";
@@ -104,26 +103,27 @@
             mainProgram = "gaffer";
           };
         };
+      packagesFor =
+        pkgs: system:
+        {
+          gaffer = gafferFor pkgs "gaffer" stable;
+          gaffer-preview = gafferFor pkgs "gaffer-preview" preview;
+        }
+        // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "darwin" system) {
+          gaffer-app = gafferAppFor pkgs "gaffer-app" stable;
+          gaffer-app-preview = gafferAppFor pkgs "gaffer-app-preview" preview;
+        };
     in
     {
       packages = forEachSystem (
         system:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
+          packages = packagesFor nixpkgs.legacyPackages.${system} system;
         in
-        rec {
-          gaffer = gafferFor pkgs;
-          default = gaffer;
-        }
-        // nixpkgs.lib.optionalAttrs (hasApp system) { gaffer-app = gafferAppFor pkgs; }
+        packages // { default = packages.gaffer; }
       );
 
-      overlays.default =
-        final: prev:
-        { gaffer = gafferFor final; }
-        // nixpkgs.lib.optionalAttrs (hasApp prev.stdenv.hostPlatform.system) {
-          gaffer-app = gafferAppFor final;
-        };
+      overlays.default = final: prev: packagesFor final prev.stdenv.hostPlatform.system;
 
       nixosModules = {
         gaffer = import ./nix/module.nix;

@@ -66,7 +66,7 @@ Requires **Blood `0.0.25`** and Clang 16+.
 - `blood test` — run the full unit & integration test suite (needs no hardware or LAN).
 - `scripts/check` — runs `blood check`, `blood lint`, and `blood test` (`--quick` skips tests).
 - `scripts/audit.sh` — runs `gitleaks`, `shellcheck`, `actionlint`, and `zizmor --persona pedantic`.
-- `scripts/release.sh VERSION [NAME]` (or `git release VERSION [NAME]`) — first add a matching `## [VERSION]` entry in `CHANGELOG.md`. Checks, packages, commits and tags `vVERSION` with optional single-line title `vVERSION — NAME`. All channels use `.github/workflows/release.yml`. Only stable `X.Y.Z` updates Latest, Nix and Homebrew. `X.Y.Z-alpha.N`, `X.Y.Z-beta.N` and `X.Y.Z-rc.N` are GitHub prereleases (N = 1–255, matching Apple’s build suffix range). `scripts/test-release.sh` checks the policy offline.
+- `scripts/release.sh VERSION [NAME]` (or `git release VERSION [NAME]`) — first add a matching `## [VERSION]` entry in `CHANGELOG.md`. Checks, packages, commits and tags `vVERSION` with optional single-line title `vVERSION — NAME`. All channels use `.github/workflows/release.yml`. Only stable `X.Y.Z` updates GitHub Latest and the default Homebrew and Nix packages. `X.Y.Z-alpha.N`, `X.Y.Z-beta.N` and `X.Y.Z-rc.N` are GitHub prereleases (N = 1–255, matching Apple’s build suffix range). `scripts/publish.sh` updates Homebrew and Nix preview on every release, including finals. `scripts/test-release.sh` checks the policy offline.
 - `make build` — compiles all 6 binaries into `build/release/`.
 - `make macos-app` — packages `build/Gaffer.app` with `assets/icon/Gaffer.icns`.
 - `blood run gaffer.tools.driver.main -- acme_panel` — create a protocol test from the binary driver example.

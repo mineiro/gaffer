@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Points the Nix flake, the Homebrew formula and the Homebrew cask at the release of the version
-# in packages/core/package.blood. scripts/release.sh runs it; run it again if it stopped halfway.
-# The archives must match their checksums and attestations first, and the app must be signed by us.
+# Publish the current release to the tap and flake. Safe to rerun after a
+# partial publication. A prerelease may only write the preview packages.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
 fail() { echo "$1" >&2; exit 1; }
 
 repo=mineiro/gaffer
@@ -13,151 +11,71 @@ team=Q6KH6YC652
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' packages/core/package.blood)
 tag="v$version"
 channel=$(scripts/release-version.sh channel "$version")
-[[ $channel == stable ]] || fail "Homebrew and Nix only accept stable releases; refusing $tag."
-latest=$(gh release view -R "$repo" --json tagName,isDraft,isPrerelease \
-    --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')
-[[ $latest == "$tag" ]] || fail "$tag must be the latest stable GitHub release before publishing."
-[ -z "$(git status --porcelain)" ] || fail "commit or stash your changes first."
-[ "$(git branch --show-current)" = main ] || fail "publish from main."
-git fetch --quiet origin main
-[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || fail "main and origin/main differ. push or pull first."
+scripts/release-version.sh check-tag "$tag"
+
+# Only publish the newest public release; replaying an old stable tag after
+# a new preview would roll back the preview channel. Check GitHub's flags too.
+latest=$(gh release list -R "$repo" --exclude-drafts --limit 1 \
+    --json tagName,isPrerelease,isLatest --jq '.[0] | [.tagName,.isPrerelease,.isLatest] | @tsv')
+if [[ $channel == stable ]]; then
+    [[ $latest == "$tag"$'\tfalse\ttrue' ]] || fail "expected $tag to be the newest release and marked Latest."
+    targets=(preview release)
+else
+    [[ $latest == "$tag"$'\ttrue\tfalse' ]] || fail "expected $tag to be the newest release and marked prerelease."
+    targets=(preview)
+fi
+
+[[ -z $(git status --porcelain) ]] || fail "commit or stash your changes first."
+[[ $(git branch --show-current) == main ]] || fail "publish from main."
+git fetch --quiet origin main "refs/tags/$tag:refs/tags/$tag"
+[[ $(git rev-parse HEAD) == "$(git rev-parse origin/main)" ]] || fail "main and origin/main differ. push or pull first."
+commit=$(git rev-parse "$tag^{commit}")
+git merge-base --is-ancestor "$commit" HEAD || fail "$tag isn't on main."
 
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 zip="Gaffer-$version.zip"
-gh release download "$tag" -R "$repo" -D "$dir" -p 'gaffer-*.tar.gz' -p 'gaffer-*.tar.gz.sha256' -p "$zip" -p "$zip.sha256" ||
-    fail "$tag isn't published yet. follow it with: gh run watch"
-
-hash_of() {
-    local archive="gaffer-$1.tar.gz"
-    (cd "$dir" && shasum -a 256 -c "$archive.sha256" >/dev/null) || fail "$archive doesn't match its checksum."
-    gh attestation verify "$dir/$archive" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" >/dev/null || fail "$archive has no valid attestation."
-    cut -d ' ' -f 1 "$dir/$archive.sha256"
-}
-macos_arm64=$(hash_of macos-arm64)
-macos_x86_64=$(hash_of macos-x86_64)
-linux_x86_64=$(hash_of linux-x86_64)
-linux_arm64=$(hash_of linux-arm64)
-(cd "$dir" && shasum -a 256 -c "$zip.sha256" >/dev/null) || fail "$zip doesn't match its checksum."
-gh attestation verify "$dir/$zip" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" >/dev/null || fail "$zip has no valid attestation."
+gh release download "$tag" -R "$repo" -D "$dir" -p 'gaffer-*.tar.gz' -p 'gaffer-*.tar.gz.sha256' -p "$zip" -p "$zip.sha256"
+for archive in gaffer-{macos,linux}-{arm64,x86_64}.tar.gz "$zip"; do
+    (cd "$dir" && shasum -a 256 "$archive" | cmp - "$archive.sha256") || fail "$archive doesn't match its checksum."
+    gh attestation verify "$dir/$archive" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+        --source-ref "refs/tags/$tag" --source-digest "$commit" >/dev/null || fail "$archive has no valid attestation for $tag."
+done
 ditto -x -k "$dir/$zip" "$dir/app"
-codesign --verify --deep --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$dir/app/Gaffer.app" || fail "$zip isn't signed by us."
-spctl --assess --type execute "$dir/app/Gaffer.app" || fail "macOS would refuse $zip."
-app_sum=$(cut -d ' ' -f 1 "$dir/$zip.sha256")
+app="$dir/app/Gaffer.app"
+codesign --verify --deep --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$app"
+spctl --assess --type execute "$app"
+[[ $(plutil -extract GafferVersion raw "$app/Contents/Info.plist") == "$version" ]] || fail "wrong app version in $zip."
 
-mkdir -p nix
-cat > nix/release.json <<EOF
-{
-  "version": "$version",
-  "sha256": {
-    "macos-arm64": "$macos_arm64",
-    "macos-x86_64": "$macos_x86_64",
-    "linux-x86_64": "$linux_x86_64",
-    "linux-arm64": "$linux_arm64"
-  },
-  "app": "$app_sum"
-}
-EOF
-if [ -n "$(git status --porcelain nix/release.json)" ]; then
-    # Nix only sees files git knows about.
-    git add nix/release.json
-    if command -v nix >/dev/null; then
-        nix build --no-link --print-out-paths .#gaffer .#gaffer-app
-    fi
-    git commit -q -m "Publish $version to Nix" nix/release.json
+git clone -q "https://github.com/$tap.git" "$dir/tap"
+scripts/package-metadata.sh "$version" "$dir"
+pins=()
+builds=(.#gaffer-preview .#gaffer-app-preview)
+if [[ $channel == stable ]]; then builds+=(.#gaffer .#gaffer-app); fi
+for target in "${targets[@]}"; do
+    pins+=("nix/$target.json")
+    cp "$dir/nix/$target.json" "nix/$target.json"
+done
+git add -- "${pins[@]}"
+if command -v nix >/dev/null; then
+    nix build --no-link --print-out-paths "${builds[@]}"
+fi
+if ! git diff --cached --quiet -- "${pins[@]}"; then
+    git commit -q -m "Publish $version to Nix" -- "${pins[@]}"
     git push --no-verify origin main
 fi
 
-url="https://github.com/$repo/releases/download/$tag"
-cat > "$dir/gaffer.rb" <<EOF
-class Gaffer < Formula
-  desc "Studio lighting daemon, CLI, TUI, and MCP server for Elgato lights"
-  homepage "https://github.com/$repo"
-  license "GPL-3.0-or-later"
-
-  on_macos do
-    depends_on macos: :sequoia
-
-    on_arm do
-      url "$url/gaffer-macos-arm64.tar.gz"
-      sha256 "$macos_arm64"
-    end
-    on_intel do
-      url "$url/gaffer-macos-x86_64.tar.gz"
-      sha256 "$macos_x86_64"
-    end
-  end
-
-  on_linux do
-    on_arm do
-      url "$url/gaffer-linux-arm64.tar.gz"
-      sha256 "$linux_arm64"
-    end
-    on_intel do
-      url "$url/gaffer-linux-x86_64.tar.gz"
-      sha256 "$linux_x86_64"
-    end
-  end
-
-  def install
-    bin.install "bin/gafferd", "bin/gaffer", "bin/gaffer-tui", "bin/gaffer-mcp", "bin/gaffer-sim"
-    prefix.install "COPYING", "licenses"
-  end
-
-  service do
-    run [opt_bin/"gafferd"]
-    keep_alive true
-    log_path var/"log/gafferd.log"
-    error_log_path var/"log/gafferd.log"
-  end
-
-  test do
-    assert_equal "gaffer #{version}", shell_output("#{bin}/gaffer --version").strip
-    assert_match "gafferd #{version}", shell_output("#{bin}/gafferd --version").strip
-  end
-end
-EOF
-
-# The tap only takes signed commits, so this signs them as this repo does.
+# The tap only takes signed commits, so sign them as this repo does.
 signing=(-c commit.gpgSign=true)
 for key in gpg.format user.signingkey gpg.ssh.allowedSignersFile; do
     value=$(git config --get "$key" || true)
-    if [ -n "$value" ]; then signing+=(-c "$key=$value"); fi
+    if [[ -n $value ]]; then signing+=(-c "$key=$value"); fi
 done
-
-cat > "$dir/gaffer-app.rb" <<EOF
-cask "gaffer-app" do
-  version "$version"
-  sha256 "$app_sum"
-
-  url "https://github.com/$repo/releases/download/v#{version}/Gaffer-#{version}.zip"
-  name "Gaffer"
-  desc "Native desktop studio lighting desk for Elgato lights"
-  homepage "https://github.com/$repo"
-
-  depends_on macos: :sequoia
-
-  app "Gaffer.app"
-
-  uninstall quit: "io.mineiro.gaffer"
-
-  zap trash: [
-    "~/Library/Application Support/gaffer",
-    "~/Library/Logs/gaffer",
-    "~/Library/Saved Application State/io.mineiro.gaffer.savedState",
-  ]
-end
-EOF
-
-git clone -q "https://github.com/$tap.git" "$dir/tap"
-mkdir -p "$dir/tap/Formula" "$dir/tap/Casks"
-cp "$dir/gaffer.rb" "$dir/tap/Formula/gaffer.rb"
-cp "$dir/gaffer-app.rb" "$dir/tap/Casks/gaffer-app.rb"
-if [ -z "$(git -C "$dir/tap" status --porcelain)" ]; then
-    echo "the formula and the cask are already at $version."
-else
-    git -C "$dir/tap" add Formula/gaffer.rb Casks/gaffer-app.rb
+files=(Formula/gaffer-preview.rb Casks/gaffer-app@preview.rb Aliases/gaffer@preview)
+if [[ $channel == stable ]]; then files+=(Formula/gaffer.rb Casks/gaffer-app.rb); fi
+git -C "$dir/tap" add -- "${files[@]}"
+if ! git -C "$dir/tap" diff --cached --quiet; then
     git -C "$dir/tap" "${signing[@]}" commit -q -m "gaffer $version"
     git -C "$dir/tap" push -q origin HEAD
 fi
-echo "Gaffer $version is on GitHub, Homebrew and Nix."
+echo "Published Gaffer $version to Homebrew and Nix (${targets[*]})."

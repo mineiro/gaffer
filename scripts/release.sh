@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# release.sh VERSION ["Release Name"]. Every channel builds, signs and publishes
-# on GitHub. Only a stable release updates Homebrew and Nix.
+# release.sh VERSION ["Release Name"]. Every release updates preview on
+# Homebrew and Nix. Only stable releases also update the default packages.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,7 +10,7 @@ repo=mineiro/gaffer
 (( $# == 1 || $# == 2 )) || fail 'usage: release.sh VERSION [NAME]'
 version=$1
 tag="v$version"
-channel=$(scripts/release-version.sh channel "$version")
+scripts/release-version.sh channel "$version" >/dev/null
 title=$tag
 if (( $# == 2 )); then
     [[ $2 =~ [^[:space:]] && ! $2 =~ [[:cntrl:]] ]] || fail "give the release a nonempty, single-line name."
@@ -54,10 +54,4 @@ for _ in {1..30}; do
 done
 [ -n "$run" ] || fail "couldn't find the workflow for $tag. check GitHub Actions."
 gh run watch "$run" -R "$repo" --exit-status --compact || fail "it failed. see: gh run view $run --log-failed"
-if [[ $channel == stable ]]; then
-    scripts/publish.sh
-else
-    prerelease=$(gh release view "$tag" -R "$repo" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)')
-    [[ $prerelease == true ]] || fail "expected a published prerelease for $tag"
-    echo "$tag is a GitHub prerelease. Homebrew and Nix are unchanged."
-fi
+scripts/publish.sh

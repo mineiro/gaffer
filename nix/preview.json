@@ -1,0 +1,10 @@
+{
+  "version": "0.4.0-rc.1",
+  "sha256": {
+    "macos-arm64": "bdf9f3acd526a4b9d4dcb0117245bbdfc2406cf18af562f87f616d024dce35ab",
+    "macos-x86_64": "d182b27a73701416c711487c62350cb89b52851fa5fea34ff56355e782100b8e",
+    "linux-x86_64": "69682e5d1f5b3f8e2ff49163c45f7eab60ef6cb4b973bc4886a1600dbd60e899",
+    "linux-arm64": "e207a1173ea1abafa2b53fd3f842d0537f550ba3f70e5cc4aeb94ea11b9b7199"
+  },
+  "app": "92fb1deddb0cc91ee2e26925dcc2adcc2f7324178e899ee057715c8ce21b0ec0"
+}

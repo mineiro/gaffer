@@ -10,6 +10,8 @@ below 1.0 the minor slot carries features and the patch slot carries fixes.
 
 ## [Unreleased]
 
+- Homebrew and Nix now offer a preview channel starting with 0.4.0-rc.1. Use `mineiro/tap/gaffer@preview` and `mineiro/tap/gaffer-app@preview` on Homebrew, or `#gaffer-preview` and `#gaffer-app-preview` on Nix. Preview follows alpha, beta, RC and final releases. The default packages stay on stable. [Switch the daemon and clients together](https://github.com/mineiro/gaffer#switching-channels).
+
 ## [0.4.0-rc.1] — Rehearsal
 
 This is the first release candidate for 0.4.0. [0.3.0](https://github.com/mineiro/gaffer/releases/tag/v0.3.0) remains the stable release on GitHub, Homebrew and Nix.
